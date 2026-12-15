@@ -67,7 +67,35 @@ The host owns time, worker capacity, and I/O. Serialize mutations to the store. 
 4. Recompute `next_deadline()` after mutations. Arm a single timer for future work. When all workers are busy, wait for a completion. A paused store dispatches no new work.
 5. Unsubscribe when the view closes. A late notification for a detached observer resolves to `None`.
 
-## Bounded list reads
+## Bidirectional paging
+
+[Pager](crates/ferro-query/src/paging.rs) tracks a separate viewport for each observer. It requires a seekable source with a stable total order. Include a unique tie breaker in the cursor. To display descending keys, use Rust's `Reverse` in the cursor.
+
+```rust
+use ferro_query::paging::{Pager, Viewport};
+use std::time::Instant;
+
+let mut pages = Pager::<(), u32, u32, ()>::new(
+    250.try_into().unwrap(), 15, 0, |row| *row
+);
+let now = Instant::now();
+let view = pages.observe((), None, now);
+let job = pages.take_ready(now).unwrap();
+let cursor = job.key().anchor.unwrap_or(0);
+let rows = job.key().collect((0..cursor).rev(), cursor..10_000);
+pages.complete(job, Ok(rows));
+
+let revision = pages.snapshot(view, now).unwrap().data_revision.unwrap();
+assert_eq!(pages.visible(view, revision, 230..240, now), Viewport::Shifted);
+assert_eq!(pages.next_deadline(), Some(now));
+pages.unsubscribe(view);
+```
+
+Report visible indices against the revision currently displayed. When the viewport nears an edge the pager requests another bounded window around its midpoint. Size the window to fit the largest viewport plus a margin on each side. A source change calls for `refresh`, which follows the head or seeks around the first visible row. A stale notification cannot shift a newer window.
+
+Each active observer can retain a window. The idle cache limit applies separately. A shift may reread overlapping rows in one consistent snapshot. This version does not support forward-only network tokens.
+
+### Bounded list reads
 
 [Seek](crates/ferro-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
 

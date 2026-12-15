@@ -26,3 +26,9 @@ Use one dispatcher per catalog to drain `takeChanged` and route tokens to live h
 | Updated | Replace the array, including when the new array is empty. |
 
 Apply snapshots in order on each consumer. Call `unsubscribe` when the view closes. A read after detaching returns no snapshot. Releasing the last handle also detaches its observer.
+
+## Bidirectional paging
+
+The [feed](src/feed.rs) generates integer keys on demand. Both [Swift](swift/Paging.swift) and [Kotlin](kotlin/Paging.kt) simulate visible ranges from the first row to the last of 10,000 rows and back. Each host receives no more than 250 rows at once. Only the Rust pager decides when and where to fetch. A real list should report a new half-open visible range when its visible row indices change, together with the revision of the displayed array. Preserve the visible row's stable ID and pixel offset when replacing the array.
+
+These are host checks. They exercise the FFI transport and observer lifecycle without measuring scrolling performance or validating pixel offsets.

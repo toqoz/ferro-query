@@ -6,6 +6,7 @@ use std::{
 };
 
 uniffi::setup_scaffolding!();
+mod feed;
 
 type Queries = Store<String, Vec<String>, std::convert::Infallible>;
 

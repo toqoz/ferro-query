@@ -1,0 +1,217 @@
+//! Bidirectional paging for sources with a stable total order and seek support.
+//! Each worker reads one contiguous window from one consistent source snapshot.
+use crate::{
+    Job, Observer, Options, Snapshot, Store,
+    window::{Seek, Window},
+};
+use std::{collections::HashMap, hash::Hash, num::NonZeroUsize, ops::Range, time::Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Request<F, K> {
+    pub filter: F,
+    /// None means follow the start of the list, including new insertions.
+    pub anchor: Option<K>,
+    pub limit: NonZeroUsize,
+}
+
+impl<F, K: Clone> Request<F, K> {
+    /// Read the head from a forward iterator or seek to an arbitrary cursor.
+    /// The first iterator runs backwards from strictly before the anchor.
+    /// The second starts at the anchor, or at the head for an initial read.
+    pub fn collect<T>(
+        &self,
+        before: impl IntoIterator<Item = T>,
+        from: impl IntoIterator<Item = T>,
+    ) -> Window<T> {
+        let seek = Seek {
+            anchor: self.anchor.clone(),
+            limit: self.limit,
+        };
+        if self.anchor.is_some() {
+            seek.collect(before, from)
+        } else {
+            seek.collect(std::iter::empty(), from)
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Viewport {
+    /// Mismatched revision, invalid range, or detached view.
+    Ignored,
+    /// Recorded the current position without scheduling a new window.
+    Recorded,
+    /// Switched to a new request. A cached window may already be available.
+    Shifted,
+}
+
+/// Malformed responses never replace the last valid window.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageError<E> {
+    Source(E),
+    OverLimit,
+    InvalidAnchor,
+    Unordered,
+}
+
+struct Position<F, K> {
+    filter: F,
+    anchor: Option<K>,
+}
+
+/// Each observer tracks its own visible row. Matching requests share work.
+/// Use one instance per account, source, and ordering.
+pub struct Pager<F, K, T, E> {
+    store: Store<Request<F, K>, Window<T>, PageError<E>>,
+    positions: HashMap<Observer, Position<F, K>>,
+    limit: NonZeroUsize,
+    margin: usize,
+    cursor: fn(&T) -> K,
+}
+
+impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T, E> {
+    /// Leave headroom on both sides for the visible rows. A typical window
+    /// holds 250 rows and starts shifting 15 rows from an edge.
+    pub fn new(limit: NonZeroUsize, margin: usize, idle_limit: usize, cursor: fn(&T) -> K) -> Self {
+        assert!(
+            limit.get() >= 3 && margin < limit.get().div_ceil(2) - 1,
+            "margin must leave space on both sides"
+        );
+        Self {
+            store: Store::new(idle_limit),
+            positions: HashMap::new(),
+            limit,
+            margin,
+            cursor,
+        }
+    }
+
+    pub fn observe(&mut self, filter: F, anchor: Option<K>, now: Instant) -> Observer {
+        let id = self.store.observe(
+            Request {
+                filter: filter.clone(),
+                anchor: anchor.clone(),
+                limit: self.limit,
+            },
+            Options {
+                keep_previous: true,
+                ..Default::default()
+            },
+            now,
+        );
+        self.positions.insert(id, Position { filter, anchor });
+        id
+    }
+
+    /// Report a nonempty, half-open range in the last delivered snapshot.
+    /// Never use indices from a different revision or from a placeholder.
+    pub fn visible(
+        &mut self,
+        id: Observer,
+        revision: u64,
+        range: Range<usize>,
+        now: Instant,
+    ) -> Viewport {
+        let Some(s) = self.store.snapshot(id, now) else {
+            return Viewport::Ignored;
+        };
+        if s.data_revision != Some(revision) || s.previous {
+            return Viewport::Ignored;
+        }
+        let Some(window) = s.value else {
+            return Viewport::Ignored;
+        };
+        let len = window.items.len();
+        if range.is_empty() || range.end > len {
+            return Viewport::Ignored;
+        }
+        let position = self.positions.get_mut(&id).unwrap();
+        position.anchor = if range.start == 0 && !window.has_before {
+            None
+        } else {
+            Some((self.cursor)(&window.items[range.start]))
+        };
+        let near_start = window.has_before && range.start <= self.margin;
+        let near_end = window.has_after && len - range.end <= self.margin;
+        if near_start || near_end {
+            // Recenter around the visible midpoint. Retain the leading row
+            // separately as the anchor for invalidations.
+            let middle = range.start + range.len() / 2;
+            let key = Request {
+                filter: position.filter.clone(),
+                anchor: Some((self.cursor)(&window.items[middle])),
+                limit: self.limit,
+            };
+            if self.store.switch(id, key, now) {
+                return Viewport::Shifted;
+            }
+        }
+        Viewport::Recorded
+    }
+
+    /// Refresh all windows after a source change. Unobserved windows become
+    /// stale without being fetched. Running reads cannot commit old data.
+    pub fn refresh(&mut self, now: Instant) {
+        self.store.invalidate(|_| true, now);
+        for (&id, p) in &self.positions {
+            let key = Request {
+                filter: p.filter.clone(),
+                anchor: p.anchor.clone(),
+                limit: self.limit,
+            };
+            self.store.switch(id, key, now);
+        }
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<Job<Request<F, K>>> {
+        self.store.take_ready(now)
+    }
+    pub fn complete(&mut self, job: Job<Request<F, K>>, result: Result<Window<T>, E>) -> bool {
+        let checked = result.map_err(PageError::Source).and_then(|window| {
+            let rows = &window.items;
+            if rows.len() > self.limit.get() {
+                return Err(PageError::OverLimit);
+            }
+            if rows
+                .windows(2)
+                .any(|pair| (self.cursor)(&pair[0]) >= (self.cursor)(&pair[1]))
+            {
+                return Err(PageError::Unordered);
+            }
+            let expected = rows.len().checked_sub(1).map(|last| {
+                job.key().anchor.as_ref().map_or(0, |key| {
+                    rows.partition_point(|row| (self.cursor)(row) < *key)
+                        .min(last)
+                })
+            });
+            if window.anchor_index != expected
+                || (job.key().anchor.is_none() && window.has_before)
+                || (rows.is_empty() && (window.has_before || window.has_after))
+            {
+                return Err(PageError::InvalidAnchor);
+            }
+            Ok(window)
+        });
+        self.store.complete(job, checked)
+    }
+    pub fn snapshot(
+        &self,
+        id: Observer,
+        now: Instant,
+    ) -> Option<Snapshot<Window<T>, PageError<E>>> {
+        self.store.snapshot(id, now)
+    }
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.store.next_deadline()
+    }
+    pub fn take_changed(&mut self) -> Vec<Observer> {
+        self.store.take_changed()
+    }
+    pub fn set_paused(&mut self, paused: bool) {
+        self.store.set_paused(paused)
+    }
+    pub fn unsubscribe(&mut self, id: Observer) {
+        self.positions.remove(&id);
+        self.store.unsubscribe(id);
+    }
+}
