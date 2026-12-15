@@ -1,0 +1,78 @@
+# Ferro Query
+
+Ferro Query is an experimental Rust library for sharing query results across native views. It lets each view keep its own search history while sharing cached values and in-flight work.
+
+The first milestone is a dependency-free Rust core. Swift and Kotlin adapters, generated bindings, and automatic infinite scrolling are still planned. The API can change.
+
+## Try it
+
+```sh
+cargo run -p ferro-query --example search
+```
+
+The [example](crates/ferro-query/examples/search.rs) simulates typing `r`, `ru`, `rus`, and `rust` while one worker is busy. It runs two searches.
+
+```text
+Searching for r
+Searching for rust
+Visible results: ["Rust"]
+```
+
+The scheduler derives work from current subscriptions. When a worker becomes available, obsolete requests have already disappeared. If another view still needs `ru`, that request remains eligible. A fast worker can handle every edit. Set a debounce interval to wait for a pause in typing.
+
+## Observe a query
+
+```rust
+use ferro_query::{Options, Store};
+use std::time::{Duration, Instant};
+
+let mut store = Store::<&str, Vec<String>, String>::new(16);
+let now = Instant::now();
+let view = store.observe("ru", Options {
+    debounce: Duration::from_millis(100),
+    keep_previous: true,
+}, now);
+
+let job = store.take_ready(now).unwrap();
+assert_eq!(*job.key(), "ru");
+store.complete(job, Ok(vec!["Ruby".into(), "Rust".into()]));
+
+store.switch(view, "rust", now);
+let snapshot = store.snapshot(view, now).unwrap();
+assert!(snapshot.previous);
+assert_eq!(store.next_deadline(), Some(now + Duration::from_millis(100)));
+store.unsubscribe(view);
+```
+
+A store owns one cache for one result type and one account. Create a fresh store when switching accounts. Include every input that affects a result in its key. The constructor bounds idle cached keys. Live subscriptions and running jobs are additional.
+
+- **Initial loads** are immediate. Debounce applies to uncached key changes. A cached value is available immediately.
+- **Previous data** is opt-in and belongs to each observer. A new observer cannot inherit another view's previous results.
+- **Refreshes** preserve the last success on error. An equal result keeps its data revision. Invalidate to retry a failed request.
+- **Invalidation** advances the key's generation. Older completions cannot replace newer data. Use `changed` with a collection or item read set after a successful commit, or match keys directly with `invalidate`.
+
+## Drive the store
+
+The host owns time, worker capacity, and I/O. Serialize mutations to the store. Run user code and I/O outside its lock.
+
+1. Call `take_ready(now)` only when a worker is free. Missing values take priority over refreshes. Each key has at most one outstanding job.
+2. Return every job to its originating store with `complete`, including failures. Switching keys drops queued demand. Already running work can finish and populate its own cache entry.
+3. Drain `take_changed()` for coalesced observer IDs. Read the latest `snapshot` on delivery. Compare its data revision to the value the consumer actually holds before copying data across a language boundary.
+4. Recompute `next_deadline()` after mutations. Arm a single timer for future work. When all workers are busy, wait for a completion. A paused store dispatches no new work.
+5. Unsubscribe when the view closes. A late notification for a detached observer resolves to `None`.
+
+## Bounded list reads
+
+[Seek](crates/ferro-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
+
+The source owns ordering, uniqueness, and snapshot consistency. The helper bounds iterator consumption. Database scan cost depends on the query and indexes. Native scroll restoration remains untested.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
