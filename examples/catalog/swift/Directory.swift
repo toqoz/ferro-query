@@ -44,6 +44,9 @@ func checkDirectory() {
     precondition(after.items[Int(after.anchorIndex!)].id == 100500)
     precondition(view.snapshot(applied: after.revision)!.updated == nil)
     view.setFilter(filter: "New ")
+    let pending = view.snapshot(applied: after.revision)!
+    precondition(pending.previous && pending.updated == nil)
+    Thread.sleep(forTimeInterval: Double(store.wakeAfterMs()!) / 1000)
     precondition(store.runOne() && view.snapshot(applied: nil)!.updated!.items.count == 10)
     view.unsubscribe()
     print("Swift directory comparison passed")

@@ -33,7 +33,7 @@ private suspend fun checkRestoration(file: File) {
                     val filters = MutableStateFlow(3u)
                     val state = deferredQuery(restore = { file.restoreRows() }) {
                         ready.await()
-                        pages.observeFilters(filters, emptyFlow(), keepPrevious = true, debounceMs = 80u) { it }
+                        pages.observeFilters(filters, emptyFlow(), debounceMs = 80u) { it }
                     }.stateIn(this)
                     state.first { it.isPlaceholderData && it.data == cached }
                     check(store.observerCount() == 0uL)

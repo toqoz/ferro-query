@@ -41,7 +41,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
     let signal = crate::args::signal(
         &store,
         &wake,
-        args.keep_previous,
+        args.keep_previous.unwrap_or(false),
         args.debounce_ms,
         args.loading_delay_ms,
     );

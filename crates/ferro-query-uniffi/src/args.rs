@@ -7,7 +7,7 @@ use syn::{
 
 pub struct Args {
     pub name: Ident,
-    pub keep_previous: bool,
+    pub keep_previous: Option<bool>,
     pub debounce_ms: u32,
     pub loading_delay_ms: u32,
     pub block_on: Option<Path>,
@@ -24,7 +24,7 @@ impl Parse for Args {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut args = Self {
             name: input.parse()?,
-            keep_previous: false,
+            keep_previous: None,
             debounce_ms: 0,
             loading_delay_ms: 150,
             reads: vec![],
@@ -52,7 +52,7 @@ impl Parse for Args {
                 "limit" | "margin" | "forward" | "cursor"
             );
             match key.to_string().as_str() {
-                "keep_previous" => args.keep_previous = input.parse::<syn::LitBool>()?.value,
+                "keep_previous" => args.keep_previous = Some(input.parse::<syn::LitBool>()?.value),
                 "debounce_ms" => args.debounce_ms = input.parse::<syn::LitInt>()?.base10_parse()?,
                 "loading_delay_ms" => {
                     args.loading_delay_ms = input.parse::<syn::LitInt>()?.base10_parse()?

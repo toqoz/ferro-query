@@ -107,10 +107,18 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         id
     }
 
-    /// Reset the viewport on filter changes. Never reuse a previous filter's
-    /// data as a placeholder for a different result set.
+    /// Retain the last window for display only. Pass Options::default()
+    /// to set_filter_with to clear it immediately.
     pub fn set_filter(&mut self, id: Observer, filter: F, now: Instant) -> bool {
-        self.set_filter_with(id, filter, Options::default(), now)
+        self.set_filter_with(
+            id,
+            filter,
+            Options {
+                keep_previous: true,
+                ..Options::default()
+            },
+            now,
+        )
     }
 
     pub fn set_filter_with(

@@ -122,8 +122,18 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         }
     }
 
+    /// Retain the last window for display only. Pass Options::default()
+    /// to set_filter_with to clear it immediately.
     pub fn set_filter(&mut self, id: Observer, filter: F, now: Instant) -> bool {
-        self.set_filter_with(id, filter, Options::default(), now)
+        self.set_filter_with(
+            id,
+            filter,
+            Options {
+                keep_previous: true,
+                ..Options::default()
+            },
+            now,
+        )
     }
 
     pub fn set_filter_with(
@@ -178,6 +188,9 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         };
         let len = window.items.len();
         if chain.revision != Some(revision) || range.is_empty() || range.end > len {
+            return Viewport::Ignored;
+        }
+        if chain.pending && chain.restart {
             return Viewport::Ignored;
         }
         if !window.has_after || len - range.end > self.margin {

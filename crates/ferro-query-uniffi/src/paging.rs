@@ -75,13 +75,9 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
     let store = format_ident!("{name}Store");
     let wake = format_ident!("{name}Wake");
-    let signal = crate::args::signal(
-        &store,
-        &wake,
-        args.keep_previous,
-        args.debounce_ms,
-        args.loading_delay_ms,
-    );
+    let keep = args.keep_previous.unwrap_or(true);
+    let debounce = args.debounce_ms;
+    let signal = crate::args::signal(&store, &wake, keep, args.debounce_ms, args.loading_delay_ms);
     let snapshot = format_ident!("{name}Snapshot");
     let rows = format_ident!("{name}Rows");
     let failure = format_ident!("{name}PageError");
@@ -259,7 +255,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 },::std::time::Instant::now());
             }
             pub fn set_filter(&self, filter: #filter) {
-                self.inner.lock().unwrap().set_filter(self.id, filter, ::std::time::Instant::now());
+                self.switch_filter(filter, #keep, #debounce);
             }
             pub fn visible(&self, revision: u64, start: u32, end: u32) -> bool {
                 self.inner.lock().unwrap().visible(

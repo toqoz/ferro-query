@@ -133,7 +133,7 @@ val rows = deferredQuery(restore = { cache.loadRows() }) {
 
 Restoration and connection can finish in either order. A live revision wins over the placeholder. Inspect `startupError` separately from a query failure. Run the model again or recollect the flow to retry connection. Keep disk I/O off the main actor and use a dedicated preview per session and filter. See [Swift](examples/catalog/swift/Startup.swift) and [Kotlin](examples/catalog/kotlin/Startup.kt).
 
-Both query macros accept `keep_previous`, `debounce_ms` and `loading_delay_ms`. Defaults are false, 0 and 150. Native arguments override these per observer. The [directory](examples/catalog/src/directory.rs) opts into retaining rows and an 80 ms debounce. Compose keeps the handle while the filter changes. A previous window cannot drive pagination for a new filter.
+Both query macros accept `keep_previous`, `debounce_ms` and `loading_delay_ms`. Paged lists retain the previous window by default. Ordinary queries opt in. The default debounce is 0 ms and the loading delay is 150 ms. Native arguments override these per observer. The [directory](examples/catalog/src/directory.rs) sets an 80 ms debounce. Compose keeps the handle while the filter changes. A previous window cannot drive pagination for a new filter.
 
 ## Try it
 
@@ -178,7 +178,7 @@ store.unsubscribe(view);
 A store owns one cache for one result type and one account. Create a fresh store when switching accounts. Include every input that affects a result in its key. The constructor bounds idle cached keys. Live subscriptions and running jobs are additional.
 
 - **Initial loads** are immediate. Debounce applies to uncached key changes. A cached value is available immediately.
-- **Previous data** is opt-in and belongs to each observer. A new observer cannot inherit another view's previous results.
+- **Previous data** belongs to each observer. Set `keep_previous = false` on a paged query or call `set_filter_with` with `Options::default()` to clear rows on a filter switch. A new observer cannot inherit another view's previous results.
 - **Refreshes** preserve the last success on error. An equal result keeps its data revision. Invalidate to retry a failed request.
 - **Invalidation** advances the key's generation. Each key has at most one running reader. When writes overtake it, an observed key can display a successful sample while the next read remains queued. Obsolete errors are ignored. A false return from complete means the sample did not satisfy the latest generation. Call `discard` to remove all cached values and prevent in-flight results from restoring them. Detach old views when a session ends. Use `changed` with a collection or item read set after a successful commit, or match keys directly with `invalidate`.
 

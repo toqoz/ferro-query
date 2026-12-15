@@ -23,7 +23,7 @@ func checkStartup() async throws {
     let ready = AsyncStream<Void>.makeStream()
     let feed = FeedModel(key: 3, placeholder: [76], restore: { await restoreRows(file) }) { key in
         for await _ in ready.stream { break }
-        return pages.observed(key, debounceMs: 80, keepPrevious: true)
+        return pages.observed(key, debounceMs: 80)
     }
     precondition(feed.data == [76] && feed.isPlaceholderData)
     let task = Task { await feed.run() }

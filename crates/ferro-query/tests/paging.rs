@@ -177,7 +177,7 @@ fn random_edits_and_direction_changes_match_a_sorted_reference() {
 }
 
 #[test]
-fn filter_switch_discards_previous_window_and_late_work() {
+fn explicit_clear_discards_previous_window_and_late_work() {
     let t = Instant::now();
     let mut p = Pager::<u32, u32, u32, ()>::new(10.try_into().unwrap(), 1, 1, |v| *v);
     let id = p.observe(50, None, t);
@@ -187,8 +187,8 @@ fn filter_switch_discards_previous_window_and_late_work() {
     let rev = p.snapshot(id, t).unwrap().data_revision.unwrap();
     assert_eq!(p.visible(id, rev, 8..10, t), Viewport::Shifted);
     let late = p.take_ready(t).unwrap();
-    assert!(p.set_filter(id, 2, t));
-    assert!(!p.set_filter(id, 2, t));
+    assert!(p.set_filter_with(id, 2, Default::default(), t));
+    assert!(!p.set_filter_with(id, 2, Default::default(), t));
     assert!(p.snapshot(id, t).unwrap().value.is_none());
     let job = p.take_ready(t).unwrap();
     assert_eq!(job.key().anchor, None);

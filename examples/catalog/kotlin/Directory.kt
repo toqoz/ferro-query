@@ -41,6 +41,9 @@ fun checkDirectory() {
                 check(after.items[after.anchorIndex!!.toInt()].id == 100500u)
                 check(view.snapshot(after.revision)!!.updated == null)
                 view.setFilter("New ")
+                val pending = view.snapshot(after.revision)!!
+                check(pending.previous && pending.updated == null)
+                Thread.sleep(store.wakeAfterMs()!!.toLong())
                 check(store.runOne() && view.snapshot(null)!!.updated!!.items.size == 10)
                 view.unsubscribe()
             }

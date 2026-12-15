@@ -58,7 +58,16 @@ fn bounded_chain_shares_requests_and_discards_obsolete_tokens() {
         }),
     );
     assert_eq!(p.snapshot(a, t).unwrap().value.unwrap().items, [100]);
+    let before = p.snapshot(a, t).unwrap();
     assert!(p.set_filter(a, "b".into(), t));
+    let during = p.snapshot(a, t).unwrap();
+    assert!(during.previous);
+    assert_eq!(during.data_revision, before.data_revision);
+    assert_eq!(
+        p.visible(a, before.data_revision.unwrap(), 0..1, t),
+        Viewport::Ignored
+    );
+    assert!(p.set_filter_with(a, "c".into(), Default::default(), t));
     assert!(p.snapshot(a, t).unwrap().value.is_none());
     p.unsubscribe(a);
     p.unsubscribe(b);
