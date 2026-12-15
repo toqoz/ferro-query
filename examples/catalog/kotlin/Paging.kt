@@ -3,21 +3,27 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import uniffi.ferro_catalog.*
 
-private data class PageState(val rows: Rows?)
+private data class PageState(val rows: FeedRows?)
 
 fun checkPaging() = runBlocking {
     withTimeout(10_000) {
-        Feed().use { feed ->
-            val driver = QueryDriver(this, feed::runOne, { null }, feed::takeChanged)
+        FeedStore(0u).use { store ->
+            val feed = store.observe(10_000u)
+            val driver = QueryDriver(this, store::runOne, store::wakeAfterMs, store::takeChanged)
             try {
                 val pages = driver.observe<Feed, PageState>(
                     open = { feed },
                     token = { it.token() },
-                    read = { f, last -> PageState(f.rows(last?.rows?.revision) ?: last?.rows) },
+                    read = { f, last ->
+                        f.snapshot(last?.rows?.revision)?.let {
+                            check(it.error == null)
+                            PageState(it.updated ?: last?.rows)
+                        }
+                    },
                     release = { it.unsubscribe() },
                 )
                 var forward = true
-                var previous: Rows? = null
+                var previous: FeedRows? = null
                 pages.mapNotNull { it.rows }.distinctUntilChangedBy { it.revision }.first { rows ->
                     check(rows.items.size == 250)
                     previous?.let { last ->
@@ -42,6 +48,7 @@ fun checkPaging() = runBlocking {
                 }
             } finally {
                 driver.stop()
+                feed.close()
             }
         }
     }

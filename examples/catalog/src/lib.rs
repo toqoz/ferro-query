@@ -1,13 +1,15 @@
 //! A generated UniFFI search and a hand-written paging example.
 uniffi::setup_scaffolding!();
-mod feed;
+pub mod feed;
+pub struct Products;
+pub struct Languages;
 
 #[derive(Clone, uniffi::Enum)]
 pub enum SearchFailure {
     PrefixTooLong,
 }
 
-#[ferro_query_uniffi::query(Search)]
+#[ferro_query_uniffi::query(Search, reads = [Products, Languages])]
 fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
     if prefix.chars().count() > 64 {
         return Err(SearchFailure::PrefixTooLong);
@@ -68,5 +70,65 @@ mod tests {
         assert!(
             matches!(h.snapshot(None).unwrap().payload,SearchPayload::Updated{value} if value==["new"])
         );
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::{feed::*, *};
+    use ferro_query::changes::ChangeBus;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+
+    #[test]
+    fn one_commit_reaches_only_matching_stores_once() {
+        let bus = ChangeBus::default();
+        let searches = SearchStore::new(2);
+        let pages = FeedStore::new(2);
+        let a = searches.observe("r".into(), 0, true);
+        let b = pages.observe(10_000);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        let _s = searches.listen(&bus, move || {
+            w.fetch_add(1, SeqCst);
+        });
+        let w = wakes.clone();
+        let _p = pages.listen(&bus, move || {
+            w.fetch_add(1, SeqCst);
+        });
+        assert!(searches.run_one() && pages.run_one());
+        let rev = b.snapshot(None).unwrap().revision;
+        bus.changed::<Languages>();
+        assert_eq!(wakes.load(SeqCst), 1);
+        assert!(searches.run_one() && !pages.run_one());
+        bus.commit(|batch| {
+            batch.mark::<Products>();
+            batch.mark::<Languages>();
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(wakes.load(SeqCst), 3);
+        assert!(searches.run_one() && pages.run_one());
+        assert!(b.snapshot(rev).unwrap().updated.is_none());
+        assert!(a.snapshot(None).unwrap().error.is_none());
+    }
+
+    #[test]
+    fn identical_windows_share_a_read_and_keep_separate_anchors() {
+        let pages = FeedStore::new(1);
+        let a = pages.observe(10_000);
+        let b = pages.observe(10_000);
+        assert!(pages.run_one() && !pages.run_one());
+        let rev = a.snapshot(None).unwrap().revision.unwrap();
+        assert!(b.visible(rev, 230, 240));
+        assert!(pages.run_one());
+        assert!(!b.visible(rev, 0, 10));
+        assert!(a.snapshot(Some(rev)).unwrap().updated.is_none());
+        assert_eq!(b.snapshot(None).unwrap().updated.unwrap().items[125], 235);
+        pages.refresh();
+        assert!(pages.run_one() && pages.run_one() && !pages.run_one());
+        assert_eq!(b.snapshot(None).unwrap().updated.unwrap().items[125], 230);
     }
 }

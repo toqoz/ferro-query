@@ -9,7 +9,7 @@ The Rust core has no dependencies. A [working UniFFI example](examples/catalog) 
 The optional `ferro-query-uniffi` macro generates the store, observer handle, snapshot, phase, and payload types. UniFFI turns those types into Swift and Kotlin bindings. The original function stays directly callable in Rust.
 
 ```rust,ignore
-#[ferro_query_uniffi::query(Search)]
+#[ferro_query_uniffi::query(Search, reads = [Products, Languages])]
 fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
     if prefix.chars().count() > 64 {
         return Err(SearchFailure::PrefixTooLong);
@@ -23,7 +23,7 @@ fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
 }
 ```
 
-See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/catalog/swift/Reactive.swift), and [Kotlin Flow](examples/catalog/kotlin/Reactive.kt). The macro handles synchronous single-key queries. Paging still uses a [handwritten bridge](examples/catalog/src/feed.rs).
+See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/catalog/swift/Reactive.swift), and [Kotlin Flow](examples/catalog/kotlin/Reactive.kt). Use [infinite_query](examples/catalog/src/feed.rs) to generate the equivalent paging store and handle.
 
 ## Try it
 

@@ -3,6 +3,7 @@
 //! Each store is an isolation boundary for one account and one result type.
 #![forbid(unsafe_code)]
 
+pub mod changes;
 pub mod paging;
 pub mod window;
 

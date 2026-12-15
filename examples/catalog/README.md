@@ -43,3 +43,28 @@ Use the dependencies in [Cargo.toml](Cargo.toml) and call `uniffi::setup_scaffol
 - `SearchSnapshot.error` carries the typed error. A failed search can still show the previous successful results.
 
 Use a unique type prefix for every macro invocation. The generated bridge assumes the crate names ferro_query and uniffi. Fallible reads must return errors rather than panic across the language boundary.
+
+## Notify related queries
+
+Declare dependencies with `reads = [Products, Languages]`. Marker types identify collections without requiring a database. Create one `ChangeBus` per session and retain the registrations. Readers of multiple changed collections receive one refresh per commit. Use a wake callback that schedules work on the appropriate driver. Do not capture a strong reference to its owner if that owner also retains the registration.
+
+```rust
+let bus = ferro_query::changes::ChangeBus::default();
+let searches = SearchStore::new(8);
+let pages = feed::FeedStore::new(2);
+let search_listener = searches.listen(&bus, wake_search);
+let page_listener = pages.listen(&bus, wake_pages);
+bus.commit(|batch| {
+    batch.mark::<Products>();
+    batch.mark::<Languages>();
+    transaction.commit()
+})?;
+```
+
+The closure must commit before returning success. An error suppresses notification. With an existing transaction manager, call `bus.changed::<Products>()` after the commit. This layer invalidates a whole store. For per-key dependencies use the core Store's changed method.
+
+## Generate a paged store
+
+`#[ferro_query_uniffi::infinite_query(Feed, cursor = row_key, limit = 250, margin = 15, reads = [Products])]` takes a function from `Request<Filter, Cursor>` to `Result<Window<Row>, Error>`. The cursor function accepts a borrowed row and returns its stable, unique sort key. The filter, row, and error cross UniFFI. The cursor stays in Rust.
+
+Call `FeedStore.observe` for each list. Report half-open visible ranges with the revision of the displayed array. A true return means the request changed and the driver should wake. Use the updated rows when present. Otherwise reuse the current rows if the revision matches. Handle source and invalid-window errors separately. See the [integration tests](src/lib.rs) for shared loads and invalidation.

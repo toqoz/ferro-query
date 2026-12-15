@@ -1,16 +1,19 @@
 struct PageState: Sendable {
-    let rows: Rows?
+    let rows: FeedRows?
 }
 
 func checkPaging() async {
-    let feed = Feed()
-    let driver = QueryDriver(runOne: { feed.runOne() }, wakeAfterMs: { nil },
-                             takeChanged: { feed.takeChanged() })
+    let store = FeedStore(idleLimit: 0)
+    let feed = store.observe(filter: 10_000)
+    let driver = QueryDriver(runOne: { store.runOne() }, wakeAfterMs: { nil },
+                             takeChanged: { store.takeChanged() })
     let subscription: Subscription<PageState> = driver.observe(token: feed.token(), read: { last in
-        PageState(rows: feed.rows(applied: last?.rows?.revision) ?? last?.rows)
+        guard let snapshot = feed.snapshot(applied: last?.rows?.revision) else { return nil }
+        precondition(snapshot.error == nil)
+        return PageState(rows: snapshot.updated ?? last?.rows)
     }, release: { feed.unsubscribe() })
     defer { subscription.cancel() }
-    var previous: Rows?
+    var previous: FeedRows?
     var forward = true
     for await state in subscription.values {
         guard let rows = state.rows, rows.revision != previous?.revision else { continue }
