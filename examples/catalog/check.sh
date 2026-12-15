@@ -13,12 +13,18 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 bash generate.sh "$gen" "$out"
 
+if [[ "${FERRO_BENCH:-}" == 1 ]]; then
+    cargo build --release --locked
+    out="$target/release"
+fi
+
 case "${1:-both}" in
   swift|kotlin|both) ;;
   *) echo "Usage: bash check.sh [swift|kotlin|both]" >&2; exit 1 ;;
 esac
 if [[ "${1:-both}" != kotlin ]]; then
     swift_flags=(-swift-version 6)
+    if [[ "${FERRO_BENCH:-}" == 1 ]]; then swift_flags+=(-O); fi
     if [[ "${FERRO_OBSERVATION:-}" == 1 ]]; then
         swift_flags+=(-D FERRO_OBSERVATION)
     fi

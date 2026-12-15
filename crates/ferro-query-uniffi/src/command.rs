@@ -11,6 +11,7 @@ pub struct Args {
     name: Option<Ident>,
     writes: Vec<Type>,
     parallel: bool,
+    item: Option<syn::Path>,
 }
 
 impl Parse for Args {
@@ -22,12 +23,14 @@ impl Parse for Args {
         } else {
             None
         };
+        let mut item = None;
         let mut writes = None;
         let mut parallel = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             match key.to_string().as_str() {
+                "item" if item.is_none() => item = Some(input.parse()?),
                 "writes" if writes.is_none() => {
                     let body;
                     bracketed!(body in input);
@@ -63,6 +66,7 @@ impl Parse for Args {
             name,
             writes: writes.ok_or_else(|| input.error("expected writes = [Collection]"))?,
             parallel: parallel.unwrap_or(false),
+            item,
         })
     }
 }
@@ -108,6 +112,18 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let command = format_ident!("{name}Command");
     let outcome = format_ident!("{name}Outcome");
     let writes = args.writes;
+    let mark = if let Some(item) = args.item {
+        if writes.len() != 1 {
+            return Err(Error::new_spanned(
+                item,
+                "item requires exactly one write collection",
+            ));
+        }
+        let collection = &writes[0];
+        quote!(changes.mark_item::<#collection>(#item(input));)
+    } else {
+        quote!(let _ = input; #(changes.mark::<#writes>();)*)
+    };
     let parallel = args.parallel;
     let policy = if parallel {
         quote!(Parallel)
@@ -147,10 +163,10 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 writer: impl Fn(#input) -> ::std::result::Result<#output, #error> + Send + Sync + 'static,
             ) -> ::std::sync::Arc<Self> {
                 ::std::sync::Arc::new(Self {
-                    inner: ::ferro_query::command::Command::new(
+                    inner: ::ferro_query::command::Command::scoped(
                         bus.clone(),
                         ::ferro_query::command::Concurrency::#policy,
-                        |changes| { #(changes.mark::<#writes>();)* },
+                        |changes,input| { #mark },
                         writer,
                     ),
                 })

@@ -11,6 +11,9 @@ fun checkCommands() = runBlocking {
             val feed = FeedQueries(this, feeds)
             val create = session.add()
             val delete = session.remove()
+            val details = session.details()
+            val detail = DetailQueries(this, details)
+            val rename = session.rename()
             try {
                 coroutineScope {
                     val add = AddProductAction(create)
@@ -29,7 +32,15 @@ fun checkCommands() = runBlocking {
                     expect(listOf("Rust"), listOf(1u))
                     check(add("Rust") == AddProductOutcome.Failed(WriteFailure.DUPLICATE))
                     check(add.error.value == WriteFailure.DUPLICATE && !add.isRunning.value)
-                    check(remove("Rust") == RemoveProductOutcome.Success)
+                    detail.setPaused(true)
+                    val item = detail.observe(MutableStateFlow(1u), placeholder = "Summary").stateIn(this)
+                    check(item.value.isPlaceholderData && item.value.data == "Summary")
+                    detail.setPaused(false)
+                    item.first { !it.isPlaceholderData && it.data == "Rust" }
+                    check(RenameProductAction(rename)(Rename(1u, "Ruby")) == RenameProductOutcome.Success)
+                    expect(listOf("Ruby"), listOf(1u))
+                    item.first { it.data == "Ruby" }
+                    check(remove("Ruby") == RemoveProductOutcome.Success)
                     expect(emptyList(), emptyList())
                     check(add("Swift") == AddProductOutcome.Success("Swift"))
                     check(add.error.value == null)
@@ -37,6 +48,9 @@ fun checkCommands() = runBlocking {
                     coroutineContext.cancelChildren()
                 }
             } finally {
+                detail.stop()
+                details.close()
+                rename.close()
                 search.stop()
                 feed.stop()
                 create.close()

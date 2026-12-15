@@ -1,7 +1,18 @@
 @MainActor
 func checkPaging() async throws {
     let store = FeedStore(idleLimit: 0)
-    let feed = FeedQueries(store).observed(10_000)
+    let queries = FeedQueries(store)
+    let anchored = queries.observed(10_000, anchor: 500)
+    let load = Task { await anchored.run() }
+    let limit = ContinuousClock.now + .seconds(5)
+    while anchored.data == nil {
+        precondition(ContinuousClock.now < limit)
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    precondition(anchored.data![anchored.window!.anchorIndex!] == 500)
+    load.cancel()
+    await load.value
+    let feed = queries.observed(10_000)
     let task = Task { await feed.run() }
     let deadline = ContinuousClock.now + .seconds(12)
     var previous: [UInt32]?
@@ -42,4 +53,30 @@ func checkPaging() async throws {
     store.refresh()
     precondition(!store.runOne())
     print("Swift paging passed")
+}
+
+@MainActor
+func checkForward() async throws {
+    let store = RecentStore(idleLimit: 1)
+    let model = RecentQueries(store).observed(225)
+    let task = Task { await model.run() }
+    let deadline = ContinuousClock.now + .seconds(5)
+    var revision: UInt64?
+    var end: UInt32 = 0
+    while end < 225 {
+        precondition(ContinuousClock.now < deadline)
+        guard let rows = model.data, let current = model.revision, current != revision else {
+            try await Task.sleep(for: .milliseconds(1))
+            continue
+        }
+        end = min(end + 50, 225)
+        let start = end > 150 ? ((end - 1) / 50 - 2) * 50 : 0
+        precondition(rows == Array(start..<end))
+        revision = current
+        if end < 225 { model.visible(revision: current, range: (rows.count - 1)..<rows.count) }
+    }
+    precondition(store.edgeWaits() == 4 && model.window?.hasAfter == false)
+    task.cancel()
+    await task.value
+    print("Swift continuation tokens passed")
 }

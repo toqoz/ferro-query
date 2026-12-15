@@ -1,23 +1,49 @@
 //! Account-scoped invalidation. A marker type names a logical collection.
 //! Publish only after durable commit. No process-global subscription registry.
 use std::{
-    any::TypeId,
-    collections::HashSet,
+    any::{Any, TypeId},
+    collections::{HashMap, HashSet},
+    hash::Hash,
     sync::{Arc, Mutex, Weak},
 };
 
+/// Fix the ID type for a collection at compile time.
+pub trait Collection: 'static {
+    type Id: Eq + Hash + Send + Sync + 'static;
+}
+
 #[derive(Default)]
-pub struct Changes(HashSet<TypeId>);
+pub struct Changes {
+    all: HashSet<TypeId>,
+    items: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+}
 
 impl Changes {
     pub fn mark<T: 'static>(&mut self) {
-        self.0.insert(TypeId::of::<T>());
+        self.all.insert(TypeId::of::<T>());
+    }
+
+    pub fn mark_item<T: Collection>(&mut self, id: T::Id) {
+        self.items
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(HashSet::<T::Id>::new()))
+            .downcast_mut::<HashSet<T::Id>>()
+            .unwrap()
+            .insert(id);
+    }
+
+    pub fn affects<T: Collection>(&self, id: &T::Id) -> bool {
+        self.all.contains(&TypeId::of::<T>())
+            || self
+                .items
+                .get(&TypeId::of::<T>())
+                .is_some_and(|ids| ids.downcast_ref::<HashSet<T::Id>>().unwrap().contains(id))
     }
 }
 
 struct Listener {
     reads: Vec<TypeId>,
-    callback: Box<dyn Fn() + Send + Sync>,
+    callback: Box<dyn Fn(&Changes) + Send + Sync>,
 }
 
 /// Drop to stop future deliveries. An already dispatched callback may finish.
@@ -36,6 +62,14 @@ impl ChangeBus {
         &self,
         reads: &[TypeId],
         callback: impl Fn() + Send + Sync + 'static,
+    ) -> Registration {
+        self.listen_batch(reads, move |_| callback())
+    }
+
+    pub fn listen_batch(
+        &self,
+        reads: &[TypeId],
+        callback: impl Fn(&Changes) + Send + Sync + 'static,
     ) -> Registration {
         let listener = Arc::new(Listener {
             reads: reads.to_vec(),
@@ -64,15 +98,19 @@ impl ChangeBus {
     }
 
     pub fn publish(&self, batch: Changes) {
-        if batch.0.is_empty() {
+        if batch.all.is_empty() && batch.items.is_empty() {
             return;
         }
         // Keep callbacks outside the registry lock, including destructors of
         // captures that might themselves add or remove subscriptions.
         let listeners = self.listeners.lock().unwrap().clone();
         for listener in listeners.iter().filter_map(Weak::upgrade) {
-            if listener.reads.iter().any(|id| batch.0.contains(id)) {
-                (listener.callback)();
+            if listener
+                .reads
+                .iter()
+                .any(|id| batch.all.contains(id) || batch.items.contains_key(id))
+            {
+                (listener.callback)(&batch);
             }
         }
     }

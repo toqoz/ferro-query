@@ -13,9 +13,9 @@ public final class @NAME@Queries {
     private let store: @NAME@Store
     private let driver: QueryDriver
 
-    public init(_ store: @NAME@Store) {
+    public init(_ store: @NAME@Store, parallelism: Int = 2) {
         self.store = store
-        driver = QueryDriver(runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
+        driver = QueryDriver(parallelism: parallelism, runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
                              takeChanged: { store.takeChanged() })
         store.setWaker(callback: @NAME@DriverWake(driver))
     }
@@ -27,8 +27,8 @@ public final class @NAME@Queries {
     public func invalidate(_ key: @KEY@) { store.invalidate(key: key); driver.wake() }
 
     public func observed(_ key: @KEY@, debounceMs: UInt32 = 0, keepPrevious: Bool = false,
-                         loadingDelay: Duration = .milliseconds(150)) -> @NAME@Model {
-        @NAME@Model(key: key, loadingDelay: loadingDelay) { [store, driver] key in
+                         placeholder: @PLACEHOLDER@ = nil, loadingDelay: Duration = .milliseconds(150)) -> @NAME@Model {
+        @NAME@Model(key: key, placeholder: placeholder, loadingDelay: loadingDelay) { [store, driver] key in
             let handle = store.observe(key: key, debounceMs: debounceMs, keepPrevious: keepPrevious)
             let subscription: Subscription<@NAME@Model.Frame> = driver.observe(token: handle.token(), read: { old in
                 guard let next = handle.snapshot(applied: old?.revision) else { return nil }

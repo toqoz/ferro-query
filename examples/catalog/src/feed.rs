@@ -12,3 +12,22 @@ pub fn feed(request: Request<u32, u32>) -> Result<Window<u32>, SearchFailure> {
     let k = request.anchor.unwrap_or(0).min(end);
     Ok(request.collect((0..k).rev(), k..end))
 }
+
+use ferro_query::forward::ForwardPage;
+
+/// Simulate a service that can only resume from a continuation token.
+#[ferro_query_uniffi::infinite_query(Recent, reads = [Products], forward = 3, limit = 50, margin = 10)]
+pub fn recent(req: Request<u32, String>) -> Result<ForwardPage<u32, String>, SearchFailure> {
+    let start = match req.anchor {
+        None => 0,
+        Some(token) => token
+            .strip_prefix("after-")
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(SearchFailure::InvalidToken)?,
+    };
+    let end = start.saturating_add(req.limit.get() as u32).min(req.filter);
+    Ok(ForwardPage {
+        items: (start..end).collect(),
+        next: (end < req.filter).then(|| format!("after-{end}")),
+    })
+}

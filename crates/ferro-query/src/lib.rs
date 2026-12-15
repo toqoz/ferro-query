@@ -5,6 +5,7 @@
 
 pub mod changes;
 pub mod command;
+pub mod forward;
 pub mod paging;
 pub mod window;
 
@@ -401,12 +402,6 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             .iter_mut()
             .filter_map(|(id, w)| std::mem::take(&mut w.dirty).then_some(*id))
             .collect()
-    }
-
-    fn current_value(&self, id: Observer, revision: u64) -> Option<&V> {
-        let watch = self.watches.get(&id)?;
-        let (current, value) = self.entries[&watch.key].data.as_ref()?;
-        (*current == revision).then_some(value.as_ref())
     }
 
     pub fn snapshot(&self, id: Observer, now: Instant) -> Option<Snapshot<V, E>> {

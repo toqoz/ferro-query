@@ -192,3 +192,21 @@ fn filter_switch_discards_previous_window_and_late_work() {
     p.complete(late, Ok(old));
     assert_eq!(p.snapshot(id, t).unwrap().value.unwrap().items, [0, 1]);
 }
+
+#[test]
+fn edge_waits_count_a_delayed_shift_once_per_revision() {
+    let t = Instant::now();
+    let rows = (0..1000).collect();
+    let mut pages = pager();
+    let id = pages.observe((), None, t);
+    drain(&mut pages, &rows, t);
+    let revision = view(&pages, id, t).0;
+    assert_eq!(pages.visible(id, revision, 230..240, t), Viewport::Shifted);
+    assert_eq!(pages.edge_waits(), 0);
+    pages.visible(id, revision, 240..250, t);
+    pages.visible(id, revision, 242..250, t);
+    assert_eq!(pages.edge_waits(), 1);
+    drain(&mut pages, &rows, t);
+    pages.visible(id, revision, 240..250, t);
+    assert_eq!(pages.edge_waits(), 1);
+}

@@ -25,6 +25,7 @@ pub fn query(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
+    let (api, read) = crate::args::reader(&function, args.block_on.as_ref())?;
     let name = args.name;
     if args.paging_options {
         return Err(Error::new(
@@ -32,10 +33,9 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
             "paging options require infinite_query",
         ));
     }
-    let registration = args::registration(&args.reads);
-    let (key, value, error) = signature(&function)?;
+    let registration = args::registration(&args.reads, args.item.as_ref());
+    let (key, value, error) = signature(&api)?;
 
-    let read = &function.sig.ident;
     let store = format_ident!("{name}Store");
     let wake = format_ident!("{name}Wake");
     let signal = crate::args::signal(&store, &wake);
@@ -115,7 +115,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
         impl #store {
             #[uniffi::constructor]
             pub fn new(idle_limit: u32) -> ::std::sync::Arc<Self> {
-                Self::with_reader(idle_limit, self::#read)
+                Self::with_reader(idle_limit, #read)
             }
             pub fn observe(
                 &self,

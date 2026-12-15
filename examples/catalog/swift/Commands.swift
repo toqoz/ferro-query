@@ -36,7 +36,28 @@ func checkCommands() async throws {
     } catch AddProductActionError.failed(.duplicate) {
         precondition(add.error == .duplicate && !add.isRunning)
     }
-    try await remove("Rust")
+    let details = DetailQueries(session.details())
+    details.setPaused(true)
+    let detail = details.observed(1, placeholder: "Summary")
+    precondition(detail.isPlaceholderData && detail.data == "Summary")
+    let load = Task { await detail.run() }
+    let deadline = ContinuousClock.now + .seconds(5)
+    details.setPaused(false)
+    while detail.data != "Rust" {
+        precondition(ContinuousClock.now < deadline)
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    precondition(!detail.isPlaceholderData)
+    let rename = RenameProductAction(session.rename())
+    try await rename(Rename(id: 1, name: "Ruby"))
+    try await expect(["Ruby"], [1])
+    while detail.data != "Ruby" {
+        precondition(ContinuousClock.now < deadline)
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    load.cancel()
+    await load.value
+    try await remove("Ruby")
     try await expect([], [])
     _ = try await add("Swift")
     precondition(add.error == nil)

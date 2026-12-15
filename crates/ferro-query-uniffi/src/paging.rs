@@ -28,28 +28,58 @@ fn params<'a>(ty: &'a Type, name: &str, count: usize) -> syn::Result<Vec<&'a Typ
 }
 
 pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
-    let (request, window, error) = signature(&function)?;
+    let (api, read) = crate::args::reader(&function, args.block_on.as_ref())?;
+    let (request, window, error) = signature(&api)?;
     let parts = params(request, "Request", 2)?;
     let (filter, key) = (parts[0], parts[1]);
-    let row = params(window, "Window", 1)?[0];
     let name = args.name;
-    let cursor = args
-        .cursor
-        .ok_or_else(|| Error::new(name.span(), "specify cursor = path_to_row_key_function"))?;
     let limit = args.limit;
     let margin = args.margin;
-    if limit < 3 || limit > u32::MAX as usize || margin >= limit.div_ceil(2) - 1 {
-        return Err(Error::new(name.span(), "invalid window limit or margin"));
+    let (row, pager, mode) = if let Some(retain) = args.forward {
+        if args.cursor.is_some()
+            || retain < 2
+            || limit == 0
+            || margin >= limit
+            || limit.saturating_mul(retain) > u32::MAX as usize
+        {
+            return Err(Error::new(
+                name.span(),
+                "forward requires at least two pages, a valid limit and margin, and no cursor function",
+            ));
+        }
+        (
+            params(window, "ForwardPage", 2)?[0],
+            quote!(::ferro_query::forward::ForwardPager),
+            quote!(#retain),
+        )
+    } else {
+        let cursor = args.cursor.ok_or_else(|| {
+            Error::new(
+                name.span(),
+                "specify cursor = row_key or forward = retained_page_count",
+            )
+        })?;
+        if limit < 3 || limit > u32::MAX as usize || margin >= limit.div_ceil(2) - 1 {
+            return Err(Error::new(name.span(), "invalid window limit or margin"));
+        }
+        (
+            params(window, "Window", 1)?[0],
+            quote!(::ferro_query::paging::Pager),
+            quote!(#cursor),
+        )
+    };
+    if let Some(item) = args.item {
+        return Err(Error::new_spanned(item, "paged collections read all items"));
     }
-    let listen = registration(&args.reads);
-    let read = &function.sig.ident;
+    let listen = registration(&args.reads, None);
+
     let store = format_ident!("{name}Store");
     let wake = format_ident!("{name}Wake");
     let signal = crate::args::signal(&store, &wake);
     let snapshot = format_ident!("{name}Snapshot");
     let rows = format_ident!("{name}Rows");
     let failure = format_ident!("{name}PageError");
-    let shared = quote!(::std::sync::Arc<::std::sync::Mutex<::ferro_query::paging::Pager<#filter,#key,#row,#error>>>);
+    let shared = quote!(::std::sync::Arc<::std::sync::Mutex<#pager<#filter,#key,#row,#error>>>);
     Ok(quote! {
         #function
         #signal
@@ -113,11 +143,11 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 + Sync
                 + 'static,
             ) -> ::std::sync::Arc<Self> {
-                let pager = ::ferro_query::paging::Pager::new(
+                let pager = #pager::new(
                     ::std::num::NonZeroUsize::new(#limit).unwrap(),
                     #margin,
                     idle_limit as usize,
-                    #cursor,
+                    #mode,
                 );
                 ::std::sync::Arc::new(Self {
                     inner: ::std::sync::Arc::new(::std::sync::Mutex::new(pager)),
@@ -125,6 +155,15 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                     connection: ::std::sync::Mutex::new(None),
                     reader: ::std::sync::Arc::new(reader),
                 })
+            }
+
+        }
+
+        #[::uniffi::export]
+        impl #store {
+            #[uniffi::constructor]
+            pub fn new(idle_limit: u32) -> ::std::sync::Arc<Self> {
+                Self::with_reader(idle_limit, #read)
             }
             pub fn observe_at(
                 &self,
@@ -141,20 +180,13 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                     id,
                 })
             }
-        }
-
-        #[::uniffi::export]
-        impl #store {
-            #[uniffi::constructor]
-            pub fn new(idle_limit: u32) -> ::std::sync::Arc<Self> {
-                Self::with_reader(idle_limit, self::#read)
-            }
             pub fn observe(
                 &self,
                 filter: #filter,
             ) -> ::std::sync::Arc<#name> {
                 self.observe_at(filter, None)
             }
+            pub fn edge_waits(&self) -> u64 {self.inner.lock().unwrap().edge_waits()}
             pub fn observer_count(&self) -> u64 {
                 self.inner.lock().unwrap().observer_count() as u64
             }

@@ -1,0 +1,50 @@
+# Mobile catalog
+
+The two app targets use the same Rust session with 10,000 in-memory records. They start near ID 100500, fetch windows of 250 rows and shift within 15 rows of an edge. Search, open a row, rename it, or simulate synchronization with **Sync +10**. Relaunching resets the fixture. These are device samples, separate from the desktop checks.
+
+## Build
+
+Run commands from this directory. Use a Rust toolchain with the device target installed. The preparation script builds the host library for code generation and the release library for a physical ARM64 device. Run it again after changing the Rust API.
+
+### iOS
+
+Use a Mac with Xcode 16 or later and XcodeGen.
+
+```sh
+rustup target add aarch64-apple-ios
+bash prepare.sh ios
+open ios/Catalog.xcodeproj
+```
+
+Select the signing team and a physical iOS 18 or newer device. The sample includes the Swift adapter sources directly.
+
+### Android
+
+Use JDK 17, Gradle 8.14.3, Android SDK 36, the NDK, and cargo-ndk. Point ANDROID_HOME and ANDROID_NDK_HOME at the installed tools.
+
+```sh
+rustup target add aarch64-linux-android
+bash prepare.sh android
+gradle -p android assembleDebug
+```
+
+Android Studio can open the android directory after preparation. Use an ARM64 device. The debug APK is for functional checks. Profile an optimized build signed locally.
+
+## Compare the list drivers
+
+The default launch uses the generated directory query. Relaunch with the Xcode scheme argument `-manual` or an Android intent extra to compare the direct UniFFI implementation.
+
+```sh
+adb shell am start -S -n dev.ferro.catalog/.MainActivity --ez manual true
+```
+
+The [Swift](../swift/ManualDirectory.swift) and [Kotlin](../kotlin/ManualDirectory.kt) baselines own their pagination and refresh decisions. They use the same native list, detail query, write commands and bounded Rust reader. Only the list path changes. Both implementations are linked in the sample, so compare binary size in separate builds if that matters.
+
+## Device checklist
+
+- On first display, scroll until a row is partly clipped. Record its ID and offset, sync ten rows, and compare both values after settling. Repeat while scrolling and at the head.
+- Open a row and rename it. Verify the new label in the list. Search for the new name and clear the filter. Rapidly alternate filters and check for stale rows.
+- Scroll forward and back through 10,000 rows. Repeat after backgrounding the app. Check observer counts after disposal and record the change in edge waits.
+- Use Instruments or Perfetto to record cold launch, input-to-display, p95 and p99 frame durations, memory high-water mark and time spent crossing the native boundary. Use the same device and fixture across runs. Record device, OS and build profile.
+
+The [host comparison](../README.md) compares direct and generated calls without a UI. It cannot measure layout, animation, device memory or binary size deltas between complete applications.

@@ -5,7 +5,11 @@ fun main() {
     checkRows()
     checkReactive()
     checkCommands()
+    checkWorkers()
     checkPaging()
+    checkForward()
+    checkDirectory()
+    checkManualModel()
     SearchStore(8u).use { catalog ->
         val a = catalog.observe("ru", 0u, true)
         check(catalog.runOne())

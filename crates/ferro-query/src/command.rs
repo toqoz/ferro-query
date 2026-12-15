@@ -21,7 +21,12 @@ pub struct Command<I, O, E> {
     policy: Concurrency,
     running: AtomicBool,
     write: Box<dyn Fn(I) -> Result<O, E> + Send + Sync>,
-    mark: fn(&mut Changes),
+    mark: Mark<I>,
+}
+
+enum Mark<I> {
+    All(fn(&mut Changes)),
+    Scoped(fn(&mut Changes, &I)),
 }
 
 struct Permit<'a>(&'a AtomicBool);
@@ -43,7 +48,22 @@ impl<I, O, E> Command<I, O, E> {
             policy,
             running: AtomicBool::new(false),
             write: Box::new(write),
-            mark,
+            mark: Mark::All(mark),
+        }
+    }
+
+    pub fn scoped(
+        bus: ChangeBus,
+        policy: Concurrency,
+        mark: fn(&mut Changes, &I),
+        write: impl Fn(I) -> Result<O, E> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            bus,
+            policy,
+            running: AtomicBool::new(false),
+            write: Box::new(write),
+            mark: Mark::Scoped(mark),
         }
     }
 
@@ -58,9 +78,11 @@ impl<I, O, E> Command<I, O, E> {
             }
         };
         self.bus.commit(|changes| {
-            let output = (self.write)(input).map_err(CommandError::Failed)?;
-            (self.mark)(changes);
-            Ok(output)
+            match self.mark {
+                Mark::All(mark) => mark(changes),
+                Mark::Scoped(mark) => mark(changes, &input),
+            }
+            (self.write)(input).map_err(CommandError::Failed)
         })
     }
 }

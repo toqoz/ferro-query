@@ -12,9 +12,9 @@ public final class @NAME@Queries {
     private let store: @NAME@Store
     private let driver: QueryDriver
 
-    public init(_ store: @NAME@Store) {
+    public init(_ store: @NAME@Store, parallelism: Int = 2) {
         self.store = store
-        driver = QueryDriver(runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
+        driver = QueryDriver(parallelism: parallelism, runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
                              takeChanged: { store.takeChanged() })
         store.setWaker(callback: @NAME@DriverWake(driver))
     }
@@ -23,9 +23,10 @@ public final class @NAME@Queries {
     public func wake() { driver.wake() }
     public func setPaused(_ paused: Bool) { store.setPaused(paused: paused); driver.wake() }
 
-    public func observed(_ key: @KEY@, loadingDelay: Duration = .milliseconds(150)) -> @NAME@Model {
-        @NAME@Model(key: key, loadingDelay: loadingDelay) { [store, driver] key in
-            let handle = store.observe(filter: key)
+    public func observed(_ key: @KEY@, anchor: @ANCHOR@ = nil, loadingDelay: Duration = .milliseconds(150)) -> @NAME@Model {
+        let initialKey = key
+        return @NAME@Model(key: key, loadingDelay: loadingDelay) { [store, driver] key in
+            let handle = store.observeAt(filter: key, anchor: key == initialKey ? anchor : nil)
             let subscription: Subscription<@NAME@Model.Frame> = driver.observe(token: handle.token(), read: { old in
                 guard let next = handle.snapshot(applied: old?.revision) else { return nil }
                 let cached = old?.revision == next.revision ? old : nil
@@ -40,10 +41,8 @@ public final class @NAME@Queries {
             return QuerySession(subscription: subscription, setKey: { filter in
                 handle.setFilter(filter: filter)
                 driver.wake()
-            }, visible: { revision, range in
-                if handle.visible(revision: revision, start: UInt32(range.lowerBound), end: UInt32(range.upperBound)) {
-                    driver.wake()
-                }
+            }, visible: driver.viewport { revision, range in
+                handle.visible(revision: revision, start: UInt32(range.lowerBound), end: UInt32(range.upperBound))
             })
         }
     }

@@ -5,3 +5,10 @@ target/
 /adapters/.gradle/
 /adapters/.kotlin/
 /adapters/build/
+/examples/catalog/mobile/generated/
+/examples/catalog/mobile/ios/*.xcodeproj/
+/examples/catalog/mobile/android/.gradle/
+/examples/catalog/mobile/android/.kotlin/
+/examples/catalog/mobile/android/.idea/
+/examples/catalog/mobile/android/local.properties
+/examples/catalog/mobile/android/build/

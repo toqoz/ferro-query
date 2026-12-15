@@ -2,7 +2,9 @@
 
 Use one generated Queries instance per Rust store. Each instance owns a driver. Each driver drains observer tokens, reads complete values on background workers, and sleeps until the next deadline or an explicit wake. The generated methods wake the driver automatically. Stores connected to a session change bus wake automatically after a matching command commits. For changes outside the bus, invalidate the affected keys through the generated Queries instance. If Rust already queued the work, call wake directly.
 
-The driver schedules one read at a time. Mutating the Rust subscription directly while a read runs lets the scheduler skip obsolete keys. A slow blocking read still occupies the worker. Isolate unrelated slow sources in separate stores.
+Generated query drivers default to two concurrent readers per store. Set `parallelism` to 1 for a serial source. The Rust scheduler selects a ready key when a worker runs and admits only one read per key. Each call occupies one worker until completion. Use different stores when slow requests need separate worker budgets.
+
+The generated paging adapters conflate viewport events and call Rust off the UI thread. A range belongs to the displayed revision. Keep a stable item ID across refreshes. SwiftUI tracks the clipped leading row and adjusts its offset when idle. Compose uses the previous layout and requests its saved index and pixel offset before publishing the replacement. Neither adapter forces offset correction during a fling. Device layout checks are still required.
 
 ## Swift
 

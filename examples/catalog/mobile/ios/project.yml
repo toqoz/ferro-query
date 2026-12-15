@@ -1,0 +1,21 @@
+name: Catalog
+targets:
+  Catalog:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - CatalogApp.swift
+      - ../../swift/ManualDirectory.swift
+      - ../../../../adapters/swift
+      - ../generated/FerroModels.swift
+      - ../generated/ferro_catalog.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ferro.catalog
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../generated/ferro_catalogFFI.modulemap"
+        OTHER_LDFLAGS: "$(inherited) -L$(SRCROOT)/../generated -lferro_catalog"

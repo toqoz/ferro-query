@@ -67,6 +67,8 @@ pub struct Pager<F, K, T, E> {
     limit: NonZeroUsize,
     margin: usize,
     cursor: fn(&T) -> K,
+    edge_waits: u64,
+    last_edge: HashMap<Observer, u64>,
 }
 
 impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T, E> {
@@ -83,6 +85,8 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
             limit,
             margin,
             cursor,
+            edge_waits: 0,
+            last_edge: HashMap::new(),
         }
     }
 
@@ -138,13 +142,27 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         range: Range<usize>,
         now: Instant,
     ) -> Viewport {
-        // This hot path only needs a borrowed, current window. A previous
-        // window is display-only while a new request is pending.
-        let Some(window) = self.store.current_value(id, revision) else {
+        // Reported on the scroll path. Borrow the data without cloning an Arc.
+        let Some(watch) = self.store.watches.get(&id) else {
             return Viewport::Ignored;
         };
+        let entry = &self.store.entries[&watch.key];
+        let Some((current, window)) = entry.data.as_ref().or(watch.previous.as_ref()) else {
+            return Viewport::Ignored;
+        };
+        if *current != revision {
+            return Viewport::Ignored;
+        }
         let len = window.items.len();
         if range.is_empty() || range.end > len {
+            return Viewport::Ignored;
+        }
+        let at_edge =
+            (range.start == 0 && window.has_before) || (range.end == len && window.has_after);
+        if entry.data.is_none() {
+            if at_edge && entry.error.is_none() {
+                self.record_edge(id, revision);
+            }
             return Viewport::Ignored;
         }
         let position = self.positions.get_mut(&id).unwrap();
@@ -165,6 +183,9 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
                 limit: self.limit,
             };
             if self.store.switch(id, key, now) {
+                if at_edge && self.store.snapshot(id, now).is_some_and(|s| s.previous) {
+                    self.record_edge(id, revision);
+                }
                 return Viewport::Shifted;
             }
         }
@@ -236,7 +257,20 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         self.store.observer_count()
     }
 
+    fn record_edge(&mut self, id: Observer, revision: u64) {
+        if self.last_edge.insert(id, revision) != Some(revision) {
+            self.edge_waits = self.edge_waits.saturating_add(1);
+        }
+    }
+
+    /// Distinct observer/revision pairs that reached a nonterminal boundary
+    /// while the next window was unavailable. This measures demand, not frames.
+    pub fn edge_waits(&self) -> u64 {
+        self.edge_waits
+    }
+
     pub fn unsubscribe(&mut self, id: Observer) {
+        self.last_edge.remove(&id);
         self.positions.remove(&id);
         self.store.unsubscribe(id);
     }

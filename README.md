@@ -104,6 +104,16 @@ Overlapping calls on one command return Busy by default. This does not deduplica
 
 See the [session implementation](examples/catalog/src/writes.rs) and the [Swift](examples/catalog/swift/Commands.swift) and [Kotlin](examples/catalog/kotlin/Commands.kt) checks for both value and unit results.
 
+### Item dependencies
+
+Implement `changes::Collection` with an associated `Id` for a marker type. Use `#[query(Detail, reads = [Products], item = product_id)]` and `#[command(writes = [Products], item = renamed)]`. Selectors take a borrowed key or input and return the collection ID. A matching item wakes its detail and all lists reading the collection. A collection-wide write reaches every detail. Use `batch.mark_item::<Products>(id)` to publish the same change from a transaction. See [the rename example](examples/catalog/src/writes.rs).
+
+### Presentation and workers
+
+Use `details.observed(id, placeholder: summary)` in Swift or `details.rememberQuery(id, placeholder = summary)` in Compose. The placeholder is local to the observer, carries no cache revision and is identified by `isPlaceholderData`. It is replaced by the first result or cleared on failure. Use a separate model for each detail identity.
+
+The generated drivers default to two concurrent reads per store. Pass `parallelism` to the Queries constructor to change this bound. To use an async Rust reader, add `block_on = path_to_executor` to `query` or `infinite_query`. The app provides a function taking the future and returning its output. For example, a multi-thread runtime can drive it on a native read worker. The executor must make progress on that worker and supply any required I/O runtime. Each pending call occupies a worker. The core has no runtime dependency.
+
 ## Try it
 
 ```sh
@@ -193,13 +203,19 @@ pages.unsubscribe(view);
 
 Report visible indices against the revision currently displayed. When the viewport nears an edge the pager requests another bounded window around its midpoint. Size the window to fit the largest viewport plus a margin on each side. A source change calls for `refresh`, which follows the head or seeks around the first visible row. A stale notification cannot shift a newer window.
 
-Each active observer can retain a window. The idle cache limit applies separately. A shift may reread overlapping rows in one consistent snapshot. This version does not support forward-only network tokens.
+Each active observer can retain a window. The idle cache limit applies separately. A shift may reread overlapping rows in one consistent snapshot. Pass `anchor` to the generated observed or observe factory to start near a stable key. The store exposes `edgeWaits()` for counting reports at nonterminal boundaries while the next window is unavailable. Repeated reports for the same pending revision count once.
+
+### Forward-only tokens
+
+Use `#[infinite_query(Recent, forward = 3, limit = 50, margin = 10)]` for an endpoint returning `Result<ForwardPage<Row, Token>, Error>`. The [example](examples/catalog/src/feed.rs) uses an opaque string token in `Request::anchor`. A missing next token ends the list. Return unique, nonoverlapping rows and an advancing token. A repeated immediate token, over-limit response or empty nonterminal page fails without replacing visible rows.
+
+Here 3 is the number of pages retained per active observer. Earlier pages are discarded. A filter change starts a new chain. Refresh restarts at the head, including after an error. There is no random seek or restoration outside the retained rows.
 
 ### Bounded list reads
 
 [Seek](crates/ferro-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
 
-The source owns ordering, uniqueness, and snapshot consistency. The helper bounds iterator consumption. Database scan cost depends on the query and indexes. Native scroll restoration remains untested.
+The source owns ordering, uniqueness, and snapshot consistency. The helper bounds iterator consumption. Database scan cost depends on the query and indexes. The [mobile samples](examples/catalog/mobile) include a device checklist for scroll restoration.
 
 ## Development
 

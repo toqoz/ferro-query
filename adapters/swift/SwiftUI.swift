@@ -33,7 +33,10 @@ public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable
     private let loading: () -> Bool
     private let id: KeyPath<Row, ID>
     private let content: (Row) -> Content
-    @State private var top: ID?
+    @State private var position = ScrollPosition(idType: ID.self)
+    @State private var tracking = RowTracking<ID>()
+    @State private var pending: ID?
+    @State private var interacting = false
     @State private var visibleIDs: [ID] = []
 
     public init(_ model: QueryModel<Key, PageSlice<Row, Failure>>,
@@ -70,25 +73,82 @@ public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable
     public var body: some View {
         let page = read()
         ScrollView {
-            LazyVStack {
-                ForEach(page.items, id: id) { item in content(item) }
+            LazyVStack(spacing: 0) {
+                ForEach(page.items, id: id) { item in
+                    let key = item[keyPath: id]
+                    let space = identity
+                    let revision = page.revision
+                    let restoring = pending == key
+                    content(item)
+                        .onGeometryChange(for: RowGeometry.self) { proxy in
+                            let frame = proxy.frame(in: .scrollView)
+                            if !restoring && (frame.minY > 0 || frame.maxY <= 0) {
+                                return RowGeometry(revision: revision, y: 1, bottom: 1, contentY: 0)
+                            }
+                            return RowGeometry(revision: revision, y: frame.minY, bottom: frame.maxY,
+                                               contentY: proxy.frame(in: .named(space)).minY)
+                        } action: { geometry in
+                            guard geometry.revision == tracking.revision else { return }
+                            if pending == key {
+                                pending = nil
+                                if !interacting && abs(geometry.y - tracking.offset) > 0.5 {
+                                    position.scrollTo(y: max(0, geometry.contentY - tracking.offset))
+                                }
+                            } else if pending == nil && geometry.y <= 0 && geometry.bottom > 0 {
+                                tracking.first = key
+                                tracking.offset = geometry.y
+                            }
+                        }
+                }
             }
+            .coordinateSpace(name: identity)
             .scrollTargetLayout()
         }
-        .scrollPosition(id: $top, anchor: .top)
+        .scrollPosition($position, anchor: .top)
+        .onScrollPhaseChange { _, phase in
+            interacting = phase != .idle && phase != .animating
+            if interacting { pending = nil }
+        }
         .onScrollTargetVisibilityChange(idType: ID.self, threshold: 0.01) { ids in
             visibleIDs = ids
             report(ids, page: page)
         }
-        .onChange(of: page.revision) { _, _ in
-            if let top, !page.items.contains(where: { $0[keyPath: id] == top }),
-               let index = page.anchorIndex, page.items.indices.contains(index) {
-                self.top = page.items[index][keyPath: id]
+        .onChange(of: page.revision, initial: true) { old, revision in
+            tracking.revision = revision
+            pending = nil
+            if revision == nil {
+                position.scrollTo(edge: .top)
+                tracking.first = nil
+                tracking.offset = 0
+            } else if !interacting, let index = page.anchorIndex, page.items.indices.contains(index) {
+                let fallback = page.items[index][keyPath: id]
+                let retained = tracking.first.flatMap { first in
+                    page.items.contains { $0[keyPath: id] == first } ? first : nil
+                }
+                if (old == nil && index > 0) || (old != nil && tracking.first != nil) {
+                    let target = retained ?? fallback
+                    tracking.first = target
+                    pending = target
+                    position.scrollTo(id: target, anchor: .top)
+                }
             }
             report(visibleIDs, page: page)
         }
         .overlay { if loading() { ProgressView() } }
         .task(id: identity) { await run() }
     }
+}
+private struct RowGeometry: Equatable, Sendable {
+    let revision: UInt64?
+    let y: CGFloat
+    let bottom: CGFloat
+    let contentY: CGFloat
+}
+
+// Updating the saved offset must not invalidate the view on every pixel.
+private final class RowTracking<ID> {
+    var revision: UInt64?
+    var first: ID?
+    var offset: CGFloat = 0
 }
 #endif

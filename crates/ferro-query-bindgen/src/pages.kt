@@ -4,8 +4,8 @@ private class @NAME@DriverWake(driver: QueryDriver) : @NAME@Wake {
     override fun wake() { target.get()?.wake() }
 }
 
-class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store) {
-    private val driver = QueryDriver(scope, store::runOne, store::wakeAfterMs, store::takeChanged)
+class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store, parallelism: Int = 2) {
+    private val driver = QueryDriver(scope, store::runOne, store::wakeAfterMs, store::takeChanged, parallelism = parallelism)
     init { store.setWaker(@NAME@DriverWake(driver)) }
     fun wake() = driver.wake()
     fun refresh() { store.refresh(); wake() }
@@ -15,11 +15,12 @@ class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store) {
     fun observe(
         filter: @KEY@,
         ranges: Flow<Viewport>,
+        anchor: @ANCHOR@ = null,
         itemKey: (@VALUE@) -> Any,
     ): Flow<QueryResult<List<@VALUE@>, @ERROR@>> =
         driver.pages<@NAME@, @VALUE@, @ERROR@>(
             ranges = ranges,
-            open = { store.observe(filter) },
+            open = { store.observeAt(filter, anchor) },
             token = { it.token() },
             visible = { handle, v -> handle.visible(v.revision, v.start.toUInt(), v.end.toUInt()) },
             read = { handle, last ->

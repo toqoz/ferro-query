@@ -45,6 +45,7 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
     public private(set) var data: Data?
     public private(set) var error: Failure?
     public private(set) var isFetching = false
+    public private(set) var isPlaceholderData = false
     public private(set) var isPreviousData = false
     public private(set) var revision: UInt64?
     public private(set) var window: QueryWindow?
@@ -53,6 +54,7 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
         get { model.key }
         set {
             guard newValue != model.key else { return }
+            if isPlaceholderData { data = nil; isPlaceholderData = false }
             if !model.isRunning {
                 apply(Frame(revision: nil, data: nil, error: nil, isFetching: false, isPreviousData: false))
             }
@@ -61,15 +63,18 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
     }
 
     private let model: QueryModel<Key, Frame>
-    public init(key: Key, loadingDelay: Duration = .milliseconds(150),
+    public init(key: Key, placeholder: Data? = nil, loadingDelay: Duration = .milliseconds(150),
                 open: @escaping (Key) -> QuerySession<Key, Frame>) {
+        data = placeholder
+        isPlaceholderData = placeholder != nil
         model = QueryModel(key: key, loadingDelay: loadingDelay, loading: { $0.isFetching }, open: open)
     }
 
     // Compare with the last applied revision, not the previous producer frame.
     // The stream can skip the only frame that crossed the FFI with new data.
     func apply(_ frame: Frame) {
-        if revision != frame.revision {
+        if revision != frame.revision || (isPlaceholderData && frame.error != nil) {
+            if isPlaceholderData { isPlaceholderData = false }
             revision = frame.revision
             data = frame.data
         }

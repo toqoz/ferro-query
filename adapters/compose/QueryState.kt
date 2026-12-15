@@ -15,6 +15,8 @@ class QueryState<T, E> internal constructor() {
         private set
     var isFetching by mutableStateOf(false)
         private set
+    var isPlaceholderData by mutableStateOf(false)
+        private set
     var isPreviousData by mutableStateOf(false)
         private set
     var showLoading by mutableStateOf(false)
@@ -25,7 +27,8 @@ class QueryState<T, E> internal constructor() {
         private set
 
     internal fun apply(next: QueryResult<T, E>, show: Boolean) {
-        if (revision != next.revision) {
+        if (revision != next.revision || isPlaceholderData != next.isPlaceholderData) {
+            isPlaceholderData = next.isPlaceholderData
             revision = next.revision
             data = next.data
         }
@@ -47,12 +50,15 @@ class QueryState<T, E> internal constructor() {
 fun <T, E> Flow<QueryResult<T, E>>.rememberQueryState(
     lifecycle: Lifecycle,
     loadingDelayMillis: Long,
+    beforeApply: (QueryState<T, E>, QueryResult<T, E>) -> Unit = { _, _ -> },
 ): QueryState<T, E> {
     val state = remember(this, lifecycle, loadingDelayMillis) { QueryState<T, E>() }
+    val prepare by rememberUpdatedState(beforeApply)
     LaunchedEffect(state) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             try {
                 presented(loadingDelayMillis) { it.isFetching }.collect {
+                    if (state.revision != it.value.revision) prepare(state, it.value)
                     state.apply(it.value, it.showLoading)
                 }
             } finally {
@@ -84,4 +90,28 @@ fun <T, E> rememberViewport(
             } else Viewport(revision, first.index, last.index + 1)
         }.filterNotNull().collect { ranges.emit(it) }
     }
+}
+
+/** Snapshot the old layout before publishing new rows. Never interrupt a fling. */
+fun <T, E> restoreViewport(
+    old: QueryState<List<T>, E>,
+    next: QueryResult<List<T>, E>,
+    list: LazyListState,
+    key: (T) -> Any,
+) {
+    val rows = next.data ?: return
+    if (list.isScrollInProgress || rows.isEmpty()) return
+    val index = list.firstVisibleItemIndex
+    val prior = old.data
+    if (prior == null) {
+        val initial = next.window?.anchorIndex ?: return
+        if (initial in rows.indices && initial > 0) list.requestScrollToItem(initial)
+        return
+    }
+    val visible = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+    if (index !in prior.indices || key(prior[index]) != visible.key) return
+    if (index == 0 && old.window?.hasBefore == false && list.firstVisibleItemScrollOffset == 0) return
+    val target = rows.indexOfFirst { key(it) == visible.key }.takeIf { it >= 0 }
+        ?: next.window?.anchorIndex ?: return
+    if (target in rows.indices) list.requestScrollToItem(target, list.firstVisibleItemScrollOffset)
 }

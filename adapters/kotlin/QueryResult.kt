@@ -8,6 +8,7 @@ data class QueryResult<T, E>(
     val isPreviousData: Boolean,
     val error: E?,
     val window: WindowInfo? = null,
+    val isPlaceholderData: Boolean = false,
 )
 
 data class WindowInfo(

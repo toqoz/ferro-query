@@ -4,8 +4,8 @@ private class @NAME@DriverWake(driver: QueryDriver) : @NAME@Wake {
     override fun wake() { target.get()?.wake() }
 }
 
-class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store) {
-    private val driver = QueryDriver(scope, store::runOne, store::wakeAfterMs, store::takeChanged)
+class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store, parallelism: Int = 2) {
+    private val driver = QueryDriver(scope, store::runOne, store::wakeAfterMs, store::takeChanged, parallelism = parallelism)
     init { store.setWaker(@NAME@DriverWake(driver)) }
     fun wake() = driver.wake()
     fun refresh() { store.refresh(); wake() }
@@ -19,8 +19,12 @@ class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store) {
         debounceMs: UInt = 0u,
         keepPrevious: Boolean = false,
         @ITEM_KEY@
+        placeholder: @PLACEHOLDER@ = null,
     ): Flow<QueryResult<@VALUE@, @ERROR@>> = channelFlow {
-        val handle = store.observe(keys.value, debounceMs, keepPrevious)
+        val initial = keys.value
+        var preview = placeholder
+        if (preview != null) send(QueryResult<@VALUE@, @ERROR@>(null, preview, true, false, null, isPlaceholderData = true))
+        val handle = store.observe(initial, debounceMs, keepPrevious)
         val edits = launch {
             keys.collect { key -> handle.setKey(key); wake() }
         }
@@ -41,11 +45,14 @@ class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store) {
                     }
                 },
                 release = {},
-            ).collect { send(it) }
+            ).collect {
+                if (keys.value != initial || it.revision != null || it.error != null) preview = null
+                send(if (preview != null) it.copy(data = preview, isPlaceholderData = true) else it)
+            }
         } finally {
             withContext(NonCancellable) { edits.cancelAndJoin() }
             try { handle.unsubscribe() } finally { handle.close() }
             wake()
         }
-    }.conflate()
+    }.flowOn(Dispatchers.IO).conflate()
 }

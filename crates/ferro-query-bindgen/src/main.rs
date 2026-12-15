@@ -59,6 +59,7 @@ struct Model<'a> {
     value: &'a Type,
     error: &'a Type,
     paged: bool,
+    anchor: Option<&'a Type>,
 }
 
 fn models(group: &MetadataGroup) -> Result<Vec<Model<'_>>> {
@@ -111,7 +112,26 @@ fn models(group: &MetadataGroup) -> Result<Vec<Model<'_>>> {
                 })
                 .with_context(|| format!("missing {name}Payload.Updated"))?
         };
+        let anchor = if paged {
+            Some(
+                group
+                    .items
+                    .iter()
+                    .find_map(|i| match i {
+                        Metadata::Method(f)
+                            if f.self_name == m.self_name && f.name == "observe_at" =>
+                        {
+                            f.inputs.get(1).map(|p| &p.ty)
+                        }
+                        _ => None,
+                    })
+                    .context("missing observe_at anchor")?,
+            )
+        } else {
+            None
+        };
         result.push(Model {
+            anchor,
             name,
             key,
             value,
@@ -139,11 +159,23 @@ impl Model<'_> {
             "payload.value"
         };
         Ok(template
+            .replace(
+                "@ANCHOR@",
+                &self
+                    .anchor
+                    .map(|ty| native(ty, lang))
+                    .transpose()?
+                    .unwrap_or_default(),
+            )
             .replace("@ITEM_KEY@", &item_key)
             .replace("@PASS_KEY@", if list.is_some() { ", itemKey" } else { "" })
             .replace("@UPDATED@", reuse)
             .replace("@NAME@", &self.name.to_upper_camel_case())
             .replace("@KEY@", &native(self.key, lang)?)
+            .replace(
+                "@PLACEHOLDER@",
+                &format!("{}?", native(self.value, lang)?.trim_end_matches('?')),
+            )
             .replace("@VALUE@", &native(self.value, lang)?)
             .replace("@ERROR@", &native(self.error, lang)?))
     }
@@ -330,6 +362,7 @@ mod tests {
                 value,
                 error: &Type::String,
                 paged: false,
+                anchor: None,
             };
             let flow = model
                 .render(Language::Kotlin, include_str!("query.kt"))

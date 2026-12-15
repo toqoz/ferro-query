@@ -1,5 +1,6 @@
 //! Generated search and paging bindings for a sample catalog.
 uniffi::setup_scaffolding!();
+pub mod directory;
 pub mod feed;
 pub mod writes;
 pub struct Products;
@@ -8,6 +9,7 @@ pub struct Languages;
 #[derive(Clone, uniffi::Enum)]
 pub enum SearchFailure {
     PrefixTooLong,
+    InvalidToken,
 }
 
 #[ferro_query_uniffi::query(Search, reads = [Products, Languages])]
@@ -131,5 +133,55 @@ mod integration {
         pages.refresh();
         assert!(pages.run_one() && pages.run_one() && !pages.run_one());
         assert_eq!(b.snapshot(None).unwrap().updated.unwrap().items[125], 230);
+    }
+}
+
+#[cfg(test)]
+mod async_example {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+    };
+    struct Notify(std::thread::Thread);
+    impl Wake for Notify {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    fn drive<F: Future>(future: F) -> F::Output {
+        let wake = Waker::from(Arc::new(Notify(std::thread::current())));
+        let mut cx = Context::from_waker(&wake);
+        let mut task = pin!(future);
+        loop {
+            match task.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+    #[ferro_query_uniffi::query(AsyncItem, block_on = drive)]
+    async fn async_item(id: u32) -> Result<u32, String> {
+        let mut first = true;
+        std::future::poll_fn(move |cx| {
+            if std::mem::take(&mut first) {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(id))
+            }
+        })
+        .await
+    }
+    #[test]
+    fn async_worker_drives_a_pending_future() {
+        let store = AsyncItemStore::new(1);
+        let observer = store.observe(42, 0, false);
+        assert!(store.run_one());
+        assert!(matches!(
+            observer.snapshot(None).unwrap().payload,
+            AsyncItemPayload::Updated { value: 42 }
+        ));
     }
 }

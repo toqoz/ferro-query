@@ -67,4 +67,4 @@ fun <H, T, E> QueryDriver.pages(
         release(handle)
         wake()
     }
-}.conflate()
+}.flowOn(Dispatchers.IO).conflate()

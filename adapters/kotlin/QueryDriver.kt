@@ -12,17 +12,37 @@ class QueryDriver(
     private val wakeAfterMs: () -> ULong?,
     private val takeChanged: () -> List<ULong>,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    parallelism: Int = 2,
 ) {
+    init { require(parallelism > 0) }
+    private val active = java.util.concurrent.atomic.AtomicInteger()
     private val signals = Channel<Unit>(Channel.CONFLATED)
     private val readers = ConcurrentHashMap<ULong, () -> Unit>()
     private val worker = scope.launch(dispatcher) {
         while (isActive) {
             takeChanged().forEach { readers[it]?.invoke() }
-            if (runOne()) continue
+            if (active.get() >= parallelism) {
+                signals.receive()
+                continue
+            }
             // A signal arriving between the deadline check and receive is buffered.
             val wait = wakeAfterMs()
-            if (wait == null) signals.receive()
-            else if (wait != 0uL) withTimeoutOrNull(wait.toLong()) { signals.receive() }
+            when (wait) {
+                null -> signals.receive()
+                0uL -> {
+                    repeat(parallelism - active.get()) {
+                        active.incrementAndGet()
+                        launch {
+                            try { runOne() } finally {
+                                active.decrementAndGet()
+                                wake()
+                            }
+                        }
+                    }
+                    signals.receive()
+                }
+                else -> withTimeoutOrNull(wait.toLong()) { signals.receive() }
+            }
         }
     }
 

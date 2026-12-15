@@ -1,6 +1,8 @@
 //! One catalog per session. Reads and writes capture the same private data.
+use crate::directory::{DirectoryRows, DirectoryStore, PrependCommand};
 use crate::{Products, SearchStore, feed::FeedStore};
-use ferro_query::changes::ChangeBus;
+use ferro_query::{changes::ChangeBus, paging::Request};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
@@ -11,13 +13,72 @@ pub enum WriteFailure {
     Full,
 }
 
-#[derive(Default)]
-pub struct Inventory(Mutex<Contents>);
+impl ferro_query::changes::Collection for Products {
+    type Id = u32;
+}
+
+fn product_id(id: &u32) -> u32 {
+    *id
+}
+
+#[ferro_query_uniffi::query(Detail, reads = [Products], item = product_id)]
+fn detail(id: u32) -> Result<String, WriteFailure> {
+    Ok(format!("Product {id}"))
+}
+
+#[derive(uniffi::Record)]
+pub struct Rename {
+    pub id: u32,
+    pub name: String,
+}
+
+fn renamed(input: &Rename) -> u32 {
+    input.id
+}
+
+#[ferro_query_uniffi::command(writes = [Products], item = renamed)]
+fn rename_product(products: &Inventory, input: Rename) -> Result<(), WriteFailure> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(WriteFailure::EmptyName);
+    }
+    let mut data = products.data.lock().unwrap();
+    if data.rows.iter().any(|(id, n)| *id != input.id && n == name) {
+        return Err(WriteFailure::Duplicate);
+    }
+    let row = data
+        .rows
+        .iter_mut()
+        .find(|(id, _)| *id == input.id)
+        .ok_or(WriteFailure::Missing)?;
+    row.1 = name.to_owned();
+    Ok(())
+}
 
 #[derive(Default)]
-struct Contents {
+pub struct Inventory {
+    pub(crate) data: Mutex<Contents>,
+    pub(crate) reads: AtomicU64,
+}
+
+impl Inventory {
+    pub(crate) fn demo() -> Self {
+        Self {
+            data: Mutex::new(Contents {
+                next_id: 109999,
+                rows: (100000..110000)
+                    .map(|id| (id, format!("Product {id}")))
+                    .collect(),
+            }),
+            reads: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Contents {
     next_id: u32,
-    rows: Vec<(u32, String)>,
+    pub(crate) rows: Vec<(u32, String)>,
 }
 
 #[ferro_query_uniffi::command(writes = [Products])]
@@ -26,7 +87,7 @@ fn add_product(products: &Inventory, name: String) -> Result<String, WriteFailur
     if name.is_empty() {
         return Err(WriteFailure::EmptyName);
     }
-    let mut data = products.0.lock().unwrap();
+    let mut data = products.data.lock().unwrap();
     if data.rows.iter().any(|(_, n)| n == name) {
         return Err(WriteFailure::Duplicate);
     }
@@ -38,7 +99,7 @@ fn add_product(products: &Inventory, name: String) -> Result<String, WriteFailur
 
 #[ferro_query_uniffi::command(RemoveProduct, writes = [Products], concurrency = parallel)]
 fn remove_product(products: &Inventory, name: String) -> Result<(), WriteFailure> {
-    let mut data = products.0.lock().unwrap();
+    let mut data = products.data.lock().unwrap();
     let i = data
         .rows
         .iter()
@@ -50,6 +111,11 @@ fn remove_product(products: &Inventory, name: String) -> Result<(), WriteFailure
 
 #[derive(uniffi::Object)]
 pub struct CatalogSession {
+    products: Arc<Inventory>,
+    directory: Arc<DirectoryStore>,
+    prepend: Arc<PrependCommand>,
+    details: Arc<DetailStore>,
+    rename: Arc<RenameProductCommand>,
     searches: Arc<SearchStore>,
     feeds: Arc<FeedStore>,
     add: Arc<AddProductCommand>,
@@ -60,12 +126,50 @@ pub struct CatalogSession {
 impl CatalogSession {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
+        Self::build(Inventory::default())
+    }
+    #[uniffi::constructor]
+    pub fn demo() -> Arc<Self> {
+        Self::build(Inventory::demo())
+    }
+
+    pub fn directory(&self) -> Arc<DirectoryStore> {
+        self.directory.clone()
+    }
+    pub fn prepend(&self) -> Arc<PrependCommand> {
+        self.prepend.clone()
+    }
+    pub fn manual_window(&self, filter: String, anchor: Option<u32>) -> DirectoryRows {
+        let window = self.products.read(Request {
+            filter,
+            anchor,
+            limit: 250.try_into().unwrap(),
+        });
+        DirectoryRows {
+            revision: self.source_reads(),
+            items: window.items,
+            has_before: window.has_before,
+            has_after: window.has_after,
+            anchor_index: window.anchor_index.map(|i| i as u32),
+        }
+    }
+    pub fn source_reads(&self) -> u64 {
+        self.products.reads.load(Ordering::Relaxed)
+    }
+}
+
+impl CatalogSession {
+    fn build(inventory: Inventory) -> Arc<Self> {
         let bus = ChangeBus::default();
-        let products = Arc::new(Inventory::default());
+        let products = Arc::new(inventory);
+        let source = products.clone();
+        let directory = DirectoryStore::with_reader(0, move |req| Ok(source.read(req)));
+        directory.connect(&bus);
+        let prepend = PrependCommand::new(&bus, products.clone());
         let source = products.clone();
         let searches = SearchStore::with_reader(4, move |prefix| {
             Ok(source
-                .0
+                .data
                 .lock()
                 .unwrap()
                 .rows
@@ -76,7 +180,7 @@ impl CatalogSession {
         });
         let source = products.clone();
         let feeds = FeedStore::with_reader(0, move |req| {
-            let data = source.0.lock().unwrap();
+            let data = source.data.lock().unwrap();
             let rows = &data.rows;
             let start = rows.partition_point(|(id, _)| *id < req.anchor.unwrap_or(0));
             Ok(req.collect(
@@ -84,17 +188,43 @@ impl CatalogSession {
                 rows[start..].iter().map(|(id, _)| *id),
             ))
         });
+        let source = products.clone();
+        let details = DetailStore::with_reader(4, move |id| {
+            let data = source.data.lock().unwrap();
+            let index = data
+                .rows
+                .binary_search_by_key(&id, |row| row.0)
+                .map_err(|_| WriteFailure::Missing)?;
+            Ok(data.rows[index].1.clone())
+        });
+        details.connect(&bus);
+        let rename = RenameProductCommand::new(&bus, products.clone());
         searches.connect(&bus);
         feeds.connect(&bus);
 
         let add = AddProductCommand::new(&bus, products.clone());
-        let remove = RemoveProductCommand::new(&bus, products);
+        let remove = RemoveProductCommand::new(&bus, products.clone());
         Arc::new(Self {
+            products,
+            directory,
+            prepend,
+            details,
+            rename,
             searches,
             feeds,
             add,
             remove,
         })
+    }
+}
+
+#[uniffi::export]
+impl CatalogSession {
+    pub fn details(&self) -> Arc<DetailStore> {
+        self.details.clone()
+    }
+    pub fn rename(&self) -> Arc<RenameProductCommand> {
+        self.rename.clone()
     }
     pub fn searches(&self) -> Arc<SearchStore> {
         self.searches.clone()
@@ -113,6 +243,33 @@ impl CatalogSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_write_refreshes_list_and_only_matching_details() {
+        let session = CatalogSession::new();
+        session.add.run_command("Tea".into());
+        session.add.run_command("Water".into());
+        let _list = session.searches.observe(String::new(), 0, false);
+        let a = session.details.observe(1, 0, false);
+        let b = session.details.observe(2, 0, false);
+        assert!(session.searches.run_one());
+        assert!(session.details.run_one() && session.details.run_one());
+        session.details.take_changed();
+        session.rename.run_command(Rename {
+            id: 1,
+            name: "Coffee".into(),
+        });
+        assert_eq!(session.details.take_changed(), vec![a.token()]);
+        assert!(session.searches.run_one());
+        assert!(session.details.run_one() && !session.details.run_one());
+        assert!(
+            matches!(a.snapshot(None).unwrap().payload, DetailPayload::Updated{value} if value == "Coffee")
+        );
+        session.details.take_changed();
+        session.add.run_command("Milk".into());
+        assert_eq!(session.details.take_changed().len(), 2);
+        drop(b);
+    }
 
     #[ferro_query_uniffi::command(writes = [Products])]
     fn validate(name: String) -> Result<String, WriteFailure> {
