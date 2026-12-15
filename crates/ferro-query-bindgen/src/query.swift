@@ -1,4 +1,10 @@
 
+private final class @NAME@DriverWake: @NAME@Wake, @unchecked Sendable {
+    private weak var driver: QueryDriver?
+    init(_ driver: QueryDriver) { self.driver = driver }
+    func wake() { driver?.wake() }
+}
+
 public typealias @NAME@Model = ObservedQuery<@KEY@, @VALUE@, @ERROR@>
 
 /// Share one source per store. Each observed model has independent display state.
@@ -11,6 +17,7 @@ public final class @NAME@Queries {
         self.store = store
         driver = QueryDriver(runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
                              takeChanged: { store.takeChanged() })
+        store.setWaker(callback: @NAME@DriverWake(driver))
     }
 
     public func refresh() { store.refresh(); driver.wake() }

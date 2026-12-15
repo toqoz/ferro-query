@@ -63,6 +63,47 @@ LazyColumn {
 
 Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](adapters) for ownership, paging and Android dependencies.
 
+## Write through a command
+
+Declare the collections a successful write changes. The optional first argument is a shared Rust context. Only the owned input crosses the native boundary.
+
+```rust,ignore
+#[ferro_query_uniffi::command(writes = [Products])]
+fn add_product(db: &Inventory, name: String) -> Result<String, WriteFailure> {
+    db.insert_and_commit(name)
+}
+
+// Set up once per session. Both stores declare reads = [Products].
+let bus = ChangeBus::default();
+searches.connect(&bus);
+feeds.connect(&bus);
+let add = AddProductCommand::new(&bus, inventory.clone());
+```
+
+Return the shared command handle from your session. For a function taking only the input, use `new(&bus)`. Return `Ok` only after commit. The command publishes one change batch and wakes matching stores. Observers reread in the background, so command completion does not imply the new snapshot has arrived. An error publishes nothing. Calling the original Rust function directly bypasses the gate and notifications.
+
+```swift
+let add = AddProductAction(session.add())
+let saved = try await add("Rust")
+```
+
+Swift generates an observable main-actor action with `isRunning`, `error`, and typed throws (`.busy` or `.failed(reason)`). Keep the action in view state or a longer-lived owner.
+
+```kotlin
+val add = command.rememberAction()
+val running by add.isRunning.collectAsState()
+val scope = rememberCoroutineScope()
+Button(enabled = !running, onClick = { scope.launch { add("Rust") } }) {
+    Text("Add")
+}
+```
+
+Kotlin actions expose `isRunning` and `error` as StateFlows and return a sealed outcome. Outside Compose, construct `AddProductAction(command)` directly. The owner must close the Kotlin command handle after its callers finish. Once a blocking write begins, cancelling a UI task cannot roll it back. Committed changes still reach other observers.
+
+Overlapping calls on one command return Busy by default. This does not deduplicate sequential requests or retry writes. Set `concurrency = parallel` to allow overlap. Each action tracks its own pending calls and displays the most recently started call's error. Each caller gets its own outcome.
+
+See the [session implementation](examples/catalog/src/writes.rs) and the [Swift](examples/catalog/swift/Commands.swift) and [Kotlin](examples/catalog/kotlin/Commands.kt) checks for both value and unit results.
+
 ## Try it
 
 ```sh

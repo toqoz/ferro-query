@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod command;
 mod paging;
 use args::Args;
 use proc_macro::TokenStream;
@@ -36,6 +37,8 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
 
     let read = &function.sig.ident;
     let store = format_ident!("{name}Store");
+    let wake = format_ident!("{name}Wake");
+    let signal = crate::args::signal(&store, &wake);
     let snapshot = format_ident!("{name}Snapshot");
     let phase = format_ident!("{name}Phase");
     let payload = format_ident!("{name}Payload");
@@ -43,9 +46,12 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
         quote!(::std::sync::Arc<::std::sync::Mutex<::ferro_query::Store<#key, #value, #error>>>);
     Ok(quote! {
         #function
+        #signal
 
         #[derive(::uniffi::Object)]
         pub struct #store {
+            signal: ::std::sync::Mutex<Option<::std::sync::Arc<dyn #wake>>>,
+            connection: ::std::sync::Mutex<Option<::ferro_query::changes::Registration>>,
             inner: #shared,
             reader: ::std::sync::Arc<
                 dyn Fn(#key) -> ::std::result::Result<#value, #error>
@@ -68,6 +74,8 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                     inner: ::std::sync::Arc::new(::std::sync::Mutex::new(::ferro_query::Store::new(
                         idle_limit as usize,
                     ))),
+                    signal: ::std::sync::Mutex::new(None),
+                    connection: ::std::sync::Mutex::new(None),
                     reader: ::std::sync::Arc::new(reader),
                 })
             }
@@ -286,6 +294,17 @@ pub fn infinite_query(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as Args);
     let function = parse_macro_input!(item as ItemFn);
     paging::expand(args, function)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Export an owned-input Result-returning write. Declare the collections
+/// invalidated on success, e.g. `#[command(writes = [Products])]`.
+#[proc_macro_attribute]
+pub fn command(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as command::Args);
+    let function = parse_macro_input!(item as ItemFn);
+    command::expand(args, function)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }

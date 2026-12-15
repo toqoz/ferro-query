@@ -60,6 +60,19 @@ pub fn registration(reads: &[Type]) -> TokenStream {
         return quote!();
     }
     quote! {
+        /// Bind to a session once, before handing the store to native clients.
+        /// The weak captures prevent the registration from retaining its owner.
+        pub fn connect(self: &::std::sync::Arc<Self>, bus: &::ferro_query::changes::ChangeBus) {
+            let weak = ::std::sync::Arc::downgrade(self);
+            let registration = self.listen(bus, move || {
+                if let Some(store) = weak.upgrade() {
+                    let signal = store.signal.lock().unwrap().clone();
+                    if let Some(signal) = signal { signal.wake(); }
+                }
+            });
+            *self.connection.lock().unwrap() = Some(registration);
+        }
+
         /// Register once with the owning session. The wake callback should enqueue
         /// a driver wakeup. It is never called while the store lock is held.
         pub fn listen(self: &::std::sync::Arc<Self>, bus:&::ferro_query::changes::ChangeBus,
@@ -71,6 +84,28 @@ pub fn registration(reads: &[Type]) -> TokenStream {
                     wake();
                 }
             })
+        }
+    }
+}
+
+pub fn signal(store: &Ident, wake: &Ident) -> TokenStream {
+    quote! {
+        #[::uniffi::export(callback_interface)]
+        pub trait #wake: Send + Sync {
+            fn wake(&self);
+        }
+
+        #[::uniffi::export]
+        impl #store {
+            pub fn set_waker(&self, callback: Box<dyn #wake>) {
+                let old = self.signal.lock().unwrap().replace(callback.into());
+                drop(old);
+            }
+
+            pub fn clear_waker(&self) {
+                let old = self.signal.lock().unwrap().take();
+                drop(old);
+            }
         }
     }
 }

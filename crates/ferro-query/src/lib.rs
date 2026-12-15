@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod changes;
+pub mod command;
 pub mod paging;
 pub mod window;
 

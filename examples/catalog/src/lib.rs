@@ -1,6 +1,7 @@
 //! Generated search and paging bindings for a sample catalog.
 uniffi::setup_scaffolding!();
 pub mod feed;
+pub mod writes;
 pub struct Products;
 pub struct Languages;
 

@@ -1,0 +1,191 @@
+use crate::signature;
+use heck::ToUpperCamelCase;
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
+use syn::{
+    Error, Ident, ItemFn, Token, Type, bracketed,
+    parse::{Parse, ParseStream},
+};
+
+pub struct Args {
+    name: Option<Ident>,
+    writes: Vec<Type>,
+    parallel: bool,
+}
+
+impl Parse for Args {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let name = if input.peek(Ident) && !input.peek2(Token![=]) {
+            let name = input.parse()?;
+            input.parse::<Token![,]>()?;
+            Some(name)
+        } else {
+            None
+        };
+        let mut writes = None;
+        let mut parallel = None;
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            input.parse::<Token![=]>()?;
+            match key.to_string().as_str() {
+                "writes" if writes.is_none() => {
+                    let body;
+                    bracketed!(body in input);
+                    let types = body.parse_terminated(Type::parse, Token![,])?;
+                    if types.is_empty() {
+                        return Err(Error::new(
+                            key.span(),
+                            "writes requires at least one collection",
+                        ));
+                    }
+                    writes = Some(types.into_iter().collect());
+                }
+                "concurrency" if parallel.is_none() => {
+                    let value: Ident = input.parse()?;
+                    parallel = Some(match value.to_string().as_str() {
+                        "parallel" => true,
+                        "reject" => false,
+                        _ => return Err(Error::new(value.span(), "expected reject or parallel")),
+                    });
+                }
+                _ => {
+                    return Err(Error::new(
+                        key.span(),
+                        "duplicate or unsupported command option",
+                    ));
+                }
+            }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(Self {
+            name,
+            writes: writes.ok_or_else(|| input.error("expected writes = [Collection]"))?,
+            parallel: parallel.unwrap_or(false),
+        })
+    }
+}
+
+pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
+    let mut api = function.clone();
+    let write_fn = &function.sig.ident;
+    let (context, writer) = if api.sig.inputs.len() == 2 {
+        let mut inputs = api.sig.inputs.into_iter();
+        let first = inputs.next().unwrap();
+        api.sig.inputs = inputs.collect();
+        let syn::FnArg::Typed(arg) = first else {
+            return Err(Error::new_spanned(first, "expected a free function"));
+        };
+        let Type::Reference(reference) = *arg.ty else {
+            return Err(Error::new_spanned(
+                arg,
+                "expected a shared context reference",
+            ));
+        };
+        if reference.mutability.is_some() || reference.lifetime.is_some() {
+            return Err(Error::new_spanned(reference, "expected &Context"));
+        }
+        let ty = reference.elem;
+        (
+            quote!(, context: ::std::sync::Arc<#ty>),
+            quote!(move |input| self::#write_fn(context.as_ref(), input)),
+        )
+    } else {
+        (quote!(), quote!(self::#write_fn))
+    };
+    let (input, output, error) = signature(&api)?;
+    let write = &function.sig.ident;
+    let name = args.name.unwrap_or_else(|| {
+        format_ident!(
+            "{}",
+            write
+                .to_string()
+                .trim_start_matches("r#")
+                .to_upper_camel_case()
+        )
+    });
+    let command = format_ident!("{name}Command");
+    let outcome = format_ident!("{name}Outcome");
+    let writes = args.writes;
+    let parallel = args.parallel;
+    let policy = if parallel {
+        quote!(Parallel)
+    } else {
+        quote!(Reject)
+    };
+    let (success, ok) = if matches!(output,Type::Tuple(t) if t.elems.is_empty()) {
+        (quote!(Success), quote!(Ok(()) => #outcome::Success))
+    } else {
+        (
+            quote!(Success {value:#output}),
+            quote!(Ok(value) => #outcome::Success{value}),
+        )
+    };
+    Ok(quote! {
+        #function
+
+        #[derive(::uniffi::Enum)]
+        pub enum #outcome {
+            #success,
+            Failed { reason: #error },
+            Busy,
+        }
+
+        #[derive(::uniffi::Object)]
+        pub struct #command {
+            inner: ::ferro_query::command::Command<#input, #output, #error>,
+        }
+
+        impl #command {
+            pub fn new(bus: &::ferro_query::changes::ChangeBus #context) -> ::std::sync::Arc<Self> {
+                Self::with_writer(bus, #writer)
+            }
+
+            pub fn with_writer(
+                bus: &::ferro_query::changes::ChangeBus,
+                writer: impl Fn(#input) -> ::std::result::Result<#output, #error> + Send + Sync + 'static,
+            ) -> ::std::sync::Arc<Self> {
+                ::std::sync::Arc::new(Self {
+                    inner: ::ferro_query::command::Command::new(
+                        bus.clone(),
+                        ::ferro_query::command::Concurrency::#policy,
+                        |changes| { #(changes.mark::<#writes>();)* },
+                        writer,
+                    ),
+                })
+            }
+        }
+
+        #[::uniffi::export]
+        impl #command {
+            pub fn allows_parallel(&self) -> bool { #parallel }
+
+            /// Blocking call. Native applications should use the generated async model.
+            pub fn run_command(&self, input: #input) -> #outcome {
+                match self.inner.execute(input) {
+                    #ok,
+                    Err(::ferro_query::command::CommandError::Busy) => #outcome::Busy,
+                    Err(::ferro_query::command::CommandError::Failed(reason)) => #outcome::Failed { reason },
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_invalid_options() {
+        for s in [
+            "",
+            "writes=[]",
+            "writes=[A],writes=[B]",
+            "writes=[A], concurrency=retry",
+            "reads=[A]",
+        ] {
+            assert!(syn::parse_str::<Args>(s).is_err(), "{s}");
+        }
+    }
+}

@@ -50,7 +50,10 @@ fun main() {
             val recomposer = Recomposer(coroutineContext)
             val job = launch { recomposer.runRecomposeAndApplyChanges() }
             val composition = Composition(EmptyTree(), recomposer)
-            val store = SearchStore(0u)
+            val session = CatalogSession()
+            val store = session.searches()
+            val command = session.add()
+            lateinit var add: AddProductAction
             val queries = SearchQueries(this, store)
             lateinit var result: QueryState<List<String>, SearchFailure>
             suspend fun until(done: () -> Boolean) {
@@ -59,17 +62,21 @@ fun main() {
             try {
                 owner.lifecycle.currentState = Lifecycle.State.CREATED
                 composition.setContent {
-                    result = queries.rememberQuery("ru", lifecycle = owner.lifecycle)
+                    add = command.rememberAction()
+                    result = queries.rememberQuery("Ru", lifecycle = owner.lifecycle)
                 }
                 yield()
                 check(store.observerCount() == 0uL)
                 owner.lifecycle.currentState = Lifecycle.State.STARTED
-                until { result.data == listOf("Ruby", "Rust") }
+                until { result.data == emptyList<String>() }
+                check(add("Ruby") == AddProductOutcome.Success("Ruby"))
+                until { result.data == listOf("Ruby") }
                 check(store.observerCount() == 1uL)
                 owner.lifecycle.currentState = Lifecycle.State.CREATED
                 until { store.observerCount() == 0uL }
+                check(add("Rust") == AddProductOutcome.Success("Rust"))
                 owner.lifecycle.currentState = Lifecycle.State.STARTED
-                until { store.observerCount() == 1uL }
+                until { store.observerCount() == 1uL && result.data == listOf("Ruby", "Rust") }
                 composition.dispose()
                 until { store.observerCount() == 0uL }
             } finally {
@@ -79,6 +86,8 @@ fun main() {
                 job.join()
                 queries.stop()
                 store.close()
+                command.close()
+                session.close()
             }
         }
     }

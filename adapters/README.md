@@ -1,6 +1,6 @@
 # Host drivers
 
-Use one generated Queries instance per Rust store. Each instance owns a driver. Each driver drains observer tokens, reads complete values on background workers, and sleeps until the next deadline or an explicit wake. The generated methods wake the driver automatically. Call wake after a write made outside those methods.
+Use one generated Queries instance per Rust store. Each instance owns a driver. Each driver drains observer tokens, reads complete values on background workers, and sleeps until the next deadline or an explicit wake. The generated methods wake the driver automatically. Stores connected to a session change bus wake automatically after a matching command commits. For changes outside the bus, invalidate the affected keys through the generated Queries instance. If Rust already queued the work, call wake directly.
 
 The driver schedules one read at a time. Mutating the Rust subscription directly while a read runs lets the scheduler skip obsolete keys. A slow blocking read still occupies the worker. Isolate unrelated slow sources in separate stores.
 

@@ -4,6 +4,7 @@ fun main() {
     checkLoading()
     checkRows()
     checkReactive()
+    checkCommands()
     checkPaging()
     SearchStore(8u).use { catalog ->
         val a = catalog.observe("ru", 0u, true)

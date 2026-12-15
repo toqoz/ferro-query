@@ -1,10 +1,16 @@
 
+private class @NAME@DriverWake(driver: QueryDriver) : @NAME@Wake {
+    private val target = java.lang.ref.WeakReference(driver)
+    override fun wake() { target.get()?.wake() }
+}
+
 class @NAME@Queries(scope: CoroutineScope, private val store: @NAME@Store) {
     private val driver = QueryDriver(scope, store::runOne, store::wakeAfterMs, store::takeChanged)
+    init { store.setWaker(@NAME@DriverWake(driver)) }
     fun wake() = driver.wake()
     fun refresh() { store.refresh(); wake() }
     fun setPaused(paused: Boolean) { store.setPaused(paused); wake() }
-    suspend fun stop() = driver.stop()
+    suspend fun stop() { store.clearWaker(); driver.stop() }
 
     fun observe(
         filter: @KEY@,

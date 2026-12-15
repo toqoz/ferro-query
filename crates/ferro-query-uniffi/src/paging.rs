@@ -44,15 +44,20 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let listen = registration(&args.reads);
     let read = &function.sig.ident;
     let store = format_ident!("{name}Store");
+    let wake = format_ident!("{name}Wake");
+    let signal = crate::args::signal(&store, &wake);
     let snapshot = format_ident!("{name}Snapshot");
     let rows = format_ident!("{name}Rows");
     let failure = format_ident!("{name}PageError");
     let shared = quote!(::std::sync::Arc<::std::sync::Mutex<::ferro_query::paging::Pager<#filter,#key,#row,#error>>>);
     Ok(quote! {
         #function
+        #signal
 
         #[derive(::uniffi::Object)]
         pub struct #store {
+            signal: ::std::sync::Mutex<Option<::std::sync::Arc<dyn #wake>>>,
+            connection: ::std::sync::Mutex<Option<::ferro_query::changes::Registration>>,
             inner: #shared,
             reader: ::std::sync::Arc<
                 dyn Fn(
@@ -116,6 +121,8 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 );
                 ::std::sync::Arc::new(Self {
                     inner: ::std::sync::Arc::new(::std::sync::Mutex::new(pager)),
+                    signal: ::std::sync::Mutex::new(None),
+                    connection: ::std::sync::Mutex::new(None),
                     reader: ::std::sync::Arc::new(reader),
                 })
             }
