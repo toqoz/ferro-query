@@ -1,0 +1,43 @@
+
+public typealias @NAME@Model = ObservedQuery<@KEY@, [@VALUE@], @ERROR@>
+
+@MainActor
+public final class @NAME@Queries {
+    private let store: @NAME@Store
+    private let driver: QueryDriver
+
+    public init(_ store: @NAME@Store) {
+        self.store = store
+        driver = QueryDriver(runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
+                             takeChanged: { store.takeChanged() })
+    }
+
+    public func refresh() { store.refresh(); driver.wake() }
+    public func wake() { driver.wake() }
+    public func setPaused(_ paused: Bool) { store.setPaused(paused: paused); driver.wake() }
+
+    public func observed(_ key: @KEY@, loadingDelay: Duration = .milliseconds(150)) -> @NAME@Model {
+        @NAME@Model(key: key, loadingDelay: loadingDelay) { [store, driver] key in
+            let handle = store.observe(filter: key)
+            let subscription: Subscription<@NAME@Model.Frame> = driver.observe(token: handle.token(), read: { old in
+                guard let next = handle.snapshot(applied: old?.revision) else { return nil }
+                let cached = old?.revision == next.revision ? old : nil
+                let window = next.updated.map {
+                    QueryWindow(anchorIndex: $0.anchorIndex.map(Int.init), hasBefore: $0.hasBefore,
+                                hasAfter: $0.hasAfter)
+                } ?? cached?.window
+                return QueryFrame(revision: next.revision, data: next.updated?.items ?? cached?.data,
+                                  error: next.error, isFetching: next.loading,
+                                  isPreviousData: next.previous, window: window)
+            }, release: { handle.unsubscribe() })
+            return QuerySession(subscription: subscription, setKey: { filter in
+                handle.setFilter(filter: filter)
+                driver.wake()
+            }, visible: { revision, range in
+                if handle.visible(revision: revision, start: UInt32(range.lowerBound), end: UInt32(range.upperBound)) {
+                    driver.wake()
+                }
+            })
+        }
+    }
+}

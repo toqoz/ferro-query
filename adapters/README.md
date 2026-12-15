@@ -1,6 +1,6 @@
 # Host drivers
 
-Use one driver per Rust store. Each driver drains observer tokens, reads complete values on background workers, and sleeps until the next deadline or an explicit wake. After changing a key, invalidating data, prefetching, or resuming a store, call the driver's wake method. Do the same from any independent writer.
+Use one generated Queries instance per Rust store. Each instance owns a driver. Each driver drains observer tokens, reads complete values on background workers, and sleeps until the next deadline or an explicit wake. The generated methods wake the driver automatically. Call wake after a write made outside those methods.
 
 The driver schedules one read at a time. Mutating the Rust subscription directly while a read runs lets the scheduler skip obsolete keys. A slow blocking read still occupies the worker. Isolate unrelated slow sources in separate stores.
 
@@ -9,7 +9,7 @@ The driver schedules one read at a time. Mutating the Rust subscription directly
 Use the Swift package or add all files in [swift](swift) to your target. The [example model](../examples/catalog/swift/Reactive.swift) creates a fresh observer for each task lifetime and applies complete values on the main actor. On SwiftUI platforms with Observation support, keep the model in view state and call it from a task.
 
 ```swift
-TextField("Search", text: $model.prefix)
+TextField("Search", text: $model.key)
     .task { await model.run() }
 ```
 
@@ -20,17 +20,34 @@ Use a bindable model for the text field. Keep the subscription handle alive whil
 Add the sources in [kotlin](kotlin) and kotlinx-coroutines-core to your target. The [example](../examples/catalog/kotlin/Reactive.kt) accepts a StateFlow of input text and returns a cold Flow. Share it in a view model if multiple views need the same observer.
 
 ```kotlin
-val results = catalog.searches(driver, input)
+val searches = SearchQueries(viewModelScope, store)
+val results = searches.observe(input, debounceMs = 30u, keepPrevious = true)
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
 ```
 
-In Compose, collect results with collectAsStateWithLifecycle. Cancel collectors before closing the underlying store. Stop the driver when its owner is destroyed. Cancellation detaches the observer even when its last search is still running.
+The generated rememberQuery extension uses repeatOnLifecycle(STARTED) by default. For manual Flow collection, use collectAsStateWithLifecycle. Cancel collectors before closing the underlying store. Stop the driver when its owner is destroyed. Cancellation detaches the observer even when its last search is still running.
 
 Run the [host checks](../examples/catalog) to exercise both drivers without a mobile SDK.
 
+The caller owns the store. Scope the Queries instance to the view model or session, outside composition. A collector owns its observer handle, and its finally block unsubscribes and closes that handle. Stop collectors, call the generated stop method to join the worker, then close the store. Other views sharing a store continue to run if a single view stops.
+
+## Generated Compose lists
+
+Pass the same stable key to the query and the list. Keep this key function stable for the lifetime of the query. Reconciliation runs on the driver's background dispatcher. A new row reuses an old object only when both its key and Kotlin equality match. Use immutable rows with equality covering everything rendered. Ordinary list queries can omit itemKey to skip reconciliation. Paging requires it. Supply a dedicated LazyListState and do not interleave headers with data rows.
+
+```kotlin
+val list = rememberLazyListState()
+val page = feeds.rememberQuery(10_000u, list, itemKey = { it.toLong() })
+LazyColumn(state = list) {
+    items(page.data.orEmpty(), key = { it.toLong() }) { Text(it.toString()) }
+}
+```
+
+The generated code targets AndroidX Lifecycle 2.9.2 (runtime and runtime-compose), kotlinx.coroutines 1.10.2 and the Compose compiler. The [headless test](../examples/catalog/compose/LifecycleCheck.kt) verifies read tracking, stop, restart and disposal.
+
 ## Declarative views
 
-The Swift package at the repository root exposes FerroQuery. Import it in your app and adapt the generated handle once as a QuerySession. The sample check script compiles the adapter sources directly. In a package-based application, import FerroQuery alongside the generated binding module.
+The Swift package at the repository root exposes FerroQuery. Import it in your app with FerroModels.swift. The generator supplies QuerySession and a typed observed factory. The sample check script compiles the adapter sources directly. In a package-based application, import FerroQuery alongside the generated binding module.
 
 - [QueryView](swift/SwiftUI.swift) binds a QueryModel to the view task on iOS 17 or macOS 14 and newer. Create the model once in @State. Change its key to reuse the current subscription.
 - [InfiniteQueryList](swift/SwiftUI.swift) uses scroll visibility changes on iOS 18 or macOS 15 and newer. Pass a unique stable ID key path. Earlier systems can use QueryView and report the visible range manually.

@@ -1,4 +1,4 @@
-#if canImport(SwiftUI)
+#if canImport(SwiftUI) || FERRO_OBSERVATION
 import Observation
 #endif
 
@@ -19,7 +19,7 @@ public struct QuerySession<Key, Value: Sendable> {
 }
 
 /// Own one model per view. Keep the store and driver shared across views.
-#if canImport(SwiftUI)
+#if canImport(SwiftUI) || FERRO_OBSERVATION
 @Observable
 #endif
 @MainActor
@@ -35,6 +35,7 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
     private let loading: (Value) -> Bool
     private let delay: Duration
     private var session: QuerySession<Key, Value>?
+    var isRunning: Bool { session != nil }
     private var indicator: Task<Void, Never>?
 
     public init(key: Key, loadingDelay: Duration = .milliseconds(150),
@@ -50,7 +51,7 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
         if !active {
             indicator?.cancel()
             indicator = nil
-            showLoading = false
+            if showLoading { showLoading = false }
         } else if indicator == nil {
             indicator = Task { [weak self, delay] in
                 do { try await Task.sleep(for: delay) } catch { return }
@@ -66,6 +67,10 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
 
     /// Use from a structured view task. Cancellation releases the Rust handle.
     public func run() async {
+        await consume { [weak self] value in self?.value = value }
+    }
+
+    func consume(_ receive: (Value) -> Void) async {
         session?.subscription.cancel()
         setLoading(false)
         value = nil
@@ -80,7 +85,7 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
         }
         for await next in current.subscription.values {
             guard !Task.isCancelled, session?.subscription === current.subscription else { break }
-            value = next
+            receive(next)
             setLoading(loading(next))
         }
     }

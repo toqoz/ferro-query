@@ -103,6 +103,32 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         id
     }
 
+    /// Reset the viewport on filter changes. Never reuse a previous filter's
+    /// data as a placeholder for a different result set.
+    pub fn set_filter(&mut self, id: Observer, filter: F, now: Instant) -> bool {
+        let Some(position) = self.positions.get_mut(&id) else {
+            return false;
+        };
+        if position.filter == filter {
+            return false;
+        }
+        position.filter = filter.clone();
+        position.anchor = None;
+        let changed = self.store.switch(
+            id,
+            Request {
+                filter,
+                anchor: None,
+                limit: self.limit,
+            },
+            now,
+        );
+        if let Some(watch) = self.store.watches.get_mut(&id) {
+            watch.previous = None;
+        }
+        changed
+    }
+
     /// Report a nonempty, half-open range in the last delivered snapshot.
     /// Never use indices from a different revision or from a placeholder.
     pub fn visible(
@@ -206,6 +232,10 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
     pub fn set_paused(&mut self, paused: bool) {
         self.store.set_paused(paused)
     }
+    pub fn observer_count(&self) -> usize {
+        self.store.observer_count()
+    }
+
     pub fn unsubscribe(&mut self, id: Observer) {
         self.positions.remove(&id);
         self.store.unsubscribe(id);

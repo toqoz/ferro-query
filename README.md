@@ -25,6 +25,44 @@ fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
 
 See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/catalog/swift/Reactive.swift), and [Kotlin Flow](examples/catalog/kotlin/Reactive.kt). Use [infinite_query](examples/catalog/src/feed.rs) to generate the equivalent paging store and handle.
 
+## Use a generated model
+
+Run the model generator after UniFFI on the same unstripped library. Use a dedicated output directory. The optional final argument selects the Rust crate when a library contains multiple Ferro components.
+
+```sh
+cargo run --locked -p ferro-query-bindgen -- path/to/library.so path/to/generated
+```
+
+Compile FerroModels.swift alongside the Swift bindings and link the FerroQuery package. Compile FerroModels.kt alongside the Kotlin bindings. Add FerroCompose.kt for Compose. See the [build script](examples/catalog/generate.sh) for a complete invocation. The generator targets UniFFI 0.33 with its default package and type naming. Custom renames and package overrides are not supported.
+
+Create one SearchQueries per SearchStore and share it across views. On SwiftUI, create each model in view state, bind its key, and let a view task own the subscription.
+
+```swift
+@State private var search: SearchModel
+
+init(queries: SearchQueries) {
+    _search = State(initialValue: queries.observed("", debounceMs: 30, keepPrevious: true))
+}
+
+var body: some View {
+    @Bindable var input = search
+    List(search.data ?? [], id: \.self) { Text($0) }
+        .searchable(text: $input.key)
+        .task { await search.run() }
+}
+```
+
+In Compose, the generated extension creates the native subscription at STARTED, closes it on stop or removal from composition, and opens a fresh one on restart.
+
+```kotlin
+val results = searches.rememberQuery(text, debounceMs = 30u, keepPrevious = true, itemKey = { it })
+LazyColumn {
+    items(results.data.orEmpty(), key = { it }) { Text(it) }
+}
+```
+
+Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](adapters) for ownership, paging and Android dependencies.
+
 ## Try it
 
 ```sh
@@ -132,7 +170,7 @@ This checks formatting, Clippy, and Rust tests for both workspaces. Set up the [
 
 ## Packages and measurements
 
-- Rust consumers can depend on the two crate directories by path. Only binding generation requires ferro-query-uniffi. Run `cargo package --workspace --locked` to verify both source archives locally.
+- Rust consumers can depend on the core and macro crate directories by path. The separate ferro-query-bindgen tool runs at build time. Run `cargo package --workspace --locked` to verify both source archives locally.
 - Add the root Swift package to use the FerroQuery library. Build it with `swift build`.
 - Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
 

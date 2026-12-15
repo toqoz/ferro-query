@@ -230,6 +230,11 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         true
     }
 
+    /// Current subscriptions, excluding cached and speculative work.
+    pub fn observer_count(&self) -> usize {
+        self.watches.len()
+    }
+
     pub fn unsubscribe(&mut self, id: Observer) {
         self.watches.remove(&id);
         self.prune();

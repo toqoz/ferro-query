@@ -148,6 +148,9 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             ) -> ::std::sync::Arc<#name> {
                 self.observe_at(filter, None)
             }
+            pub fn observer_count(&self) -> u64 {
+                self.inner.lock().unwrap().observer_count() as u64
+            }
             pub fn run_one(&self) -> bool {
                 let job = self
                     .inner
@@ -192,6 +195,9 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         impl #name {
             pub fn token(&self) -> u64 {
                 self.id.token()
+            }
+            pub fn set_filter(&self, filter: #filter) {
+                self.inner.lock().unwrap().set_filter(self.id, filter, ::std::time::Instant::now());
             }
             pub fn visible(&self, revision: u64, start: u32, end: u32) -> bool {
                 self.inner.lock().unwrap().visible(

@@ -42,6 +42,7 @@ data class PageSlice<T, E>(
     val hasBefore: Boolean,
     val hasAfter: Boolean,
     val anchorIndex: Int?,
+    val previous: Boolean = false,
 )
 
 /** Each collection owns one handle. Terminate range delivery before closing it. */

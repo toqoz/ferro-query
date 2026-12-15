@@ -1,23 +1,18 @@
 import androidx.compose.foundation.lazy.*
 import androidx.compose.runtime.*
-import ferro.query.*
-import kotlinx.coroutines.flow.Flow
-import uniffi.ferro_catalog.FeedStore
+import uniffi.ferro_catalog.*
 
 @Composable
-fun CatalogList(store: FeedStore, driver: QueryDriver, row: @Composable (UInt) -> Unit) {
+fun CatalogList(queries: FeedQueries, row: @Composable (UInt) -> Unit) {
     val listState = rememberLazyListState()
-    val result = collectAsLazyItems(store to driver, listState, { id: UInt -> id.toLong() }) {
-        store.pagesFor(driver, 10_000u, it)
-    }
+    val feed = queries.rememberQuery(10_000u, listState, itemKey = { it.toLong() })
     LazyColumn(state = listState) {
-        items(result?.value?.items.orEmpty(), key = { it.toLong() }) { row(it) }
+        items(feed.data.orEmpty(), key = { it.toLong() }) { row(it) }
     }
 }
 
 @Composable
-fun CatalogSearch(results: Flow<ViewState>, render: @Composable (ViewState?, Boolean) -> Unit) {
-    val state by results.collectAsQueryState { it.phase == uniffi.ferro_catalog.SearchPhase.FETCHING ||
-        it.phase == uniffi.ferro_catalog.SearchPhase.QUEUED }
-    render(state?.value, state?.showLoading == true)
+fun CatalogSearch(queries: SearchQueries, text: String, render: @Composable (List<String>, Boolean) -> Unit) {
+    val results = queries.rememberQuery(text, debounceMs = 30u, keepPrevious = true, itemKey = { it })
+    render(results.data.orEmpty(), results.showLoading)
 }

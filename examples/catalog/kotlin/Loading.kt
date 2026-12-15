@@ -1,3 +1,4 @@
+import ferro.query.reuseRows
 import ferro.query.presented
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -15,4 +16,17 @@ fun checkLoading() = runBlocking {
         coroutineContext.cancelChildren()
     }
     println("Kotlin indicator passed")
+}
+
+private data class Row(val id: Int, val title: String)
+
+fun checkRows() {
+    val a = Row(1, "first")
+    val b = Row(2, "second")
+    val result = listOf(b.copy(), a.copy(title = "edited"), Row(3, "new"))
+        .reuseRows(listOf(a, b)) { it.id }
+    check(result[0] === b)
+    check(result[1] !== a && result[1].title == "edited")
+    check(runCatching { listOf(a, a).reuseRows(null) { it.id } }.isFailure)
+    println("Kotlin row identity passed")
 }

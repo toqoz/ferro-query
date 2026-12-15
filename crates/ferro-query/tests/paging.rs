@@ -169,3 +169,26 @@ fn random_edits_and_direction_changes_match_a_sorted_reference() {
         assert_eq!(current.items[current.anchor_index.unwrap()], *expected);
     }
 }
+
+#[test]
+fn filter_switch_discards_previous_window_and_late_work() {
+    let t = Instant::now();
+    let mut p = Pager::<u32, u32, u32, ()>::new(10.try_into().unwrap(), 1, 1, |v| *v);
+    let id = p.observe(50, None, t);
+    let first = p.take_ready(t).unwrap();
+    let w = first.key().collect([], 0..50);
+    p.complete(first, Ok(w));
+    let rev = p.snapshot(id, t).unwrap().data_revision.unwrap();
+    assert_eq!(p.visible(id, rev, 8..10, t), Viewport::Shifted);
+    let late = p.take_ready(t).unwrap();
+    assert!(p.set_filter(id, 2, t));
+    assert!(!p.set_filter(id, 2, t));
+    assert!(p.snapshot(id, t).unwrap().value.is_none());
+    let job = p.take_ready(t).unwrap();
+    assert_eq!(job.key().anchor, None);
+    let w = job.key().collect([], 0..2);
+    p.complete(job, Ok(w));
+    let old = late.key().collect((0..9).rev(), 9..50);
+    p.complete(late, Ok(old));
+    assert_eq!(p.snapshot(id, t).unwrap().value.unwrap().items, [0, 1]);
+}

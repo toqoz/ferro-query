@@ -2,6 +2,7 @@ import uniffi.ferro_catalog.*
 
 fun main() {
     checkLoading()
+    checkRows()
     checkReactive()
     checkPaging()
     SearchStore(8u).use { catalog ->

@@ -153,6 +153,9 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                     .unwrap()
                     .invalidate(|k| k == &key, ::std::time::Instant::now());
             }
+            pub fn observer_count(&self) -> u64 {
+                self.inner.lock().unwrap().observer_count() as u64
+            }
             pub fn run_one(&self) -> bool {
                 let job = self
                     .inner

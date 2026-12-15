@@ -1,41 +1,45 @@
-struct PageState: Sendable {
-    let rows: FeedRows?
-}
-
-func checkPaging() async {
+@MainActor
+func checkPaging() async throws {
     let store = FeedStore(idleLimit: 0)
-    let feed = store.observe(filter: 10_000)
-    let driver = QueryDriver(runOne: { store.runOne() }, wakeAfterMs: { nil },
-                             takeChanged: { store.takeChanged() })
-    let subscription: Subscription<PageState> = driver.observe(token: feed.token(), read: { last in
-        guard let snapshot = feed.snapshot(applied: last?.rows?.revision) else { return nil }
-        precondition(snapshot.error == nil)
-        return PageState(rows: snapshot.updated ?? last?.rows)
-    }, release: { feed.unsubscribe() })
-    defer { subscription.cancel() }
-    var previous: FeedRows?
+    let feed = FeedQueries(store).observed(10_000)
+    let task = Task { await feed.run() }
+    let deadline = ContinuousClock.now + .seconds(12)
+    var previous: [UInt32]?
+    var revision: UInt64?
     var forward = true
-    for await state in subscription.values {
-        guard let rows = state.rows, rows.revision != previous?.revision else { continue }
-        precondition(rows.items.count == 250)
-        if let last = previous {
-            let edge = forward ? last.items.last! : last.items.first!
-            precondition(rows.items.contains(edge))
-            precondition(forward ? rows.items.first! > last.items.first! : rows.items.first! < last.items.first!)
+    while true {
+        precondition(ContinuousClock.now < deadline, "Page did not arrive")
+        guard let rows = feed.data, let info = feed.window, let rev = feed.revision, rev != revision else {
+            try await Task.sleep(for: .milliseconds(1))
+            continue
         }
-        if !rows.hasAfter {
-            precondition(rows.items.last == 9999)
+        precondition(feed.error == nil && rows.count == 250)
+        if let last = previous {
+            let edge = forward ? last.last! : last.first!
+            precondition(rows.contains(edge))
+            precondition(forward ? rows.first! > last.first! : rows.first! < last.first!)
+        }
+        if !info.hasAfter {
+            precondition(rows.last == 9999)
             forward = false
         }
-        if !forward && !rows.hasBefore {
-            precondition(rows.items.first == 0)
-            print("Swift paging passed")
-            return
+        if !forward && !info.hasBefore {
+            precondition(rows.first == 0)
+            break
         }
         previous = rows
-        let start: UInt32 = forward ? 230 : 5
-        precondition(feed.visible(revision: rows.revision, start: start, end: start + 10))
-        driver.wake()
+        revision = rev
+        let start = forward ? 230 : 5
+        feed.visible(revision: rev, range: start..<(start + 10))
     }
-    preconditionFailure("Subscription ended before reaching both ends")
+    feed.key = 3
+    while feed.data != [0, 1, 2] {
+        precondition(ContinuousClock.now < deadline)
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    task.cancel()
+    await task.value
+    store.refresh()
+    precondition(!store.runOne())
+    print("Swift paging passed")
 }

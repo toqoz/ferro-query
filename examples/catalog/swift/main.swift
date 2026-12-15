@@ -39,5 +39,8 @@ precondition(!catalog.runOne())
 warm.unsubscribe()
 print("Swift bridge passed")
 try await checkReactive()
-await checkPaging()
+try await checkPaging()
 try await checkLoading()
+#if canImport(SwiftUI) || FERRO_OBSERVATION
+checkObservation()
+#endif

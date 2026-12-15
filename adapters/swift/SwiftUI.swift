@@ -26,7 +26,11 @@ public struct QueryView<Key: Equatable, Value: Sendable, Content: View>: View {
 @MainActor
 public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable,
                                 ID: Hashable & Sendable, Content: View>: View {
-    private let model: QueryModel<Key, PageSlice<Row, Failure>>
+    private let identity: ObjectIdentifier
+    private let run: @MainActor () async -> Void
+    private let reportRange: (UInt64, Range<Int>) -> Void
+    private let read: () -> (revision: UInt64?, items: [Row], anchorIndex: Int?)
+    private let loading: () -> Bool
     private let id: KeyPath<Row, ID>
     private let content: (Row) -> Content
     @State private var top: ID?
@@ -34,43 +38,57 @@ public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable
 
     public init(_ model: QueryModel<Key, PageSlice<Row, Failure>>,
                 id: KeyPath<Row, ID>, @ViewBuilder content: @escaping (Row) -> Content) {
-        self.model = model
+        identity = ObjectIdentifier(model)
+        run = { await model.run() }
+        reportRange = { model.visible(revision: $0, range: $1) }
+        read = { (model.value?.revision, model.value?.items ?? [], model.value?.anchorIndex) }
+        loading = { model.showLoading }
         self.id = id
         self.content = content
     }
 
-    private func report(_ ids: [ID], page: PageSlice<Row, Failure>?) {
-        guard let page, let revision = page.revision, !ids.isEmpty else { return }
+    public init(_ model: ObservedQuery<Key, [Row], Failure>,
+                id: KeyPath<Row, ID>, @ViewBuilder content: @escaping (Row) -> Content) {
+        identity = ObjectIdentifier(model)
+        run = { await model.run() }
+        reportRange = { model.visible(revision: $0, range: $1) }
+        read = { (model.revision, model.data ?? [], model.window?.anchorIndex) }
+        loading = { model.showLoading }
+        self.id = id
+        self.content = content
+    }
+
+    private func report(_ ids: [ID], page: (revision: UInt64?, items: [Row], anchorIndex: Int?)) {
+        guard let revision = page.revision, !ids.isEmpty else { return }
         let visible = Set(ids)
         let indices = page.items.indices.filter { visible.contains(page.items[$0][keyPath: id]) }
         guard let first = indices.first, let last = indices.last,
               indices.count == visible.count else { return }
-        model.visible(revision: revision, range: first..<(last + 1))
+        reportRange(revision, first..<(last + 1))
     }
 
     public var body: some View {
-        QueryView(model) { page, loading in
-            ScrollView {
-                LazyVStack {
-                    ForEach(page?.items ?? [], id: id) { item in content(item) }
-                }
-                .scrollTargetLayout()
+        let page = read()
+        ScrollView {
+            LazyVStack {
+                ForEach(page.items, id: id) { item in content(item) }
             }
-            .scrollPosition(id: $top, anchor: .top)
-            .onScrollTargetVisibilityChange(idType: ID.self, threshold: 0.01) { ids in
-                visibleIDs = ids
-                report(ids, page: page)
-            }
-            .onChange(of: page?.revision) { _, _ in
-                guard let page else { return }
-                if let top, !page.items.contains(where: { $0[keyPath: id] == top }),
-                   let index = page.anchorIndex, page.items.indices.contains(index) {
-                    self.top = page.items[index][keyPath: id]
-                }
-                report(visibleIDs, page: page)
-            }
-            .overlay { if loading { ProgressView() } }
+            .scrollTargetLayout()
         }
+        .scrollPosition(id: $top, anchor: .top)
+        .onScrollTargetVisibilityChange(idType: ID.self, threshold: 0.01) { ids in
+            visibleIDs = ids
+            report(ids, page: page)
+        }
+        .onChange(of: page.revision) { _, _ in
+            if let top, !page.items.contains(where: { $0[keyPath: id] == top }),
+               let index = page.anchorIndex, page.items.indices.contains(index) {
+                self.top = page.items[index][keyPath: id]
+            }
+            report(visibleIDs, page: page)
+        }
+        .overlay { if loading() { ProgressView() } }
+        .task(id: identity) { await run() }
     }
 }
 #endif

@@ -2,31 +2,32 @@ import ferro.query.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import uniffi.ferro_catalog.FeedStore
+import uniffi.ferro_catalog.FeedQueries
 import uniffi.ferro_catalog.FeedPageError
 
 fun checkPaging() = runBlocking {
     withTimeout(10_000) {
         FeedStore(0u).use { store ->
             val ranges = MutableSharedFlow<Viewport>(replay = 1)
-            val driver = QueryDriver(this, store::runOne, store::wakeAfterMs, store::takeChanged)
+            val queries = FeedQueries(this, store)
             try {
-                val pages = store.pagesFor(driver, 10_000u, ranges)
+                val pages = queries.observe(10_000u, ranges) { it.toLong() }
                 var forward = true
-                var previous: PageSlice<UInt, FeedPageError>? = null
+                var previous: QueryResult<List<UInt>, FeedPageError>? = null
                 pages.filter { it.revision != null }.distinctUntilChangedBy { it.revision }.first { rows ->
-                    check(rows.items.size == 250)
+                    check(rows.data!!.size == 250)
                     previous?.let { last ->
-                        val edge = if (forward) last.items.last() else last.items.first()
-                        check(edge in rows.items)
-                        check(if (forward) rows.items.first() > last.items.first()
-                              else rows.items.first() < last.items.first())
+                        val edge = if (forward) last.data!!.last() else last.data!!.first()
+                        check(edge in rows.data!!)
+                        check(if (forward) rows.data!!.first() > last.data!!.first()
+                              else rows.data!!.first() < last.data!!.first())
                     }
-                    if (!rows.hasAfter) {
-                        check(rows.items.last() == 9999u)
+                    if (!rows.window!!.hasAfter) {
+                        check(rows.data!!.last() == 9999u)
                         forward = false
                     }
-                    if (!forward && !rows.hasBefore) {
-                        check(rows.items.first() == 0u)
+                    if (!forward && !rows.window!!.hasBefore) {
+                        check(rows.data!!.first() == 0u)
                         return@first true
                     }
                     previous = rows
@@ -35,7 +36,7 @@ fun checkPaging() = runBlocking {
                     false
                 }
             } finally {
-                driver.stop()
+                queries.stop()
                 store.refresh()
                 check(!store.runOne())
             }

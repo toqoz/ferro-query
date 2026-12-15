@@ -1,0 +1,86 @@
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.snapshots.SnapshotStateObserver
+import androidx.lifecycle.*
+import ferro.query.*
+import kotlinx.coroutines.*
+import uniffi.ferro_catalog.*
+
+private class Owner : LifecycleOwner {
+    override val lifecycle = LifecycleRegistry.createUnsafe(this)
+}
+
+private class EmptyTree : AbstractApplier<Unit>(Unit) {
+    override fun insertTopDown(index: Int, instance: Unit) {}
+    override fun insertBottomUp(index: Int, instance: Unit) {}
+    override fun remove(index: Int, count: Int) {}
+    override fun move(from: Int, to: Int, count: Int) {}
+    override fun onClear() {}
+}
+
+private fun checkGranularity() {
+    val state = QueryState<List<String>, String>()
+    val initial = QueryResult<List<String>, String>(1uL, listOf("Rust"), false, false, null)
+    state.apply(initial, false)
+    val first = state.data
+    Snapshot.sendApplyNotifications()
+    val observer = SnapshotStateObserver { it() }
+    observer.start()
+    try {
+        var changes = 0
+        var statusChanges = 0
+        observer.observeReads("rows", { changes++ }) { state.data }
+        observer.observeReads("status", { statusChanges++ }) { state.isFetching }
+        state.apply(initial.copy(data = listOf("Rust"), isFetching = true, error = "offline"), true)
+        Snapshot.sendApplyNotifications()
+        check(state.data === first && changes == 0 && statusChanges == 1)
+        state.apply(initial.copy(revision = 2uL, data = listOf("Ruby")), false)
+        Snapshot.sendApplyNotifications()
+        check(changes == 1)
+    } finally {
+        observer.stop()
+    }
+}
+
+fun main() {
+    checkGranularity()
+    runBlocking(Dispatchers.Main + BroadcastFrameClock()) {
+        withTimeout(10_000) {
+            val owner = Owner()
+            val recomposer = Recomposer(coroutineContext)
+            val job = launch { recomposer.runRecomposeAndApplyChanges() }
+            val composition = Composition(EmptyTree(), recomposer)
+            val store = SearchStore(0u)
+            val queries = SearchQueries(this, store)
+            lateinit var result: QueryState<List<String>, SearchFailure>
+            suspend fun until(done: () -> Boolean) {
+                while (!done()) delay(5)
+            }
+            try {
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+                composition.setContent {
+                    result = queries.rememberQuery("ru", lifecycle = owner.lifecycle)
+                }
+                yield()
+                check(store.observerCount() == 0uL)
+                owner.lifecycle.currentState = Lifecycle.State.STARTED
+                until { result.data == listOf("Ruby", "Rust") }
+                check(store.observerCount() == 1uL)
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+                until { store.observerCount() == 0uL }
+                owner.lifecycle.currentState = Lifecycle.State.STARTED
+                until { store.observerCount() == 1uL }
+                composition.dispose()
+                until { store.observerCount() == 0uL }
+            } finally {
+                owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+                composition.dispose()
+                recomposer.cancel()
+                job.join()
+                queries.stop()
+                store.close()
+            }
+        }
+    }
+    println("Compose observation and lifecycle passed")
+}
