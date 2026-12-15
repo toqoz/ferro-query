@@ -1,0 +1,6 @@
+[package]
+name = "ferro-query"
+version = "0.1.0"
+edition = "2024"
+description = "Reactive query scheduling for native UIs backed by Rust"
+publish = false

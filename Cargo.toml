@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/ferro-query"]
+resolver = "3"
