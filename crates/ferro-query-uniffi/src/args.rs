@@ -7,6 +7,9 @@ use syn::{
 
 pub struct Args {
     pub name: Ident,
+    pub keep_previous: bool,
+    pub debounce_ms: u32,
+    pub loading_delay_ms: u32,
     pub block_on: Option<Path>,
     pub item: Option<Path>,
     pub reads: Vec<Type>,
@@ -21,6 +24,9 @@ impl Parse for Args {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut args = Self {
             name: input.parse()?,
+            keep_previous: false,
+            debounce_ms: 0,
+            loading_delay_ms: 150,
             reads: vec![],
             block_on: None,
             item: None,
@@ -41,8 +47,16 @@ impl Parse for Args {
                 return Err(syn::Error::new(key.span(), "duplicate query option"));
             }
             input.parse::<Token![=]>()?;
-            args.paging_options |= key != "reads" && key != "item" && key != "block_on";
+            args.paging_options |= matches!(
+                key.to_string().as_str(),
+                "limit" | "margin" | "forward" | "cursor"
+            );
             match key.to_string().as_str() {
+                "keep_previous" => args.keep_previous = input.parse::<syn::LitBool>()?.value,
+                "debounce_ms" => args.debounce_ms = input.parse::<syn::LitInt>()?.base10_parse()?,
+                "loading_delay_ms" => {
+                    args.loading_delay_ms = input.parse::<syn::LitInt>()?.base10_parse()?
+                }
                 "block_on" => args.block_on = Some(input.parse()?),
                 "item" => args.item = Some(input.parse()?),
                 "reads" => {
@@ -83,6 +97,7 @@ pub fn registration(reads: &[Type], item: Option<&Path>) -> TokenStream {
         /// Bind to a session once, before handing the store to native clients.
         /// The weak captures prevent the registration from retaining its owner.
         pub fn connect(self: &::std::sync::Arc<Self>, bus: &::ferro_query::changes::ChangeBus) {
+            self.share_workers(bus);
             let weak = ::std::sync::Arc::downgrade(self);
             let registration = self.listen(bus, move || {
                 if let Some(store) = weak.upgrade() {
@@ -108,8 +123,13 @@ pub fn registration(reads: &[Type], item: Option<&Path>) -> TokenStream {
     }
 }
 
-pub fn signal(store: &Ident, wake: &Ident) -> TokenStream {
+pub fn signal(store: &Ident, wake: &Ident, keep: bool, debounce: u32, delay: u32) -> TokenStream {
     quote! {
+        impl #store {
+            pub fn share_workers(&self,bus:&::ferro_query::changes::ChangeBus){
+                *self.scheduler.lock().unwrap()=bus.scheduler();
+            }
+        }
         #[::uniffi::export(callback_interface)]
         pub trait #wake: Send + Sync {
             fn wake(&self);
@@ -117,6 +137,9 @@ pub fn signal(store: &Ident, wake: &Ident) -> TokenStream {
 
         #[::uniffi::export]
         impl #store {
+            pub fn default_keep_previous(&self)->bool{#keep}
+            pub fn default_debounce_ms(&self)->u32{#debounce}
+            pub fn default_loading_delay_ms(&self)->u32{#delay}
             pub fn set_waker(&self, callback: Box<dyn #wake>) {
                 let old = self.signal.lock().unwrap().replace(callback.into());
                 drop(old);

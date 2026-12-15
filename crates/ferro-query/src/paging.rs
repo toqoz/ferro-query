@@ -110,6 +110,16 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
     /// Reset the viewport on filter changes. Never reuse a previous filter's
     /// data as a placeholder for a different result set.
     pub fn set_filter(&mut self, id: Observer, filter: F, now: Instant) -> bool {
+        self.set_filter_with(id, filter, Options::default(), now)
+    }
+
+    pub fn set_filter_with(
+        &mut self,
+        id: Observer,
+        filter: F,
+        options: Options,
+        now: Instant,
+    ) -> bool {
         let Some(position) = self.positions.get_mut(&id) else {
             return false;
         };
@@ -118,6 +128,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         }
         position.filter = filter.clone();
         position.anchor = None;
+        self.store.watches.get_mut(&id).unwrap().options.debounce = options.debounce;
         let changed = self.store.switch(
             id,
             Request {
@@ -128,7 +139,10 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
             now,
         );
         if let Some(watch) = self.store.watches.get_mut(&id) {
-            watch.previous = None;
+            watch.options.debounce = Default::default();
+            if !options.keep_previous {
+                watch.previous = None;
+            }
         }
         changed
     }
@@ -192,11 +206,20 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         Viewport::Recorded
     }
 
+    pub fn discard(&mut self, now: Instant) {
+        self.store.discard(now);
+    }
+
     /// Refresh all windows after a source change. Unobserved windows become
-    /// stale without being fetched. Running reads cannot commit old data.
+    /// stale without being fetched. Preserve the original fetch key for stable windows.
     pub fn refresh(&mut self, now: Instant) {
         self.store.invalidate(|_| true, now);
         for (&id, p) in &self.positions {
+            let w = &self.store.watches[&id];
+            // A pending shift has no committed window to revalidate.
+            if self.store.entries[&w.key].data.is_some() || w.previous.is_none() {
+                continue;
+            }
             let key = Request {
                 filter: p.filter.clone(),
                 anchor: p.anchor.clone(),
@@ -206,6 +229,15 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         }
     }
 
+    pub fn ready_priority(&self, now: Instant) -> Option<crate::scheduler::Priority> {
+        self.store.ready_priority(now)
+    }
+    pub fn reader_panicked(&mut self, job: Job<Request<F, K>>) {
+        self.store.reader_panicked(job);
+    }
+    pub fn last_read(&self) -> Option<std::time::Duration> {
+        self.store.last_read
+    }
     pub fn take_ready(&mut self, now: Instant) -> Option<Job<Request<F, K>>> {
         self.store.take_ready(now)
     }
@@ -235,7 +267,60 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
             }
             Ok(window)
         });
-        self.store.complete(job, checked)
+        // A large edit can move a visible row outside the old window.
+        // Re-seek only the affected observers and keep their prior display.
+        let mut displaced = Vec::new();
+        if let Ok(ref window) = checked {
+            let key = job.key();
+            let entry = &self.store.entries[key];
+            if entry.data.is_some() && entry.generation == job.generation {
+                for (&id, w) in &self.store.watches {
+                    if w.key != *key {
+                        continue;
+                    }
+                    let target = &self.positions[&id].anchor;
+                    let outside = match target {
+                        None => window.has_before,
+                        Some(k) => {
+                            window
+                                .items
+                                .first()
+                                .is_some_and(|r| window.has_before && (self.cursor)(r) > *k)
+                                || window
+                                    .items
+                                    .last()
+                                    .is_some_and(|r| window.has_after && (self.cursor)(r) < *k)
+                        }
+                    };
+                    if outside && *target != key.anchor {
+                        let mut request = key.clone();
+                        request.anchor = target.clone();
+                        displaced.push((id, request, entry.data.clone()));
+                    }
+                }
+            }
+        }
+        let ready_at = job.started;
+        let current = self.store.complete(job, checked);
+        for (id, request, previous) in displaced {
+            self.store.switch(id, request, ready_at);
+            let w = self.store.watches.get_mut(&id).unwrap();
+            if w.previous.is_some() {
+                w.previous = previous;
+            }
+        }
+        current
+    }
+
+    /// Point into the shared window without changing its cache identity.
+    pub fn restoration_index(&self, id: Observer, window: &Window<T>) -> Option<usize> {
+        let last = window.items.len().checked_sub(1)?;
+        Some(self.positions.get(&id)?.anchor.as_ref().map_or(0, |k| {
+            window
+                .items
+                .partition_point(|r| (self.cursor)(r) < *k)
+                .min(last)
+        }))
     }
     pub fn snapshot(
         &self,

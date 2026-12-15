@@ -10,7 +10,7 @@ public enum @NAME@ActionError: Error {
 @MainActor
 public final class @NAME@Action {
     private let command: @NAME@Command
-    private let parallel: Bool
+    private let rejectsOverlap: Bool
     private var pending = 0
     private var generation: UInt64 = 0
     public var isRunning: Bool { pending > 0 }
@@ -18,11 +18,11 @@ public final class @NAME@Action {
 
     public init(_ command: @NAME@Command) {
         self.command = command
-        parallel = command.allowsParallel()
+        rejectsOverlap = command.rejectsOverlap()
     }
 
     public func callAsFunction(_ input: @INPUT@) async throws(@NAME@ActionError) -> @OUTPUT@ {
-        guard parallel || pending == 0 else { throw .busy }
+        guard !rejectsOverlap || pending == 0 else { throw .busy }
         pending += 1
         defer { pending -= 1 }
         generation &+= 1

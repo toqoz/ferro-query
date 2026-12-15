@@ -36,7 +36,7 @@ fn renamed(input: &Rename) -> u32 {
     input.id
 }
 
-#[ferro_query_uniffi::command(writes = [Products], item = renamed)]
+#[ferro_query_uniffi::command(writes = [Products], item = renamed, key = renamed)]
 fn rename_product(products: &Inventory, input: Rename) -> Result<(), WriteFailure> {
     let name = input.name.trim();
     if name.is_empty() {
@@ -81,7 +81,7 @@ pub(crate) struct Contents {
     pub(crate) rows: Vec<(u32, String)>,
 }
 
-#[ferro_query_uniffi::command(writes = [Products])]
+#[ferro_query_uniffi::command(writes = [Products], concurrency = reject)]
 fn add_product(products: &Inventory, name: String) -> Result<String, WriteFailure> {
     let name = name.trim();
     if name.is_empty() {

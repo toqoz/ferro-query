@@ -1,6 +1,8 @@
 package dev.ferro.catalog
 
 import android.os.Bundle
+import android.util.AtomicFile
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
@@ -32,7 +34,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                catalog?.let { DirectoryScreen(it) }
+                val file = remember { AtomicFile(File(cacheDir, "demo-directory-v1")) }
+                DirectoryScreen(catalog, file)
             }
         }
     }
@@ -60,12 +63,44 @@ private class Catalog(val scope: CoroutineScope, direct: Boolean) {
     }
 }
 
+// Persist only IDs from the fixed demo fixture. Never save user edits.
+private fun restore(file: AtomicFile): List<ProductRow>? = runCatching {
+    val ids = file.openRead().bufferedReader().useLines { lines ->
+        lines.take(40).map { it.toUInt() }.toList()
+    }
+    require(ids.first() == 100500u && ids.distinct().size == ids.size)
+    ids.map { ProductRow(it, "Product $it") }
+}.getOrNull()
+
+private fun save(file: AtomicFile, rows: List<ProductRow>) {
+    val start = rows.indexOfFirst { it.id == 100500u }
+    if (start < 0) return
+    val bytes = rows.drop(start).take(40).joinToString("\n") { it.id.toString() }.toByteArray()
+    val output = try { file.startWrite() } catch (_: java.io.IOException) { return }
+    try {
+        output.write(bytes)
+        file.finishWrite(output)
+    } catch (_: java.io.IOException) { file.failWrite(output) }
+}
+
 @Composable
-private fun DirectoryScreen(catalog: Catalog) {
+private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile) {
     var text by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<ProductRow?>(null) }
     val list = rememberLazyListState()
+    var cached by remember(file) { mutableStateOf<List<ProductRow>?>(null) }
+    LaunchedEffect(file, catalog) {
+        if (catalog == null) cached = withContext(Dispatchers.IO) { restore(file) }
+    }
+    if (catalog == null) {
+        LazyColumn(state = list, modifier = Modifier.safeDrawingPadding().padding(16.dp)) {
+            items(cached.orEmpty(), key = { it.id.toLong() }) { row ->
+                ListItem(headlineContent = { Text(row.name) }, trailingContent = { Text(row.id.toString()) })
+            }
+        }
+        return
+    }
     val prepend = catalog.prepend.rememberAction()
     val running by prepend.isRunning.collectAsState()
     LaunchedEffect(text) {
@@ -78,7 +113,7 @@ private fun DirectoryScreen(catalog: Catalog) {
     val direct = catalog.manual
     val rows = if (direct == null) {
         catalog.queries.rememberQuery(filter, list, { it.id.toLong() },
-            anchor = if (filter.isEmpty()) 100500u else null)
+            anchor = 100500u, debounceMs = 0u, placeholder = cached)
     } else {
         val ranges = remember(filter) { MutableSharedFlow<Viewport>(replay = 1) }
         val flow = remember(filter) { direct.observe(filter, ranges) }
@@ -88,6 +123,12 @@ private fun DirectoryScreen(catalog: Catalog) {
         }
         rememberViewport(state, list, ranges) { it.id.toLong() }
         state
+    }
+    LaunchedEffect(rows.revision) {
+        if (filter.isEmpty() && rows.revision != null && !rows.isPreviousData) {
+            val snapshot = rows.data.orEmpty()
+            withContext(Dispatchers.IO) { save(file, snapshot) }
+        }
     }
     Column(Modifier.safeDrawingPadding().padding(16.dp)) {
         Row {
@@ -102,7 +143,7 @@ private fun DirectoryScreen(catalog: Catalog) {
                 ListItem(
                     headlineContent = { Text(row.name) },
                     trailingContent = { Text(row.id.toString()) },
-                    modifier = Modifier.clickable {
+                    modifier = Modifier.clickable(enabled = !rows.isPlaceholderData) {
                         catalog.scope.launch { catalog.details.prefetch(row.id) }
                         selected = row
                     },

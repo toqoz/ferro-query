@@ -7,6 +7,7 @@ pub mod changes;
 pub mod command;
 pub mod forward;
 pub mod paging;
+pub mod scheduler;
 pub mod window;
 
 use std::{
@@ -52,6 +53,7 @@ pub struct Observer(u64);
 #[derive(Debug)]
 pub struct Job<K> {
     owner: u64,
+    started: Instant,
     key: K,
     generation: u64,
 }
@@ -77,6 +79,7 @@ pub struct Snapshot<V, E> {
     pub value: Option<Arc<V>>,
     pub data_revision: Option<u64>,
     pub previous: bool,
+    pub reader_panicked: bool,
     pub phase: Phase,
     pub error: Option<Arc<E>>,
 }
@@ -96,6 +99,8 @@ struct Entry<V, E> {
     error: Option<Arc<E>>,
     generation: u64,
     running: bool,
+    panicked: bool,
+    barrier: u64,
     stale: bool,
     last_used: u64,
 }
@@ -107,6 +112,8 @@ impl<V, E> Entry<V, E> {
             error: None,
             generation: 0,
             running: false,
+            panicked: false,
+            barrier: 0,
             stale: true,
             last_used: 0,
         }
@@ -127,6 +134,7 @@ pub struct Store<K, V, E> {
     speculative: VecDeque<(K, Instant)>,
     idle_limit: usize,
     paused: bool,
+    pub last_read: Option<Duration>,
 }
 
 impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
@@ -139,6 +147,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             speculative: VecDeque::new(),
             idle_limit,
             paused: false,
+            last_read: None,
         }
     }
 
@@ -301,6 +310,23 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         }
     }
 
+    /// Discard all values and fence off in-flight results. Use a new store
+    /// for a different account. Ordinary invalidation preserves visible data.
+    pub fn discard(&mut self, now: Instant) {
+        self.invalidate(|_| true, now);
+        self.speculative.clear();
+        for e in self.entries.values_mut() {
+            e.barrier = e.generation;
+            e.data = None;
+            e.error = None;
+            e.panicked = false;
+        }
+        for w in self.watches.values_mut() {
+            w.previous = None;
+        }
+        self.prune();
+    }
+
     /// Pause admission of new work. Running jobs still need completion.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
@@ -322,6 +348,25 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             .map(|w| w.due)
             .chain(self.speculative.front().map(|(_, t)| *t))
             .min()
+    }
+
+    pub fn ready_priority(&self, now: Instant) -> Option<scheduler::Priority> {
+        use scheduler::Priority::*;
+        if self.paused {
+            return None;
+        }
+        let mut result = self
+            .speculative
+            .front()
+            .filter(|(_, t)| *t <= now)
+            .map(|_| Prefetch);
+        for w in self.pending().filter(|w| w.due <= now) {
+            if self.entries[&w.key].data.is_none() {
+                return Some(Input);
+            }
+            result = Some(Refresh);
+        }
+        result
     }
 
     /// Priority order is missing results, visible refreshes, then speculation.
@@ -357,11 +402,13 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         };
         let e = self.entries.get_mut(&key).unwrap();
         e.running = true;
+        e.panicked = false;
         for w in self.watches.values_mut().filter(|w| w.key == key) {
             w.dirty = true;
         }
         Some(Job {
             owner: self.owner,
+            started: now,
             key,
             generation: e.generation,
         })
@@ -370,20 +417,43 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     /// Return false if invalidation overtook this request. A new job becomes
     /// eligible only if there is still demand for its key.
     pub fn complete(&mut self, job: Job<K>, result: Result<V, E>) -> bool {
+        self.complete_at(job, result, Instant::now())
+    }
+
+    pub fn complete_at(&mut self, job: Job<K>, result: Result<V, E>, now: Instant) -> bool {
+        self.finish(job, Some(result), now)
+    }
+
+    /// A failed worker releases its slot without scheduling a tight retry loop.
+    pub fn reader_panicked(&mut self, job: Job<K>) {
+        self.finish(job, None, Instant::now());
+    }
+
+    fn finish(&mut self, job: Job<K>, result: Option<Result<V, E>>, now: Instant) -> bool {
         assert_eq!(self.owner, job.owner, "job returned to a different store");
+        self.last_read = Some(now.saturating_duration_since(job.started));
         let e = self.entries.get_mut(&job.key).unwrap();
         e.running = false;
         let current = e.generation == job.generation;
-        if current {
-            e.stale = false;
+        // One read per key is in flight. A soft invalidation can race every
+        // read indefinitely. Publish a successful sample and keep demand live.
+        let sample = job.generation >= e.barrier
+            && result.as_ref().is_some_and(Result::is_ok)
+            && self.watches.values().any(|w| w.key == job.key);
+        if current || sample {
+            e.stale = !current;
             match result {
-                Ok(value) => {
+                Some(Ok(value)) => {
                     e.error = None;
                     if e.data.as_ref().is_none_or(|(_, old)| **old != value) {
                         e.data = Some((unique_id(), Arc::new(value)));
                     }
                 }
-                Err(error) => e.error = Some(Arc::new(error)),
+                Some(Err(error)) => e.error = Some(Arc::new(error)),
+                None => {
+                    e.panicked = true;
+                    e.error = None;
+                }
             }
         }
         for w in self.watches.values_mut().filter(|w| w.key == job.key) {
@@ -420,6 +490,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         Some(Snapshot {
             value: data.map(|(_, v)| v.clone()),
             data_revision: data.map(|(rev, _)| *rev),
+            reader_panicked: e.panicked,
             previous: e.data.is_none() && w.previous.is_some(),
             phase,
             error: e.error.clone(),

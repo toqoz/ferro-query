@@ -130,9 +130,13 @@ mod integration {
         assert!(!b.visible(rev, 0, 10));
         assert!(a.snapshot(Some(rev)).unwrap().updated.is_none());
         assert_eq!(b.snapshot(None).unwrap().updated.unwrap().items[125], 235);
+        let previous = b.snapshot(None).unwrap().revision;
         pages.refresh();
         assert!(pages.run_one() && pages.run_one() && !pages.run_one());
-        assert_eq!(b.snapshot(None).unwrap().updated.unwrap().items[125], 230);
+        assert!(b.snapshot(previous).unwrap().updated.is_none());
+        let rows = b.snapshot(None).unwrap().updated.unwrap();
+        assert_eq!(rows.items[125], 235);
+        assert_eq!(rows.items[rows.anchor_index.unwrap() as usize], 230);
     }
 }
 
@@ -184,4 +188,48 @@ mod async_example {
             AsyncItemPayload::Updated { value: 42 }
         ));
     }
+}
+
+#[test]
+fn unwinding_readers_release_all_three_store_types() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fail = AtomicBool::new(true);
+    let search = SearchStore::with_reader(0, move |_| {
+        assert!(!fail.swap(false, Ordering::Relaxed));
+        Ok(vec!["recovered".to_owned()])
+    });
+    let view = search.observe(String::new(), 0, false);
+    assert!(search.run_one() && !search.run_one());
+    assert!(view.snapshot(None).unwrap().reader_panicked);
+    search.refresh();
+    assert!(search.run_one());
+    let frame = view.snapshot(None).unwrap();
+    assert!(frame.revision.is_some() && !frame.reader_panicked);
+    let pages = feed::FeedStore::with_reader(0, |_| panic!("seek"));
+    let a = pages.observe(10);
+    assert!(pages.run_one() && !pages.run_one());
+    assert!(a.snapshot(None).unwrap().reader_panicked);
+    let forward = feed::RecentStore::with_reader(0, |_| panic!("token"));
+    let b = forward.observe(10);
+    assert!(forward.run_one() && !forward.run_one());
+    assert!(b.snapshot(None).unwrap().reader_panicked);
+}
+
+#[test]
+fn slow_window_reports_elapsed_time_and_a_single_wait() {
+    use std::time::Duration;
+    let store = feed::FeedStore::with_reader(0, |req| {
+        std::thread::sleep(Duration::from_millis(30));
+        feed::feed(req)
+    });
+    let view = store.observe(1000);
+    assert!(store.run_one());
+    assert!(store.last_read_us().unwrap() >= 30_000);
+    let revision = view.snapshot(None).unwrap().revision.unwrap();
+    assert!(view.visible(revision, 230, 240));
+    assert!(!view.visible(revision, 240, 250));
+    assert!(!view.visible(revision, 242, 250));
+    assert_eq!(store.edge_waits(), 1);
+    assert!(store.run_one());
+    assert!(view.snapshot(Some(revision)).unwrap().updated.is_some());
 }

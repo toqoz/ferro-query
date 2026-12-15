@@ -2,11 +2,11 @@
 @Composable
 fun @NAME@Queries.rememberQuery(
     key: @KEY@,
-    debounceMs: UInt = 0u,
-    keepPrevious: Boolean = false,
+    debounceMs: UInt = defaultDebounceMs,
+    keepPrevious: Boolean = defaultKeepPrevious,
     @ITEM_KEY@
     placeholder: @PLACEHOLDER@ = null,
-    loadingDelayMillis: Long = 150,
+    loadingDelayMillis: Long = defaultLoadingDelayMillis,
     lifecycle: androidx.lifecycle.Lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle,
 ): QueryState<@VALUE@, @ERROR@> {
     val keys = remember(this, placeholder) { MutableStateFlow(key) }

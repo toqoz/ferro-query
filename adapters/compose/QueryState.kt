@@ -21,17 +21,23 @@ class QueryState<T, E> internal constructor() {
         private set
     var showLoading by mutableStateOf(false)
         private set
+    var readerPanicked by mutableStateOf(false)
+        private set
+    var startupError: Throwable? by mutableStateOf(null)
+        private set
     var error: E? by mutableStateOf(null)
         private set
     var window: WindowInfo? by mutableStateOf(null)
         private set
 
     internal fun apply(next: QueryResult<T, E>, show: Boolean) {
-        if (revision != next.revision || isPlaceholderData != next.isPlaceholderData) {
+        if (revision != next.revision || isPlaceholderData != next.isPlaceholderData || (isPlaceholderData && data !== next.data)) {
             isPlaceholderData = next.isPlaceholderData
             revision = next.revision
             data = next.data
         }
+        readerPanicked = next.readerPanicked
+        startupError = next.startupError
         error = next.error
         isFetching = next.isFetching
         isPreviousData = next.isPreviousData

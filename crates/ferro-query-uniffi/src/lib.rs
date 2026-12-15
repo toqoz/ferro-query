@@ -38,7 +38,13 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
 
     let store = format_ident!("{name}Store");
     let wake = format_ident!("{name}Wake");
-    let signal = crate::args::signal(&store, &wake);
+    let signal = crate::args::signal(
+        &store,
+        &wake,
+        args.keep_previous,
+        args.debounce_ms,
+        args.loading_delay_ms,
+    );
     let snapshot = format_ident!("{name}Snapshot");
     let phase = format_ident!("{name}Phase");
     let payload = format_ident!("{name}Payload");
@@ -51,6 +57,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
         #[derive(::uniffi::Object)]
         pub struct #store {
             signal: ::std::sync::Mutex<Option<::std::sync::Arc<dyn #wake>>>,
+            scheduler: ::std::sync::Mutex<::std::sync::Arc<::ferro_query::scheduler::Scheduler>>,
             connection: ::std::sync::Mutex<Option<::ferro_query::changes::Registration>>,
             inner: #shared,
             reader: ::std::sync::Arc<
@@ -75,7 +82,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                         idle_limit as usize,
                     ))),
                     signal: ::std::sync::Mutex::new(None),
-                    connection: ::std::sync::Mutex::new(None),
+                    scheduler:Default::default(),connection: ::std::sync::Mutex::new(None),
                     reader: ::std::sync::Arc::new(reader),
                 })
             }
@@ -106,7 +113,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
         pub struct #snapshot {
             pub revision: Option<u64>,
             pub payload: #payload,
-            pub previous: bool,
+            pub previous: bool, pub reader_panicked: bool,
             pub phase: #phase,
             pub error: Option<#error>,
         }
@@ -149,6 +156,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
             pub fn set_paused(&self, paused: bool) {
                 self.inner.lock().unwrap().set_paused(paused);
             }
+            pub fn discard(&self) {self.inner.lock().unwrap().discard(::std::time::Instant::now());}
             pub fn refresh(&self) {
                 self.inner
                     .lock()
@@ -164,7 +172,12 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
             pub fn observer_count(&self) -> u64 {
                 self.inner.lock().unwrap().observer_count() as u64
             }
+            pub fn last_read_us(&self) -> Option<u64> {
+                self.inner.lock().unwrap().last_read.map(|d| d.as_micros().min(u64::MAX as u128) as u64)
+            }
             pub fn run_one(&self) -> bool {
+                let scheduler=self.scheduler.lock().unwrap().clone();
+                let Some(_permit)=scheduler.acquire(||self.inner.lock().unwrap().ready_priority(::std::time::Instant::now())) else{return false;};
                 let job = self
                     .inner
                     .lock()
@@ -174,8 +187,12 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                     return false;
                 };
                 // Do not hold the store lock across user code.
-                let result = (self.reader)(job.key().clone());
-                self.inner.lock().unwrap().complete(job, result);
+                let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| (self.reader)(job.key().clone())));
+                let mut inner = self.inner.lock().unwrap();
+                match outcome {
+                    Ok(result) => { inner.complete(job,result); }
+                    Err(_) => inner.reader_panicked(job),
+                }
                 true
             }
             pub fn wake_after_ms(&self) -> Option<u64> {
@@ -187,6 +204,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                 })
             }
             pub fn take_changed(&self) -> Vec<u64> {
+                self.scheduler.lock().unwrap().clone().demand_changed();
                 self.inner
                     .lock()
                     .unwrap()
@@ -216,7 +234,7 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                     .snapshot(self.id, ::std::time::Instant::now())?;
                 Some(#snapshot {
                     revision: state.data_revision,
-                    previous: state.previous,
+                    previous: state.previous,reader_panicked:state.reader_panicked,
                     error: state.error.as_deref().cloned(),
                     phase: match state.phase {
                         ::ferro_query::Phase::Waiting => #phase::Waiting,

@@ -125,7 +125,7 @@ fn debounce_tracks_last_switch_and_cache_hits_bypass_it() {
 }
 
 #[test]
-fn invalidation_during_io_discards_the_result_and_coalesces_refreshes() {
+fn invalidation_during_io_publishes_a_sample_and_coalesces_refreshes() {
     let now = Instant::now();
     let mut s = Search::new(0);
     let id = s.observe("a", Options::default(), now);
@@ -135,7 +135,7 @@ fn invalidation_during_io_discards_the_result_and_coalesces_refreshes() {
     }
     assert!(s.take_ready(now).is_none());
     assert!(!s.complete(slow, Ok(1)));
-    assert!(s.snapshot(id, now).unwrap().value.is_none());
+    assert_eq!(s.snapshot(id, now).unwrap().value.as_deref(), Some(&1));
     let retry = s.take_ready(now).unwrap();
     assert!(s.complete(retry, Ok(2)));
     assert!(s.take_ready(now).is_none());
@@ -424,4 +424,25 @@ fn invalidated_speculation_does_not_retry_until_observed() {
     let job = store.take_ready(t).unwrap();
     store.complete(job, Ok(2));
     assert_eq!(store.snapshot(id, t).unwrap().value.as_deref(), Some(&2));
+}
+
+#[test]
+fn continuous_writes_allow_progress_but_discard_fences_off_old_data() {
+    let mut s = Search::new(1);
+    let mut now = Instant::now();
+    let id = s.observe("a", Options::default(), now);
+    for n in 1..=50 {
+        let job = s.take_ready(now).unwrap();
+        s.invalidate(|_| true, now + ms(80));
+        now += ms(100);
+        assert!(!s.complete_at(job, Ok(n), now));
+        assert_eq!(s.last_read, Some(ms(100)));
+        let state = s.snapshot(id, now).unwrap();
+        assert_eq!(state.value.as_deref(), Some(&n));
+        assert_eq!(state.phase, Phase::Queued);
+    }
+    let late = s.take_ready(now).unwrap();
+    s.discard(now);
+    assert!(!s.complete(late, Ok(51)));
+    assert!(s.snapshot(id, now).unwrap().value.is_none());
 }

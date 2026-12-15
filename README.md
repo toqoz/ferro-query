@@ -100,7 +100,7 @@ Button(enabled = !running, onClick = { scope.launch { add("Rust") } }) {
 
 Kotlin actions expose `isRunning` and `error` as StateFlows and return a sealed outcome. Outside Compose, construct `AddProductAction(command)` directly. The owner must close the Kotlin command handle after its callers finish. Once a blocking write begins, cancelling a UI task cannot roll it back. Committed changes still reach other observers.
 
-Overlapping calls on one command return Busy by default. This does not deduplicate sequential requests or retry writes. Set `concurrency = parallel` to allow overlap. Each action tracks its own pending calls and displays the most recently started call's error. Each caller gets its own outcome.
+Commands default to `concurrency = serial`. Concurrent calls run in FIFO order of arrival at the Rust handle. Native tasks may reach Rust in a different order than the taps that created them. With `key = product_id`, the selector receives the borrowed input and each distinct ID can run independently. Use `concurrency = reject` for duplicate-submit protection or `concurrency = parallel` for unrestricted overlap. Recursive entry on the same serial lane returns Busy. Waiting occupies a worker, so keep blocking calls off the UI thread. Serialization provides no deduplication or retries. Each action tracks its own pending calls and displays the most recently started call's error. Each caller gets its own outcome.
 
 See the [session implementation](examples/catalog/src/writes.rs) and the [Swift](examples/catalog/swift/Commands.swift) and [Kotlin](examples/catalog/kotlin/Commands.kt) checks for both value and unit results.
 
@@ -110,9 +110,30 @@ Implement `changes::Collection` with an associated `Id` for a marker type. Use `
 
 ### Presentation and workers
 
-Use `details.observed(id, placeholder: summary)` in Swift or `details.rememberQuery(id, placeholder = summary)` in Compose. The placeholder is local to the observer, carries no cache revision and is identified by `isPlaceholderData`. It is replaced by the first result or cleared on failure. Use a separate model for each detail identity.
+Use `details.observed(id, placeholder: summary)` in Swift or `details.rememberQuery(id, placeholder = summary)` in Compose. The placeholder is local to the observer, carries no cache revision and is identified by `isPlaceholderData`. The first live value replaces it. A startup failure can leave it visible alongside an error. Use a separate model for each detail identity.
 
 The generated drivers default to two concurrent reads per store. Pass `parallelism` to the Queries constructor to change this bound. To use an async Rust reader, add `block_on = path_to_executor` to `query` or `infinite_query`. The app provides a function taking the future and returning its output. For example, a multi-thread runtime can drive it on a native read worker. The executor must make progress on that worker and supply any required I/O runtime. Each pending call occupies a worker. The core has no runtime dependency.
+
+### Before the data source is ready
+
+A paged query accepts a local list placeholder. The deferred forms can start restoring a small preview before opening a session. The application chooses the persistence format and account boundary. Dispose the model on account changes and clear its stored preview on sign-out. Never use unverified cached data as authorization.
+
+```swift
+let model = DirectoryModel(key: "", restore: { await cache.loadRows() }) { key in
+    let queries = try await app.readyDirectory()
+    return queries.observed(key)
+}
+```
+
+```kotlin
+val rows = deferredQuery(restore = { cache.loadRows() }) {
+    app.readyDirectory().observe("", ranges) { it.id.toLong() }
+}
+```
+
+Restoration and connection can finish in either order. A live revision wins over the placeholder. Inspect `startupError` separately from a query failure. Run the model again or recollect the flow to retry connection. Keep disk I/O off the main actor and use a dedicated preview per session and filter. See [Swift](examples/catalog/swift/Startup.swift) and [Kotlin](examples/catalog/kotlin/Startup.kt).
+
+Both query macros accept `keep_previous`, `debounce_ms` and `loading_delay_ms`. Defaults are false, 0 and 150. Native arguments override these per observer. The [directory](examples/catalog/src/directory.rs) opts into retaining rows and an 80 ms debounce. Compose keeps the handle while the filter changes. A previous window cannot drive pagination for a new filter.
 
 ## Try it
 
@@ -159,7 +180,7 @@ A store owns one cache for one result type and one account. Create a fresh store
 - **Initial loads** are immediate. Debounce applies to uncached key changes. A cached value is available immediately.
 - **Previous data** is opt-in and belongs to each observer. A new observer cannot inherit another view's previous results.
 - **Refreshes** preserve the last success on error. An equal result keeps its data revision. Invalidate to retry a failed request.
-- **Invalidation** advances the key's generation. Older completions cannot replace newer data. Use `changed` with a collection or item read set after a successful commit, or match keys directly with `invalidate`.
+- **Invalidation** advances the key's generation. Each key has at most one running reader. When writes overtake it, an observed key can display a successful sample while the next read remains queued. Obsolete errors are ignored. A false return from complete means the sample did not satisfy the latest generation. Call `discard` to remove all cached values and prevent in-flight results from restoring them. Detach old views when a session ends. Use `changed` with a collection or item read set after a successful commit, or match keys directly with `invalidate`.
 
 ## Prefetch on intent
 
@@ -176,6 +197,12 @@ The host owns time, worker capacity, and I/O. Serialize mutations to the store. 
 3. Drain `take_changed()` for coalesced observer IDs. Read the latest `snapshot` on delivery. Compare its data revision to the value the consumer actually holds before copying data across a language boundary.
 4. Recompute `next_deadline()` after mutations. Arm a single timer for future work. When all workers are busy, wait for a completion. A paused store dispatches no new work.
 5. Unsubscribe when the view closes. A late notification for a detached observer resolves to `None`.
+
+### Admission and failure recovery
+
+Stores connected to the same ChangeBus share a four-reader budget by default. Use `ChangeBus::with_capacity(n)` to configure it or `store.share_workers(&bus)` to participate without automatic invalidation. Ready missing values outrank refreshes, which outrank prefetch. One slot is reserved for missing values when capacity exceeds one. Already running reads continue. A waiting worker rechecks demand before claiming work.
+
+Generated readers catch unwinding panics, release the key and set `readerPanicked`. Invalidate to retry. A process built with panic = abort cannot recover from a panic. Custom drivers must return each job through complete or reader_panicked. The latest worker time is available from `lastReadUs()`. Direct Store tests can inject completion time via `complete_at`.
 
 ## Bidirectional paging
 
@@ -201,7 +228,7 @@ assert_eq!(pages.next_deadline(), Some(now));
 pages.unsubscribe(view);
 ```
 
-Report visible indices against the revision currently displayed. When the viewport nears an edge the pager requests another bounded window around its midpoint. Size the window to fit the largest viewport plus a margin on each side. A source change calls for `refresh`, which follows the head or seeks around the first visible row. A stale notification cannot shift a newer window.
+Report visible indices against the revision currently displayed. When the viewport nears an edge the pager requests another bounded window around its midpoint. Size the window to fit the largest viewport plus a margin on each side. A refresh first rereads the same range. Unchanged rows keep their revision. If edits move the visible row outside that range, the affected observer seeks again. Rust consumers can call `restoration_index` for the visible row or its successor, independent of the shared fetch anchor. Native snapshots carry this index with updated rows. A stale notification cannot shift a newer window.
 
 Each active observer can retain a window. The idle cache limit applies separately. A shift may reread overlapping rows in one consistent snapshot. Pass `anchor` to the generated observed or observe factory to start near a stable key. The store exposes `edgeWaits()` for counting reports at nonterminal boundaries while the next window is unavailable. Repeated reports for the same pending revision count once.
 

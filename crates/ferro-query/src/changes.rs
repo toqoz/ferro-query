@@ -54,10 +54,20 @@ pub struct Registration {
 
 #[derive(Default, Clone)]
 pub struct ChangeBus {
+    scheduler: Arc<crate::scheduler::Scheduler>,
     listeners: Arc<Mutex<Vec<Weak<Listener>>>>,
 }
 
 impl ChangeBus {
+    pub fn with_capacity(readers: usize) -> Self {
+        Self {
+            scheduler: Arc::new(crate::scheduler::Scheduler::new(readers)),
+            ..Self::default()
+        }
+    }
+    pub fn scheduler(&self) -> Arc<crate::scheduler::Scheduler> {
+        self.scheduler.clone()
+    }
     pub fn listen(
         &self,
         reads: &[TypeId],

@@ -10,7 +10,8 @@ use syn::{
 pub struct Args {
     name: Option<Ident>,
     writes: Vec<Type>,
-    parallel: bool,
+    policy: Ident,
+    key: Option<syn::Path>,
     item: Option<syn::Path>,
 }
 
@@ -25,11 +26,13 @@ impl Parse for Args {
         };
         let mut item = None;
         let mut writes = None;
-        let mut parallel = None;
+        let mut policy = None;
+        let mut lane = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             match key.to_string().as_str() {
+                "key" if lane.is_none() => lane = Some(input.parse()?),
                 "item" if item.is_none() => item = Some(input.parse()?),
                 "writes" if writes.is_none() => {
                     let body;
@@ -43,12 +46,18 @@ impl Parse for Args {
                     }
                     writes = Some(types.into_iter().collect());
                 }
-                "concurrency" if parallel.is_none() => {
+                "concurrency" if policy.is_none() => {
                     let value: Ident = input.parse()?;
-                    parallel = Some(match value.to_string().as_str() {
-                        "parallel" => true,
-                        "reject" => false,
-                        _ => return Err(Error::new(value.span(), "expected reject or parallel")),
+                    policy = Some(match value.to_string().as_str() {
+                        "parallel" => format_ident!("Parallel"),
+                        "serial" => format_ident!("Serial"),
+                        "reject" => format_ident!("Reject"),
+                        _ => {
+                            return Err(Error::new(
+                                value.span(),
+                                "expected serial, reject or parallel",
+                            ));
+                        }
                     });
                 }
                 _ => {
@@ -65,7 +74,8 @@ impl Parse for Args {
         Ok(Self {
             name,
             writes: writes.ok_or_else(|| input.error("expected writes = [Collection]"))?,
-            parallel: parallel.unwrap_or(false),
+            policy: policy.unwrap_or_else(|| format_ident!("Serial")),
+            key: lane,
             item,
         })
     }
@@ -124,12 +134,17 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     } else {
         quote!(let _ = input; #(changes.mark::<#writes>();)*)
     };
-    let parallel = args.parallel;
-    let policy = if parallel {
-        quote!(Parallel)
-    } else {
-        quote!(Reject)
-    };
+    let policy = args.policy;
+    let parallel = policy == "Parallel";
+    let reject = policy == "Reject";
+    if parallel && args.key.is_some() {
+        return Err(Error::new_spanned(
+            policy,
+            "parallel commands do not need a key",
+        ));
+    }
+    let reject_all = args.key.is_none();
+    let key = args.key.map(|path| quote!(.by_key(#path)));
     let (success, ok) = if matches!(output,Type::Tuple(t) if t.elems.is_empty()) {
         (quote!(Success), quote!(Ok(()) => #outcome::Success))
     } else {
@@ -168,13 +183,14 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                         ::ferro_query::command::Concurrency::#policy,
                         |changes,input| { #mark },
                         writer,
-                    ),
+                    ) #key,
                 })
             }
         }
 
         #[::uniffi::export]
         impl #command {
+            pub fn rejects_overlap(&self)->bool {#reject && #reject_all}
             pub fn allows_parallel(&self) -> bool { #parallel }
 
             /// Blocking call. Native applications should use the generated async model.

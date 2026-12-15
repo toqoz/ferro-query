@@ -1,9 +1,15 @@
 //! Synchronous write boundary shared by native command handles.
 use crate::changes::{ChangeBus, Changes};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::{Arc, Condvar, Mutex, Weak},
+    thread::{self, ThreadId},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Concurrency {
+    Serial,
     Reject,
     Parallel,
 }
@@ -19,20 +25,53 @@ pub enum CommandError<E> {
 pub struct Command<I, O, E> {
     bus: ChangeBus,
     policy: Concurrency,
-    running: AtomicBool,
+    lane: LaneSelector<I>,
     write: Box<dyn Fn(I) -> Result<O, E> + Send + Sync>,
     mark: Mark<I>,
 }
 
+type LaneSelector<I> = Box<dyn Fn(&I) -> Arc<Lane> + Send + Sync>;
 enum Mark<I> {
     All(fn(&mut Changes)),
     Scoped(fn(&mut Changes, &I)),
 }
 
-struct Permit<'a>(&'a AtomicBool);
-impl Drop for Permit<'_> {
+#[derive(Default)]
+struct Tickets {
+    next: u64,
+    serving: u64,
+    owner: Option<ThreadId>,
+}
+#[derive(Default)]
+struct Lane {
+    tickets: Mutex<Tickets>,
+    ready: Condvar,
+}
+
+struct Permit(Arc<Lane>);
+impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let mut t = self.0.tickets.lock().unwrap();
+        t.serving = t.serving.wrapping_add(1);
+        t.owner = None;
+        self.0.ready.notify_all();
+    }
+}
+impl Lane {
+    fn enter(self: Arc<Self>, policy: Concurrency) -> Option<Permit> {
+        let mut t = self.tickets.lock().unwrap();
+        let caller = thread::current().id();
+        if t.owner == Some(caller) || (policy == Concurrency::Reject && t.next != t.serving) {
+            return None;
+        }
+        let ticket = t.next;
+        t.next = t.next.wrapping_add(1);
+        while ticket != t.serving {
+            t = self.ready.wait(t).unwrap();
+        }
+        t.owner = Some(caller);
+        drop(t);
+        Some(Permit(self))
     }
 }
 
@@ -46,7 +85,10 @@ impl<I, O, E> Command<I, O, E> {
         Self {
             bus,
             policy,
-            running: AtomicBool::new(false),
+            lane: {
+                let lane = Arc::new(Lane::default());
+                Box::new(move |_| lane.clone())
+            },
             write: Box::new(write),
             mark: Mark::All(mark),
         }
@@ -61,21 +103,43 @@ impl<I, O, E> Command<I, O, E> {
         Self {
             bus,
             policy,
-            running: AtomicBool::new(false),
+            lane: {
+                let lane = Arc::new(Lane::default());
+                Box::new(move |_| lane.clone())
+            },
             write: Box::new(write),
             mark: Mark::Scoped(mark),
         }
     }
 
+    /// Equal keys share a FIFO. Inactive lanes are released on the next admission.
+    pub fn by_key<K: Hash + Eq + Send + 'static>(
+        mut self,
+        key: impl Fn(&I) -> K + Send + Sync + 'static,
+    ) -> Self {
+        let lanes = Mutex::new(HashMap::<K, Weak<Lane>>::new());
+        self.lane = Box::new(move |input| {
+            let key = key(input);
+            let mut lanes = lanes.lock().unwrap();
+            lanes.retain(|_, lane| lane.strong_count() > 0);
+            let slot = lanes.entry(key).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lane = Arc::new(Lane::default());
+                *slot = Arc::downgrade(&lane);
+                lane
+            })
+        });
+        self
+    }
+
     pub fn execute(&self, input: I) -> Result<O, CommandError<E>> {
         let _permit = match self.policy {
             Concurrency::Parallel => None,
-            Concurrency::Reject => {
-                self.running
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .map_err(|_| CommandError::Busy)?;
-                Some(Permit(&self.running))
-            }
+            policy => Some(
+                (self.lane)(&input)
+                    .enter(policy)
+                    .ok_or(CommandError::Busy)?,
+            ),
         };
         self.bus.commit(|changes| {
             match self.mark {
@@ -162,4 +226,38 @@ mod tests {
             assert_eq!(command.execute(false), Ok(()));
         }
     }
+}
+
+#[test]
+fn serial_lanes_block_only_the_same_key_and_release_on_failure() {
+    use std::{sync::mpsc, time::Duration};
+    let (tx, rx) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let timeout = Duration::from_secs(4);
+    let cmd = Command::new(
+        ChangeBus::default(),
+        Concurrency::Serial,
+        |_| {},
+        move |(key, n)| {
+            tx.send((key, n)).unwrap();
+            if n == 0 {
+                gate.lock().unwrap().recv_timeout(timeout).unwrap();
+                return Err(());
+            }
+            Ok(())
+        },
+    )
+    .by_key(|&(key, _)| key);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| cmd.execute((1, 0)));
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (1, 0));
+        let second = scope.spawn(|| cmd.execute((1, 1)));
+        assert_eq!(cmd.execute((2, 2)), Ok(()));
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (2, 2));
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Err(CommandError::Failed(())));
+        assert_eq!(second.join().unwrap(), Ok(()));
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (1, 1));
+    });
 }

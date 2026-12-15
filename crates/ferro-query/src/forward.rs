@@ -77,15 +77,19 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
             now,
         );
         self.chains.insert(id, Chain::empty());
-        self.accept(id);
+        self.accept(id, false);
         id
     }
 
     // Append once per request, including a fresh cache hit on switch.
-    fn accept(&mut self, id: Observer) {
+    fn accept(&mut self, id: Observer, provisional: bool) {
         let chain = self.chains.get_mut(&id).unwrap();
         let entry = &self.store.entries[&self.store.watches[&id].key];
-        if !chain.pending || entry.stale || entry.error.is_some() {
+        if !chain.pending
+            || (entry.stale && !provisional)
+            || entry.error.is_some()
+            || entry.panicked
+        {
             return;
         }
         let Some((_, page)) = &entry.data else {
@@ -119,6 +123,16 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
     }
 
     pub fn set_filter(&mut self, id: Observer, filter: F, now: Instant) -> bool {
+        self.set_filter_with(id, filter, Options::default(), now)
+    }
+
+    pub fn set_filter_with(
+        &mut self,
+        id: Observer,
+        filter: F,
+        options: Options,
+        now: Instant,
+    ) -> bool {
         if self
             .store
             .watches
@@ -127,7 +141,14 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         {
             return false;
         }
-        self.chains.insert(id, Chain::empty());
+        let chain = self.chains.get_mut(&id).unwrap();
+        if options.keep_previous {
+            chain.restart = true;
+            chain.pending = true;
+        } else {
+            *chain = Chain::empty();
+        }
+        self.store.watches.get_mut(&id).unwrap().options.debounce = options.debounce;
         self.store.switch(
             id,
             Request {
@@ -137,7 +158,8 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
             },
             now,
         );
-        self.accept(id);
+        self.store.watches.get_mut(&id).unwrap().options.debounce = Default::default();
+        self.accept(id, false);
         true
     }
 
@@ -177,7 +199,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         request.anchor = chain.pages.back().unwrap().next.clone();
         chain.pending = true;
         self.store.switch(id, request, now);
-        self.accept(id);
+        self.accept(id, false);
         let chain = self.chains.get_mut(&id).unwrap();
         if chain.pending
             && range.end == len
@@ -191,6 +213,14 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         Viewport::Shifted
     }
 
+    pub fn discard(&mut self, now: Instant) {
+        self.store.discard(now);
+        for chain in self.chains.values_mut() {
+            *chain = Chain::empty();
+        }
+        self.refresh(now);
+    }
+
     pub fn refresh(&mut self, now: Instant) {
         self.store.invalidate(|_| true, now);
         for (&id, chain) in &mut self.chains {
@@ -202,6 +232,15 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         }
     }
 
+    pub fn ready_priority(&self, now: Instant) -> Option<crate::scheduler::Priority> {
+        self.store.ready_priority(now)
+    }
+    pub fn reader_panicked(&mut self, job: Job<Request<F, K>>) {
+        self.store.reader_panicked(job);
+    }
+    pub fn last_read(&self) -> Option<std::time::Duration> {
+        self.store.last_read
+    }
     pub fn take_ready(&mut self, now: Instant) -> Option<Job<Request<F, K>>> {
         self.store.take_ready(now)
     }
@@ -221,9 +260,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
             }
             Ok(page)
         });
-        if !self.store.complete(job, checked) {
-            return false;
-        }
+        let current = self.store.complete(job, checked);
         let observers: Vec<_> = self
             .store
             .watches
@@ -231,11 +268,21 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
             .filter_map(|(&id, w)| (w.key == key).then_some(id))
             .collect();
         for id in observers {
-            self.accept(id);
+            if current {
+                self.accept(id, false);
+            } else if self.chains[&id].window.is_none() && self.store.entries[&key].data.is_some() {
+                self.accept(id, true);
+                let chain = self.chains.get_mut(&id).unwrap();
+                chain.pending = true;
+                chain.restart = true;
+            }
         }
-        true
+        current
     }
 
+    pub fn restoration_index(&self, _id: Observer, window: &Window<T>) -> Option<usize> {
+        window.anchor_index
+    }
     pub fn snapshot(
         &self,
         id: Observer,
@@ -246,6 +293,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         Some(Snapshot {
             value: chain.window.clone(),
             data_revision: chain.revision,
+            reader_panicked: page.reader_panicked,
             previous: chain.pending && chain.window.is_some(),
             phase: page.phase,
             error: page.error,

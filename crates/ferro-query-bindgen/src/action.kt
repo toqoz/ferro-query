@@ -1,6 +1,6 @@
 
 class @NAME@Action(private val command: @NAME@Command) {
-    private val parallel = command.allowsParallel()
+    private val rejectsOverlap = command.rejectsOverlap()
     private val lock = Any()
     private var pending = 0
     private var generation = 0L
@@ -12,7 +12,7 @@ class @NAME@Action(private val command: @NAME@Command) {
     suspend operator fun invoke(input: @INPUT@): @NAME@Outcome {
         currentCoroutineContext().ensureActive()
         val ticket = synchronized(lock) {
-            if (!parallel && pending > 0) return @NAME@Outcome.Busy
+            if (rejectsOverlap && pending > 0) return @NAME@Outcome.Busy
             pending++
             val id = ++generation
             running.value = true

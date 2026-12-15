@@ -2,6 +2,8 @@
 
 The two app targets use the same Rust session with 10,000 in-memory records. They start near ID 100500, fetch windows of 250 rows and shift within 15 rows of an edge. Search, open a row, rename it, or simulate synchronization with **Sync +10**. Relaunching resets the fixture. These are device samples, separate from the desktop checks.
 
+On a subsequent launch the apps can display up to 40 cached IDs from the initial public fixture while the session opens. Labels are reconstructed from the IDs. Search strings and edited names are never persisted. The sample uses a single demo account. Applications with multiple accounts must scope the cache and the model to their session.
+
 ## Build
 
 Run commands from this directory. Use a Rust toolchain with the device target installed. The preparation script builds the host library for code generation and the release library for a physical ARM64 device. Run it again after changing the Rust API.

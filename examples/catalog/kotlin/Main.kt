@@ -6,6 +6,7 @@ fun main() {
     checkReactive()
     checkCommands()
     checkWorkers()
+    checkStartup()
     checkPaging()
     checkForward()
     checkDirectory()

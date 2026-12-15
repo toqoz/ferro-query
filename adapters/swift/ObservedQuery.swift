@@ -9,15 +9,17 @@ public struct QueryFrame<Data: Sendable, Failure: Sendable>: Sendable {
     public let error: Failure?
     public let isFetching: Bool
     public let isPreviousData: Bool
+    public let readerPanicked: Bool
     public let window: QueryWindow?
 
     public init(revision: UInt64?, data: Data?, error: Failure?, isFetching: Bool,
-                isPreviousData: Bool, window: QueryWindow? = nil) {
+                isPreviousData: Bool, readerPanicked: Bool = false, window: QueryWindow? = nil) {
         self.revision = revision
         self.data = data
         self.error = error
         self.isFetching = isFetching
         self.isPreviousData = isPreviousData
+        self.readerPanicked = readerPanicked
         self.window = window
     }
 }
@@ -49,31 +51,54 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
     public private(set) var isPreviousData = false
     public private(set) var revision: UInt64?
     public private(set) var window: QueryWindow?
-    public var showLoading: Bool { model.showLoading }
+    public private(set) var readerPanicked = false
+    public private(set) var startupError: (any Error)?
+    public var showLoading: Bool { model?.showLoading ?? false }
     public var key: Key {
-        get { model.key }
+        get { model?.key ?? pendingKey }
         set {
-            guard newValue != model.key else { return }
+            guard newValue != key else { return }
+            restore = nil
+            pendingKey = newValue
             if isPlaceholderData { data = nil; isPlaceholderData = false }
-            if !model.isRunning {
+            if model?.isRunning != true {
                 apply(Frame(revision: nil, data: nil, error: nil, isFetching: false, isPreviousData: false))
             }
-            model.key = newValue
+            model?.key = newValue
         }
     }
 
-    private let model: QueryModel<Key, Frame>
+    private var model: QueryModel<Key, Frame>?
+    private var pendingKey: Key
+    private var generation: UInt64 = 0
+    private var restore: (@Sendable () async -> Data?)?
+    private var connect: (@MainActor (Key) async throws -> ObservedQuery)?
+
+    /// Scope a model to one session. Opening the real source can wait for
+    /// authentication or a database while the view already displays rows.
+    public init(key: Key, placeholder: Data? = nil,
+                restore: (@Sendable () async -> Data?)? = nil,
+                connect: @escaping @MainActor (Key) async throws -> ObservedQuery) {
+        pendingKey = key
+        self.restore = restore
+        self.connect = connect
+        data = placeholder
+        isPlaceholderData = placeholder != nil
+    }
+
     public init(key: Key, placeholder: Data? = nil, loadingDelay: Duration = .milliseconds(150),
                 open: @escaping (Key) -> QuerySession<Key, Frame>) {
         data = placeholder
         isPlaceholderData = placeholder != nil
+        pendingKey = key
         model = QueryModel(key: key, loadingDelay: loadingDelay, loading: { $0.isFetching }, open: open)
     }
 
     // Compare with the last applied revision, not the previous producer frame.
     // The stream can skip the only frame that crossed the FFI with new data.
     func apply(_ frame: Frame) {
-        if revision != frame.revision || (isPlaceholderData && frame.error != nil) {
+        if readerPanicked != frame.readerPanicked { readerPanicked = frame.readerPanicked }
+        if revision != frame.revision {
             if isPlaceholderData { isPlaceholderData = false }
             revision = frame.revision
             data = frame.data
@@ -85,11 +110,46 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
     }
 
     public func run() async {
-        await model.consume { [weak self] frame in self?.apply(frame) }
-        if !model.isRunning && isFetching { isFetching = false }
+        generation &+= 1
+        let token = generation
+        let initial = key
+        startupError = nil
+        let disk = Task { [weak self, restore] in
+            guard let value = await restore?(), !Task.isCancelled, let self,
+                  generation == token, key == initial, revision == nil else { return }
+            data = value
+            isPlaceholderData = true
+        }
+        defer {
+            disk.cancel()
+            if generation == token { isFetching = false }
+        }
+        if model == nil, let connect {
+            isFetching = true
+            do {
+                let source = try await connect(initial)
+                guard generation == token, !Task.isCancelled else { return }
+                guard let ready = source.model else { throw ConnectionError.nestedDeferredSource }
+                ready.key = pendingKey
+                model = ready
+            } catch {
+                guard generation == token, !Task.isCancelled else { return }
+                startupError = error
+                isFetching = false
+                await disk.value
+                return
+            }
+        }
+        await model?.consume { [weak self] frame in
+            guard let self, generation == token else { return }
+            if frame.revision != nil { disk.cancel(); restore = nil }
+            apply(frame)
+        }
     }
 
+    private enum ConnectionError: Error { case nestedDeferredSource }
+
     public func visible(revision: UInt64, range: Range<Int>) {
-        model.visible(revision: revision, range: range)
+        model?.visible(revision: revision, range: range)
     }
 }

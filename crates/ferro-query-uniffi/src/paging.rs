@@ -75,7 +75,13 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
     let store = format_ident!("{name}Store");
     let wake = format_ident!("{name}Wake");
-    let signal = crate::args::signal(&store, &wake);
+    let signal = crate::args::signal(
+        &store,
+        &wake,
+        args.keep_previous,
+        args.debounce_ms,
+        args.loading_delay_ms,
+    );
     let snapshot = format_ident!("{name}Snapshot");
     let rows = format_ident!("{name}Rows");
     let failure = format_ident!("{name}PageError");
@@ -87,6 +93,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         #[derive(::uniffi::Object)]
         pub struct #store {
             signal: ::std::sync::Mutex<Option<::std::sync::Arc<dyn #wake>>>,
+            scheduler: ::std::sync::Mutex<::std::sync::Arc<::ferro_query::scheduler::Scheduler>>,
             connection: ::std::sync::Mutex<Option<::ferro_query::changes::Registration>>,
             inner: #shared,
             reader: ::std::sync::Arc<
@@ -126,7 +133,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         pub struct #snapshot {
             pub revision: Option<u64>,
             pub updated: Option<#rows>,
-            pub previous: bool,
+            pub previous: bool, pub reader_panicked: bool,
             pub loading: bool,
             pub error: Option<#failure>,
         }
@@ -152,7 +159,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 ::std::sync::Arc::new(Self {
                     inner: ::std::sync::Arc::new(::std::sync::Mutex::new(pager)),
                     signal: ::std::sync::Mutex::new(None),
-                    connection: ::std::sync::Mutex::new(None),
+                    scheduler:Default::default(),connection: ::std::sync::Mutex::new(None),
                     reader: ::std::sync::Arc::new(reader),
                 })
             }
@@ -190,7 +197,12 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             pub fn observer_count(&self) -> u64 {
                 self.inner.lock().unwrap().observer_count() as u64
             }
+            pub fn last_read_us(&self) -> Option<u64> {
+                self.inner.lock().unwrap().last_read().map(|d| d.as_micros().min(u64::MAX as u128) as u64)
+            }
             pub fn run_one(&self) -> bool {
+                let scheduler=self.scheduler.lock().unwrap().clone();
+                let Some(_permit)=scheduler.acquire(||self.inner.lock().unwrap().ready_priority(::std::time::Instant::now())) else{return false;};
                 let job = self
                     .inner
                     .lock()
@@ -199,10 +211,15 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 let Some(job) = job else {
                     return false;
                 };
-                let window = (self.reader)(job.key().clone());
-                self.inner.lock().unwrap().complete(job, window);
+                let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| (self.reader)(job.key().clone())));
+                let mut inner = self.inner.lock().unwrap();
+                match outcome {
+                    Ok(result) => { inner.complete(job,result); }
+                    Err(_) => inner.reader_panicked(job),
+                }
                 true
             }
+            pub fn discard(&self){ self.inner.lock().unwrap().discard(::std::time::Instant::now()); }
             pub fn refresh(&self) {
                 self.inner
                     .lock()
@@ -213,6 +230,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 self.inner.lock().unwrap().set_paused(paused);
             }
             pub fn take_changed(&self) -> Vec<u64> {
+                self.scheduler.lock().unwrap().clone().demand_changed();
                 self.inner
                     .lock()
                     .unwrap()
@@ -235,6 +253,11 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             pub fn token(&self) -> u64 {
                 self.id.token()
             }
+            pub fn switch_filter(&self,filter:#filter,keep_previous:bool,debounce_ms:u32){
+                self.inner.lock().unwrap().set_filter_with(self.id,filter,::ferro_query::Options{
+                    keep_previous,debounce: ::std::time::Duration::from_millis(debounce_ms.into())
+                },::std::time::Instant::now());
+            }
             pub fn set_filter(&self, filter: #filter) {
                 self.inner.lock().unwrap().set_filter(self.id, filter, ::std::time::Instant::now());
             }
@@ -247,18 +270,19 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 ) == ::ferro_query::paging::Viewport::Shifted
             }
             pub fn snapshot(&self, applied: Option<u64>) -> Option<#snapshot> {
-                let s = self
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .snapshot(self.id, ::std::time::Instant::now())?;
+                let (s,anchor_index) = {
+                    let inner=self.inner.lock().unwrap();
+                    let s=inner.snapshot(self.id,::std::time::Instant::now())?;
+                    let index=s.value.as_deref().and_then(|w|inner.restoration_index(self.id,w));
+                    (s,index)
+                };
                 let updated = match s.payload(applied) {
                     ::ferro_query::Payload::Updated(w) => Some(#rows {
                         revision: s.data_revision.unwrap(),
                         items: w.items.clone(),
                         has_before: w.has_before,
                         has_after: w.has_after,
-                        anchor_index: w.anchor_index.map(|i| i as u32),
+                        anchor_index: anchor_index.map(|i| i as u32),
                     }),
                     _ => None,
                 };
@@ -275,7 +299,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 Some(#snapshot {
                     revision: s.data_revision,
                     updated,
-                    previous: s.previous,
+                    previous: s.previous,reader_panicked:s.reader_panicked,
                     loading: s.phase != ::ferro_query::Phase::Idle,
                     error,
                 })

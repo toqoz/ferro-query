@@ -68,7 +68,10 @@ fn independent_views_rebase_after_inserts_and_deletion() {
     assert_eq!(drain(&mut p, &rows, t), 2);
     assert_eq!(view(&p, a, t).1[0], -100);
     let current = p.snapshot(b, t).unwrap().value.unwrap();
-    assert_eq!(current.items[current.anchor_index.unwrap()], 246);
+    assert_eq!(
+        current.items[p.restoration_index(b, &current).unwrap()],
+        246
+    );
 }
 
 #[test]
@@ -166,7 +169,10 @@ fn random_edits_and_direction_changes_match_a_sorted_reference() {
         } else {
             rows.range(anchor..).next().or(rows.last()).unwrap()
         };
-        assert_eq!(current.items[current.anchor_index.unwrap()], *expected);
+        assert_eq!(
+            current.items[p.restoration_index(id, &current).unwrap()],
+            *expected
+        );
     }
 }
 
@@ -209,4 +215,43 @@ fn edge_waits_count_a_delayed_shift_once_per_revision() {
     drain(&mut pages, &rows, t);
     pages.visible(id, revision, 240..250, t);
     assert_eq!(pages.edge_waits(), 1);
+}
+
+#[test]
+fn same_range_survives_a_distant_insert_and_reseeks_after_large_local_edits() {
+    let t = Instant::now();
+    let mut p = pager();
+    let mut rows: BTreeSet<_> = (0..10000).map(|i| i * 1000).collect();
+    let id = p.observe((), Some(5000000), t);
+    drain(&mut p, &rows, t);
+    let (rev, items) = view(&p, id, t);
+    p.visible(id, rev, 100..110, t);
+    rows.extend(-10..0);
+    p.refresh(t);
+    assert_eq!(drain(&mut p, &rows, t), 1);
+    assert_eq!(view(&p, id, t).0, rev);
+    rows.extend(4999001..4999300);
+    p.refresh(t);
+    assert_eq!(drain(&mut p, &rows, t), 2);
+    assert!(view(&p, id, t).1.contains(&items[100]));
+}
+
+#[test]
+fn filter_preview_is_local_and_debounced() {
+    let t = Instant::now();
+    let mut p = Pager::<u32, u32, u32, ()>::new(10.try_into().unwrap(), 1, 1, |v| *v);
+    let id = p.observe(1, None, t);
+    let first = p.take_ready(t).unwrap();
+    let w = first.key().collect([], 0..10);
+    p.complete(first, Ok(w));
+    let delay = std::time::Duration::from_millis(80);
+    let opts = ferro_query::Options {
+        keep_previous: true,
+        debounce: delay,
+    };
+    p.set_filter_with(id, 2, opts, t);
+    p.set_filter_with(id, 3, opts, t);
+    assert!(p.snapshot(id, t).unwrap().previous);
+    assert!(p.take_ready(t).is_none());
+    assert_eq!(p.take_ready(t + delay).unwrap().key().filter, 3);
 }

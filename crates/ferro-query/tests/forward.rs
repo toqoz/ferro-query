@@ -93,3 +93,32 @@ fn stalled_token_is_an_error_and_preserves_the_previous_page() {
     assert_eq!(s.error.as_deref(), Some(&PageError::InvalidAnchor));
     assert!(p.take_ready(t).is_none());
 }
+
+#[test]
+fn provisional_head_never_becomes_a_fresh_cache_hit() {
+    let t = Instant::now();
+    let mut p = feed();
+    let id = p.observe("a".into(), None, t);
+    let job = p.take_ready(t).unwrap();
+    p.refresh(t);
+    assert!(!p.complete(
+        job,
+        Ok(ForwardPage {
+            items: vec![1],
+            next: None
+        })
+    ));
+    assert_eq!(p.snapshot(id, t).unwrap().value.unwrap().items, [1]);
+    let other = p.observe("a".into(), None, t);
+    let fresh = p.take_ready(t).unwrap();
+    p.complete(
+        fresh,
+        Ok(ForwardPage {
+            items: vec![2],
+            next: None,
+        }),
+    );
+    for view in [id, other] {
+        assert_eq!(p.snapshot(view, t).unwrap().value.unwrap().items, [2]);
+    }
+}

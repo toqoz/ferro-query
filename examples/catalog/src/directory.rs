@@ -16,7 +16,7 @@ fn key(row: &ProductRow) -> u32 {
     row.id
 }
 
-#[ferro_query_uniffi::infinite_query(Directory, reads = [Products], cursor = key, limit = 250, margin = 15)]
+#[ferro_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, limit = 250, margin = 15)]
 fn directory(req: Request<String, u32>) -> Result<Window<ProductRow>, WriteFailure> {
     Ok(Inventory::demo().read(req))
 }

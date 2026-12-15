@@ -43,6 +43,7 @@ data class PageSlice<T, E>(
     val hasAfter: Boolean,
     val anchorIndex: Int?,
     val previous: Boolean = false,
+    val readerPanicked: Boolean = false,
 )
 
 /** Each collection owns one handle. Terminate range delivery before closing it. */
@@ -53,8 +54,10 @@ fun <H, T, E> QueryDriver.pages(
     visible: (H, Viewport) -> Boolean,
     read: (H, PageSlice<T, E>?) -> PageSlice<T, E>?,
     release: (H) -> Unit,
+    edits: suspend (H) -> Unit = {},
 ): Flow<PageSlice<T, E>> = channelFlow {
     val handle = open()
+    val changes = launch { edits(handle) }
     val positions = launch {
         ranges.conflate().collect { range ->
             if (range.start >= 0 && range.end > range.start && visible(handle, range)) wake()
@@ -63,7 +66,7 @@ fun <H, T, E> QueryDriver.pages(
     try {
         observe({ handle }, token, read, {}).collect { send(it) }
     } finally {
-        withContext(NonCancellable) { positions.cancelAndJoin() }
+        withContext(NonCancellable) { changes.cancelAndJoin(); positions.cancelAndJoin() }
         release(handle)
         wake()
     }

@@ -2,9 +2,11 @@
 
 Use one generated Queries instance per Rust store. Each instance owns a driver. Each driver drains observer tokens, reads complete values on background workers, and sleeps until the next deadline or an explicit wake. The generated methods wake the driver automatically. Stores connected to a session change bus wake automatically after a matching command commits. For changes outside the bus, invalidate the affected keys through the generated Queries instance. If Rust already queued the work, call wake directly.
 
-Generated query drivers default to two concurrent readers per store. Set `parallelism` to 1 for a serial source. The Rust scheduler selects a ready key when a worker runs and admits only one read per key. Each call occupies one worker until completion. Use different stores when slow requests need separate worker budgets.
+Generated query drivers default to two concurrent readers per store. Set `parallelism` to 1 for a serial source. The Rust scheduler selects a ready key when a worker runs and admits only one read per key. Each call occupies one worker until completion. Connect stores to the same Rust ChangeBus to share a session-wide concurrency limit. Independent buses receive separate budgets.
 
 The generated paging adapters conflate viewport events and call Rust off the UI thread. A range belongs to the displayed revision. Keep a stable item ID across refreshes. SwiftUI tracks the clipped leading row and adjusts its offset when idle. Compose uses the previous layout and requests its saved index and pixel offset before publishing the replacement. Neither adapter forces offset correction during a fling. Device layout checks are still required.
+
+A generated list accepts `placeholder`, `debounceMs` and `keepPrevious`. Set shared defaults on the Rust query. The Kotlin `observeFilters` API follows a StateFlow without reopening the handle. The Swift model follows changes to its key. Use `isPreviousData` for a former query result and `isPlaceholderData` for a local preview. Neither is authoritative for editing.
 
 ## Swift
 
