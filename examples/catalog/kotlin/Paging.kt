@@ -1,30 +1,19 @@
-import ferro.query.QueryDriver
+import ferro.query.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.*
-
-private data class PageState(val rows: FeedRows?)
+import uniffi.ferro_catalog.FeedStore
+import uniffi.ferro_catalog.FeedPageError
 
 fun checkPaging() = runBlocking {
     withTimeout(10_000) {
         FeedStore(0u).use { store ->
-            val feed = store.observe(10_000u)
+            val ranges = MutableSharedFlow<Viewport>(replay = 1)
             val driver = QueryDriver(this, store::runOne, store::wakeAfterMs, store::takeChanged)
             try {
-                val pages = driver.observe<Feed, PageState>(
-                    open = { feed },
-                    token = { it.token() },
-                    read = { f, last ->
-                        f.snapshot(last?.rows?.revision)?.let {
-                            check(it.error == null)
-                            PageState(it.updated ?: last?.rows)
-                        }
-                    },
-                    release = { it.unsubscribe() },
-                )
+                val pages = store.pagesFor(driver, 10_000u, ranges)
                 var forward = true
-                var previous: FeedRows? = null
-                pages.mapNotNull { it.rows }.distinctUntilChangedBy { it.revision }.first { rows ->
+                var previous: PageSlice<UInt, FeedPageError>? = null
+                pages.filter { it.revision != null }.distinctUntilChangedBy { it.revision }.first { rows ->
                     check(rows.items.size == 250)
                     previous?.let { last ->
                         val edge = if (forward) last.items.last() else last.items.first()
@@ -42,13 +31,13 @@ fun checkPaging() = runBlocking {
                     }
                     previous = rows
                     val start = if (forward) 230u else 5u
-                    check(feed.visible(rows.revision, start, start + 10u))
-                    driver.wake()
+                    ranges.emit(Viewport(rows.revision!!, start.toInt(), start.toInt() + 10))
                     false
                 }
             } finally {
                 driver.stop()
-                feed.close()
+                store.refresh()
+                check(!store.runOne())
             }
         }
     }

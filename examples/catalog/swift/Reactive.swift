@@ -33,70 +33,70 @@ extension Search {
     }
 }
 
-#if canImport(SwiftUI)
-@Observable
-#endif
 @MainActor
-final class SearchModel {
-    private let driver: QueryDriver
-    private let catalog: SearchStore
-    private var search: Search?
-    private(set) var state: ViewState?
-    var prefix: String {
-        didSet {
-            search?.setKey(key: prefix)
+func searchModel(_ catalog: SearchStore, driver: QueryDriver, prefix: String,
+                 delay: Duration = .milliseconds(150)) -> QueryModel<String, ViewState> {
+    QueryModel(key: prefix, loadingDelay: delay, loading: {
+        $0.phase == .queued || $0.phase == .fetching
+    }) { key in
+        let handle = catalog.observe(key: key, debounceMs: 30, keepPrevious: true)
+        return QuerySession(subscription: handle.subscribe(on: driver), setKey: { next in
+            handle.setKey(key: next)
             driver.wake()
-        }
-    }
-
-    init(catalog: SearchStore, driver: QueryDriver, prefix: String) {
-        self.driver = driver
-        self.prefix = prefix
-        self.catalog = catalog
-    }
-
-    // A SwiftUI .task can restart when the view reappears.
-    func run() async {
-        let handle = catalog.observe(key: prefix, debounceMs: 30, keepPrevious: true)
-        search = handle
-        let subscription = handle.subscribe(on: driver)
-        defer {
-            subscription.cancel()
-            if search === handle { search = nil }
-        }
-        for await value in subscription.values {
-            if Task.isCancelled || search !== handle { break }
-            state = value
-        }
+        })
     }
 }
 
 @MainActor
 func checkReactive() async throws {
     let catalog = SearchStore(idleLimit: 8)
-    let model = SearchModel(catalog: catalog, driver: catalog.makeDriver(), prefix: "ru")
+    let model = searchModel(catalog, driver: catalog.makeDriver(), prefix: "ru")
     let task = Task { await model.run() }
     func expect(_ items: [String]) async throws {
         let end = ContinuousClock.now + .seconds(5)
-        while model.state?.items != items || model.state?.previous == true {
+        while model.value?.items != items || model.value?.previous == true {
             precondition(ContinuousClock.now < end, "Timed out waiting for search")
             try await Task.sleep(for: .milliseconds(5))
         }
     }
     try await expect(["Ruby", "Rust"])
-    model.prefix = "rus"
-    model.prefix = "rust"
+    model.key = "rus"
+    model.key = "rust"
     try await expect(["Rust"])
-    model.prefix = "ru"
+    model.key = "ru"
     try await expect(["Ruby", "Rust"])
     task.cancel()
     await task.value
     catalog.refresh()
     precondition(!catalog.runOne())
-    model.prefix = "py"
+    model.key = "py"
     let restarted = Task { await model.run() }
     try await expect(["Python"])
     restarted.cancel()
     await restarted.value
     print("Swift reactive search passed")
+}
+
+@MainActor
+func checkLoading() async throws {
+    let store = SearchStore(idleLimit: 1)
+    store.setPaused(paused: true)
+    let driver = store.makeDriver()
+    let model = searchModel(store, driver: driver, prefix: "ru", delay: .milliseconds(30))
+    let task = Task { await model.run() }
+    let end = ContinuousClock.now + .seconds(5)
+    while !model.showLoading {
+        precondition(ContinuousClock.now < end)
+        try await Task.sleep(for: .milliseconds(2))
+    }
+    store.setPaused(paused: false)
+    driver.wake()
+    while model.value?.items == nil {
+        precondition(ContinuousClock.now < end)
+        try await Task.sleep(for: .milliseconds(2))
+    }
+    precondition(!model.showLoading)
+    task.cancel()
+    await task.value
+    print("Swift indicator passed")
 }

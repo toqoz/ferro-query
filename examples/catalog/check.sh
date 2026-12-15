@@ -31,8 +31,13 @@ fi
 
 if [[ "${1:-both}" != swift ]]; then
     : "${JNA_JAR:?Set JNA_JAR to the path of your JNA jar}"
-    kotlinc "$gen/uniffi/ferro_catalog/ferro_catalog.kt" kotlin/*.kt ../../adapters/kotlin/*.kt \
-        -classpath "$JNA_JAR:${COROUTINES_JAR:?Set COROUTINES_JAR to kotlinx-coroutines-core-jvm}" -include-runtime -d "$gen/check.jar"
+    extra=()
+    if [[ -n "${COMPOSE_PLUGIN:-}" ]]; then
+        : "${COMPOSE_CLASSPATH:?Set COMPOSE_CLASSPATH to the Compose JVM jars}"
+        extra+=("-Xplugin=$COMPOSE_PLUGIN" compose/*.kt ../../adapters/compose/*.kt)
+    fi
+    kotlinc -jvm-target 17 "${extra[@]}" "$gen/uniffi/ferro_catalog/ferro_catalog.kt" kotlin/*.kt ../../adapters/kotlin/*.kt \
+        -classpath "$JNA_JAR:${COROUTINES_JAR:?Set COROUTINES_JAR to kotlinx-coroutines-core-jvm}:${COMPOSE_CLASSPATH:-}" -include-runtime -d "$gen/check.jar"
     for ((i=0; i<runs; i++)); do
         java -Djna.library.path="$out" -cp "$gen/check.jar:$JNA_JAR:$COROUTINES_JAR" MainKt
     done

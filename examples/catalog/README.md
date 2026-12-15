@@ -68,3 +68,7 @@ The closure must commit before returning success. An error suppresses notificati
 `#[ferro_query_uniffi::infinite_query(Feed, cursor = row_key, limit = 250, margin = 15, reads = [Products])]` takes a function from `Request<Filter, Cursor>` to `Result<Window<Row>, Error>`. The cursor function accepts a borrowed row and returns its stable, unique sort key. The filter, row, and error cross UniFFI. The cursor stays in Rust.
 
 Call `FeedStore.observe` for each list. Report half-open visible ranges with the revision of the displayed array. A true return means the request changed and the driver should wake. Use the updated rows when present. Otherwise reuse the current rows if the revision matches. Handle source and invalid-window errors separately. See the [integration tests](src/lib.rs) for shared loads and invalidation.
+
+To compile the Compose sample during the Kotlin check, also set COMPOSE_PLUGIN to the Kotlin Compose compiler plugin jar and COMPOSE_CLASSPATH to a colon-separated set of Compose JVM jars. The check uses JVM target 17. The verified combination uses kotlin-compose-compiler-plugin-embeddable 2.2.21 and JetBrains Compose 1.8.2 desktop jars for runtime, runtime-saveable, foundation, foundation-layout, ui, ui-unit, and ui-geometry. The test executes the Flow and pager integration on the JVM. It does not start a window.
+
+On macOS, use Xcode 16 or later to compile the SwiftUI view. On Linux, the SwiftUI declarations are excluded and the driver, model, and FFI tests still run.

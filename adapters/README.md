@@ -6,7 +6,7 @@ The driver schedules one read at a time. Mutating the Rust subscription directly
 
 ## Swift
 
-Add [QueryDriver.swift](swift/QueryDriver.swift) to your target. The [example model](../examples/catalog/swift/Reactive.swift) creates a fresh observer for each task lifetime and applies complete values on the main actor. On SwiftUI platforms with Observation support, keep the model in view state and call it from a task.
+Use the Swift package or add all files in [swift](swift) to your target. The [example model](../examples/catalog/swift/Reactive.swift) creates a fresh observer for each task lifetime and applies complete values on the main actor. On SwiftUI platforms with Observation support, keep the model in view state and call it from a task.
 
 ```swift
 TextField("Search", text: $model.prefix)
@@ -17,7 +17,7 @@ Use a bindable model for the text field. Keep the subscription handle alive whil
 
 ## Kotlin
 
-Add [QueryDriver.kt](kotlin/QueryDriver.kt) and kotlinx-coroutines-core to your target. The [example](../examples/catalog/kotlin/Reactive.kt) accepts a StateFlow of input text and returns a cold Flow. Share it in a view model if multiple views need the same observer.
+Add the sources in [kotlin](kotlin) and kotlinx-coroutines-core to your target. The [example](../examples/catalog/kotlin/Reactive.kt) accepts a StateFlow of input text and returns a cold Flow. Share it in a view model if multiple views need the same observer.
 
 ```kotlin
 val results = catalog.searches(driver, input)
@@ -27,3 +27,16 @@ val results = catalog.searches(driver, input)
 In Compose, collect results with collectAsStateWithLifecycle. Cancel collectors before closing the underlying store. Stop the driver when its owner is destroyed. Cancellation detaches the observer even when its last search is still running.
 
 Run the [host checks](../examples/catalog) to exercise both drivers without a mobile SDK.
+
+## Declarative views
+
+The Swift package at the repository root exposes FerroQuery. Import it in your app and adapt the generated handle once as a QuerySession. The sample check script compiles the adapter sources directly. In a package-based application, import FerroQuery alongside the generated binding module.
+
+- [QueryView](swift/SwiftUI.swift) binds a QueryModel to the view task on iOS 17 or macOS 14 and newer. Create the model once in @State. Change its key to reuse the current subscription.
+- [InfiniteQueryList](swift/SwiftUI.swift) uses scroll visibility changes on iOS 18 or macOS 15 and newer. Pass a unique stable ID key path. Earlier systems can use QueryView and report the visible range manually.
+- [collectAsQueryState](compose/FerroQuery.kt) collects a stable Flow in composition. For lifecycle-aware collection, use presented() directly with collectAsStateWithLifecycle.
+- [collectAsLazyItems](compose/FerroQuery.kt) takes the same LazyListState and key function used by LazyColumn. The list must contain only data rows. Its source identity must change when the backing store or filter changes.
+
+Both adapters expose the latest value immediately. The loading indicator defaults to a 150 ms delay. A second loading emission within the same read does not restart the timer. Finish or cancel the subscription to clear it. The search example excludes the debounce interval from loading time.
+
+See the working [SwiftUI view](../examples/catalog/swift/CatalogView.swift) and [Compose functions](../examples/catalog/compose/CatalogList.kt). The host tests do not measure pixel offsets. Stable identity lets the platform keep a visible row across replacement, subject to the native layout engine.
