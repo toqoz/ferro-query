@@ -8,14 +8,14 @@ On Linux or macOS, install Rust, Swift, a JDK, the Kotlin CLI, and [JNA](https:/
 
 ```sh
 bash check.sh swift
-JNA_JAR=/path/to/jna.jar bash check.sh kotlin
+COROUTINES_JAR=/path/to/kotlinx-coroutines-core-jvm.jar JNA_JAR=/path/to/jna.jar bash check.sh kotlin
 ```
 
-The script builds a host library, generates temporary bindings with the locked UniFFI version, compiles the clients, and runs them against the library. Tested on Linux with Swift 6.2, Kotlin 2.2.21, JDK 21 and JNA 5.18.1. These checks exercise the language boundary. They do not launch a mobile UI.
+The script builds a host library, generates temporary bindings with the locked UniFFI version, compiles the clients, and runs them against the library. Tested on Linux with Swift 6.2, Kotlin 2.2.21, JDK 21, kotlinx-coroutines-core-jvm 1.10.2 and JNA 5.18.1. These checks exercise the language boundary. They do not launch a mobile UI.
 
 ## Ownership and delivery
 
-A catalog shares cached searches. Each search handle owns a separate observer. The clients drive work synchronously to control completion order. In an app, invoke `runOne` on a background worker and schedule the next deadline with `wakeAfterMs`. Recompute the deadline whenever demand changes.
+A catalog shares cached searches. Each search handle owns a separate observer. The first checks drive work synchronously to control completion order. The reactive checks use the shared drivers. In an app, invoke `runOne` on a background worker and schedule the next deadline with `wakeAfterMs`. Recompute the deadline whenever demand changes.
 
 Use one dispatcher per catalog to drain `takeChanged` and route tokens to live handles. A token tells a view to read its latest snapshot. Always pass the revision of the array the view actually has, or null if it has none.
 

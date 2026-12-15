@@ -20,7 +20,7 @@ case "${1:-both}" in
   *) echo "Usage: bash check.sh [swift|kotlin|both]" >&2; exit 1 ;;
 esac
 if [[ "${1:-both}" != kotlin ]]; then
-    swiftc "$gen/ferro_catalog.swift" swift/main.swift \
+    swiftc -swift-version 6 "$gen/ferro_catalog.swift" swift/*.swift ../../adapters/swift/*.swift \
         -Xcc "-fmodule-map-file=$gen/ferro_catalogFFI.modulemap" \
         -L "$out" -lferro_catalog -Xlinker -rpath -Xlinker "$out" -o "$gen/check"
     "$gen/check"
@@ -28,7 +28,7 @@ fi
 
 if [[ "${1:-both}" != swift ]]; then
     : "${JNA_JAR:?Set JNA_JAR to the path of your JNA jar}"
-    kotlinc "$gen/uniffi/ferro_catalog/ferro_catalog.kt" kotlin/Main.kt \
-        -classpath "$JNA_JAR" -include-runtime -d "$gen/check.jar"
-    java -Djna.library.path="$out" -cp "$gen/check.jar:$JNA_JAR" MainKt
+    kotlinc "$gen/uniffi/ferro_catalog/ferro_catalog.kt" kotlin/*.kt ../../adapters/kotlin/*.kt \
+        -classpath "$JNA_JAR:${COROUTINES_JAR:?Set COROUTINES_JAR to kotlinx-coroutines-core-jvm}" -include-runtime -d "$gen/check.jar"
+    java -Djna.library.path="$out" -cp "$gen/check.jar:$JNA_JAR:$COROUTINES_JAR" MainKt
 fi

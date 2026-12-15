@@ -1,6 +1,7 @@
 import uniffi.ferro_catalog.*
 
 fun main() {
+    checkReactive()
     Catalog().use { catalog ->
         val a = catalog.observe("ru", 0u, true)
         check(catalog.runOne())
