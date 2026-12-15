@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Run from any directory. Set HOST_CHECKS=both to include the native clients.
+set -euo pipefail
+cd "$(dirname "$0")"
+for manifest in Cargo.toml examples/catalog/Cargo.toml; do
+    cargo fmt --manifest-path "$manifest" --all -- --check
+    cargo clippy --manifest-path "$manifest" --locked --workspace --all-targets --all-features -- -D warnings
+    cargo test --manifest-path "$manifest" --locked --workspace
+done
+if [[ -n "${HOST_CHECKS:-}" ]]; then
+    bash examples/catalog/check.sh "$HOST_CHECKS"
+fi

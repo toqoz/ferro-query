@@ -125,9 +125,7 @@ The source owns ordering, uniqueness, and snapshot consistency. The helper bound
 ## Development
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+bash check.sh
 ```
 
-The [catalog workspace](examples/catalog) has its own Rust and host checks. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
+This checks formatting, Clippy, and Rust tests for both workspaces. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
