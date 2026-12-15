@@ -1,3 +1,9 @@
 [workspace]
-members = ["crates/ferro-query", "crates/ferro-query-uniffi", "crates/ferro-query-bindgen"]
+members = [
+    "crates/ferro-query",
+    "crates/ferro-query-uniffi",
+    "crates/ferro-query-bindgen",
+    "crates/ferro-sqlite",
+    "crates/ferro-query-sqlite",
+]
 resolver = "3"

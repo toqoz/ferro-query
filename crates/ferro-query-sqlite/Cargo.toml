@@ -1,0 +1,15 @@
+[package]
+name = "ferro-query-sqlite"
+version = "0.1.0"
+edition = "2024"
+publish = false
+repository = "https://github.com/toqoz/ferro-query"
+
+[dependencies]
+ferro-query = { version = "0.1.0", path = "../ferro-query" }
+ferro-sqlite = { version = "0.1.0", path = "../ferro-sqlite" }
+
+[dev-dependencies]
+tempfile = "3"
+ferro-query-uniffi = { path = "../ferro-query-uniffi" }
+uniffi = "0.33"

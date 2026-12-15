@@ -28,7 +28,8 @@ fn params<'a>(ty: &'a Type, name: &str, count: usize) -> syn::Result<Vec<&'a Typ
 }
 
 pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
-    let (api, read) = crate::args::reader(&function, args.block_on.as_ref())?;
+    let store = format_ident!("{}Store", args.name);
+    let (api, constructor) = crate::args::reader(&function, args.block_on.as_ref(), &store)?;
     let (request, window, error) = signature(&api)?;
     let parts = params(request, "Request", 2)?;
     let (filter, key) = (parts[0], parts[1]);
@@ -73,7 +74,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     }
     let listen = registration(&args.reads, None);
 
-    let store = format_ident!("{name}Store");
+    let reads = &args.reads;
     let wake = format_ident!("{name}Wake");
     let keep = args.keep_previous.unwrap_or(true);
     let debounce = args.debounce_ms;
@@ -85,6 +86,10 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     Ok(quote! {
         #function
         #signal
+        #constructor
+        impl ::ferro_query::changes::Reads for #store {
+            fn reads()->Vec<::std::any::TypeId>{vec![#(::std::any::TypeId::of::<#reads>()),*]}
+        }
 
         #[derive(::uniffi::Object)]
         pub struct #store {
@@ -164,10 +169,6 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
         #[::uniffi::export]
         impl #store {
-            #[uniffi::constructor]
-            pub fn new(idle_limit: u32) -> ::std::sync::Arc<Self> {
-                Self::with_reader(idle_limit, #read)
-            }
             pub fn observe_at(
                 &self,
                 filter: #filter,

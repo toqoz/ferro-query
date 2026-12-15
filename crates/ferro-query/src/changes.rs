@@ -12,13 +12,29 @@ pub trait Collection: 'static {
     type Id: Eq + Hash + Send + Sync + 'static;
 }
 
+/// The collection markers declared on a generated store or command.
+pub trait Reads {
+    fn reads() -> Vec<TypeId>;
+}
+pub trait Writes {
+    fn writes() -> Vec<TypeId>;
+}
+
 #[derive(Default)]
 pub struct Changes {
+    global: bool,
     all: HashSet<TypeId>,
     items: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 
 impl Changes {
+    /// Invalidate every collection when an external source cannot narrow the batch.
+    pub fn mark_all(&mut self) {
+        self.global = true;
+    }
+    pub fn mark_type(&mut self, id: TypeId) {
+        self.all.insert(id);
+    }
     pub fn mark<T: 'static>(&mut self) {
         self.all.insert(TypeId::of::<T>());
     }
@@ -33,7 +49,8 @@ impl Changes {
     }
 
     pub fn affects<T: Collection>(&self, id: &T::Id) -> bool {
-        self.all.contains(&TypeId::of::<T>())
+        self.global
+            || self.all.contains(&TypeId::of::<T>())
             || self
                 .items
                 .get(&TypeId::of::<T>())
@@ -108,17 +125,18 @@ impl ChangeBus {
     }
 
     pub fn publish(&self, batch: Changes) {
-        if batch.all.is_empty() && batch.items.is_empty() {
+        if !batch.global && batch.all.is_empty() && batch.items.is_empty() {
             return;
         }
         // Keep callbacks outside the registry lock, including destructors of
         // captures that might themselves add or remove subscriptions.
         let listeners = self.listeners.lock().unwrap().clone();
         for listener in listeners.iter().filter_map(Weak::upgrade) {
-            if listener
-                .reads
-                .iter()
-                .any(|id| batch.all.contains(id) || batch.items.contains_key(id))
+            if batch.global
+                || listener
+                    .reads
+                    .iter()
+                    .any(|id| batch.all.contains(id) || batch.items.contains_key(id))
             {
                 (listener.callback)(&batch);
             }

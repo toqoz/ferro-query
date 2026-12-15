@@ -4,6 +4,12 @@ Ferro Query is an experimental Rust library for sharing query results across nat
 
 The Rust core has no dependencies. A [working UniFFI example](examples/catalog) exercises it from Swift and Kotlin. The [host drivers](adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
 
+## Local SQLite data
+
+[ferro-sqlite](crates/ferro-sqlite) provides pooled WAL snapshots, serialized writes, savepoints and table tracking. [ferro-query-sqlite](crates/ferro-query-sqlite) connects committed changes to query stores. Both are optional crates. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
+
+Run `cargo run --locked -p ferro-query-sqlite --example library` for a [working example](crates/ferro-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
+
 ## A Rust query with native bindings
 
 The optional `ferro-query-uniffi` macro generates the store, observer handle, snapshot, phase, and payload types. UniFFI turns those types into Swift and Kotlin bindings. The original function stays directly callable in Rust.

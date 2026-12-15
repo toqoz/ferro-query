@@ -1,0 +1,16 @@
+[package]
+name = "ferro-sqlite"
+version = "0.1.0"
+edition = "2024"
+publish = false
+repository = "https://github.com/toqoz/ferro-query"
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "extra_check"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bench]]
+name = "reads"
+harness = false

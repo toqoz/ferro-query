@@ -10,6 +10,7 @@ use syn::{
 pub struct Args {
     name: Option<Ident>,
     writes: Vec<Type>,
+    external: bool,
     policy: Ident,
     key: Option<syn::Path>,
     item: Option<syn::Path>,
@@ -26,6 +27,7 @@ impl Parse for Args {
         };
         let mut item = None;
         let mut writes = None;
+        let mut external = false;
         let mut policy = None;
         let mut lane = None;
         while !input.is_empty() {
@@ -34,6 +36,13 @@ impl Parse for Args {
             match key.to_string().as_str() {
                 "key" if lane.is_none() => lane = Some(input.parse()?),
                 "item" if item.is_none() => item = Some(input.parse()?),
+                "notify" if !external => {
+                    let mode: Ident = input.parse()?;
+                    if mode != "external" {
+                        return Err(Error::new(mode.span(), "expected external"));
+                    }
+                    external = true;
+                }
                 "writes" if writes.is_none() => {
                     let body;
                     bracketed!(body in input);
@@ -73,7 +82,12 @@ impl Parse for Args {
         }
         Ok(Self {
             name,
-            writes: writes.ok_or_else(|| input.error("expected writes = [Collection]"))?,
+            external,
+            writes: if external {
+                writes.unwrap_or_default()
+            } else {
+                writes.ok_or_else(|| input.error("expected writes = [Collection]"))?
+            },
             policy: policy.unwrap_or_else(|| format_ident!("Serial")),
             key: lane,
             item,
@@ -84,26 +98,10 @@ impl Parse for Args {
 pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let mut api = function.clone();
     let write_fn = &function.sig.ident;
-    let (context, writer) = if api.sig.inputs.len() == 2 {
-        let mut inputs = api.sig.inputs.into_iter();
-        let first = inputs.next().unwrap();
-        api.sig.inputs = inputs.collect();
-        let syn::FnArg::Typed(arg) = first else {
-            return Err(Error::new_spanned(first, "expected a free function"));
-        };
-        let Type::Reference(reference) = *arg.ty else {
-            return Err(Error::new_spanned(
-                arg,
-                "expected a shared context reference",
-            ));
-        };
-        if reference.mutability.is_some() || reference.lifetime.is_some() {
-            return Err(Error::new_spanned(reference, "expected &Context"));
-        }
-        let ty = reference.elem;
+    let (context, writer) = if let Some(ty) = crate::args::context(&mut api)? {
         (
             quote!(, context: ::std::sync::Arc<#ty>),
-            quote!(move |input| self::#write_fn(context.as_ref(), input)),
+            quote!(move |input|self::#write_fn(context.as_ref(),input)),
         )
     } else {
         (quote!(), quote!(self::#write_fn))
@@ -122,7 +120,15 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let command = format_ident!("{name}Command");
     let outcome = format_ident!("{name}Outcome");
     let writes = args.writes;
-    let mark = if let Some(item) = args.item {
+    let mark = if args.external {
+        if let Some(item) = args.item {
+            return Err(Error::new_spanned(
+                item,
+                "external notifications own item selection",
+            ));
+        }
+        quote!(let _=(changes,input);)
+    } else if let Some(item) = args.item {
         if writes.len() != 1 {
             return Err(Error::new_spanned(
                 item,
@@ -168,6 +174,9 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             inner: ::ferro_query::command::Command<#input, #output, #error>,
         }
 
+        impl ::ferro_query::changes::Writes for #command {
+            fn writes()->Vec<::std::any::TypeId>{vec![#(::std::any::TypeId::of::<#writes>()),*]}
+        }
         impl #command {
             pub fn new(bus: &::ferro_query::changes::ChangeBus #context) -> ::std::sync::Arc<Self> {
                 Self::with_writer(bus, #writer)

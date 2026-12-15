@@ -82,9 +82,12 @@ impl Parse for Args {
 }
 
 pub fn registration(reads: &[Type], item: Option<&Path>) -> TokenStream {
-    if reads.is_empty() {
-        return quote!();
-    }
+    let derived = [syn::parse_quote!(Self)];
+    let reads = if reads.is_empty() {
+        &derived[..]
+    } else {
+        reads
+    };
     let invalidate = if let Some(item) = item {
         let collection = &reads[0];
         quote!(store.inner.lock().unwrap().invalidate(
@@ -153,16 +156,46 @@ pub fn signal(store: &Ident, wake: &Ident, keep: bool, debounce: u32, delay: u32
     }
 }
 
+pub fn context(api: &mut syn::ItemFn) -> syn::Result<Option<Type>> {
+    if api.sig.inputs.len() != 2 {
+        return Ok(None);
+    }
+    let mut inputs = std::mem::take(&mut api.sig.inputs).into_iter();
+    let first = inputs.next().unwrap();
+    api.sig.inputs = inputs.collect();
+    let syn::FnArg::Typed(arg) = first else {
+        return Err(syn::Error::new_spanned(first, "expected a free function"));
+    };
+    let Type::Reference(reference) = *arg.ty else {
+        return Err(syn::Error::new_spanned(
+            arg,
+            "expected a shared context reference",
+        ));
+    };
+    if reference.mutability.is_some() || reference.lifetime.is_some() {
+        return Err(syn::Error::new_spanned(reference, "expected &Context"));
+    }
+    Ok(Some(*reference.elem))
+}
+
 /// A runtime belongs to the application. The generated adapter runs on a read worker.
 pub fn reader(
     function: &syn::ItemFn,
     executor: Option<&Path>,
+    store: &Ident,
 ) -> syn::Result<(syn::ItemFn, TokenStream)> {
     let mut api = function.clone();
     let name = &function.sig.ident;
+    let context = context(&mut api)?;
+    let input = if context.is_some() {
+        quote!(context.as_ref(), input)
+    } else {
+        quote!(input)
+    };
     let read = match (api.sig.asyncness.take(), executor) {
-        (Some(_), Some(path)) => quote!(|input| #path(self::#name(input))),
-        (None, None) => quote!(self::#name),
+        (Some(_), Some(path)) => quote!(move |input| #path(self::#name(#input))),
+        (None, None) if context.is_none() => quote!(self::#name),
+        (None, None) => quote!(move |input|self::#name(#input)),
         (Some(token), None) => {
             return Err(syn::Error::new_spanned(
                 token,
@@ -176,5 +209,19 @@ pub fn reader(
             ));
         }
     };
-    Ok((api, read))
+    let constructor = if let Some(ty) = context {
+        quote!(impl #store{
+            pub fn new(idle_limit:u32,context: ::std::sync::Arc<#ty>)->::std::sync::Arc<Self>{
+                Self::with_reader(idle_limit,#read)
+            }
+        })
+    } else {
+        quote!(#[::uniffi::export] impl #store{
+            #[uniffi::constructor]
+            pub fn new(idle_limit:u32)->::std::sync::Arc<Self>{
+                Self::with_reader(idle_limit,#read)
+            }
+        })
+    };
+    Ok((api, constructor))
 }
