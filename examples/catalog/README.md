@@ -32,3 +32,14 @@ Apply snapshots in order on each consumer. Call `unsubscribe` when the view clos
 The [feed](src/feed.rs) generates integer keys on demand. Both [Swift](swift/Paging.swift) and [Kotlin](kotlin/Paging.kt) simulate visible ranges from the first row to the last of 10,000 rows and back. Each host receives no more than 250 rows at once. Only the Rust pager decides when and where to fetch. A real list should report a new half-open visible range when its visible row indices change, together with the revision of the displayed array. Preserve the visible row's stable ID and pixel offset when replacing the array.
 
 These are host checks. They exercise the FFI transport and observer lifecycle without measuring scrolling performance or validating pixel offsets.
+
+## Define a query
+
+Use the dependencies in [Cargo.toml](Cargo.toml) and call `uniffi::setup_scaffolding!()` once in the host crate. Apply `#[ferro_query_uniffi::query(Search)]` to a synchronous module-level function that takes one owned key and returns an explicit `Result<Value, Error>`. Use a record for multiple key fields. Keys must implement Clone, Eq and Hash. Values must implement Clone and PartialEq. Errors must implement Clone. Use thread-safe UniFFI-compatible types throughout.
+
+- `SearchStore::new(idle_limit)` uses the annotated function.
+- `SearchStore::with_reader(idle_limit, reader)` lets a Rust factory inject a closure capturing its own connection or session. Keep the captured resources scoped to that account.
+- `SearchStore::invalidate(key)` refreshes one key. Use `refresh()` for the entire store.
+- `SearchSnapshot.error` carries the typed error. A failed search can still show the previous successful results.
+
+Use a unique type prefix for every macro invocation. The generated bridge assumes the crate names ferro_query and uniffi. Fallible reads must return errors rather than panic across the language boundary.

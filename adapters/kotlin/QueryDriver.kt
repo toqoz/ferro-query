@@ -5,7 +5,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import java.util.concurrent.ConcurrentHashMap
 
-/** One driver per store. Keep the backing store alive until the driver is stopped. */
+/** One driver per store. Keep the store alive until all collectors and the driver stop. */
 class QueryDriver(
     scope: CoroutineScope,
     private val runOne: () -> Boolean,

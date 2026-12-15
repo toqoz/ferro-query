@@ -4,6 +4,27 @@ Ferro Query is an experimental Rust library for sharing query results across nat
 
 The Rust core has no dependencies. A [working UniFFI example](examples/catalog) exercises it from Swift and Kotlin. The [host drivers](adapters) deliver results via AsyncStream and Flow. Mobile UI integration remains experimental. The API can change.
 
+## A Rust query with native bindings
+
+The optional `ferro-query-uniffi` macro generates the store, observer handle, snapshot, phase, and payload types. UniFFI turns those types into Swift and Kotlin bindings. The original function stays directly callable in Rust.
+
+```rust,ignore
+#[ferro_query_uniffi::query(Search)]
+fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
+    if prefix.chars().count() > 64 {
+        return Err(SearchFailure::PrefixTooLong);
+    }
+    let prefix = prefix.to_lowercase();
+    Ok(["R", "Ruby", "Rust", "Python", "Swift", "Kotlin"]
+        .into_iter()
+        .filter(|name| name.to_lowercase().starts_with(&prefix))
+        .map(str::to_owned)
+        .collect())
+}
+```
+
+See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/catalog/swift/Reactive.swift), and [Kotlin Flow](examples/catalog/kotlin/Reactive.kt). The macro handles synchronous single-key queries. Paging still uses a [handwritten bridge](examples/catalog/src/feed.rs).
+
 ## Try it
 
 ```sh
@@ -109,4 +130,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
+The [catalog workspace](examples/catalog) has its own Rust and host checks. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.

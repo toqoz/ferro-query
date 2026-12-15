@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/ferro-query"]
+members = ["crates/ferro-query", "crates/ferro-query-uniffi"]
 resolver = "3"

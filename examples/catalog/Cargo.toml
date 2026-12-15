@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ferro-query = { path = "../../crates/ferro-query" }
+ferro-query-uniffi = { path = "../../crates/ferro-query-uniffi" }
 uniffi = "0.33"
 
 [features]

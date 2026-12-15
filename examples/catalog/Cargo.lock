@@ -221,12 +221,22 @@ name = "ferro-catalog"
 version = "0.1.0"
 dependencies = [
  "ferro-query",
+ "ferro-query-uniffi",
  "uniffi",
 ]
 
 [[package]]
 name = "ferro-query"
 version = "0.1.0"
+
+[[package]]
+name = "ferro-query-uniffi"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "fs-err"

@@ -8,14 +8,15 @@ data class ViewState(
     val items: List<String>?,
     val phase: SearchPhase,
     val previous: Boolean,
+    val error: SearchFailure?,
 )
 
-fun Catalog.searches(driver: QueryDriver, input: StateFlow<String>): Flow<ViewState> =
+fun SearchStore.searches(driver: QueryDriver, input: StateFlow<String>): Flow<ViewState> =
     channelFlow {
         val search = observe(input.value, 30u, true)
         val edits = launch {
             input.collect { prefix ->
-                search.setPrefix(prefix)
+                search.setKey(prefix)
                 driver.wake()
             }
         }
@@ -25,12 +26,12 @@ fun Catalog.searches(driver: QueryDriver, input: StateFlow<String>): Flow<ViewSt
                 token = { it.token() },
                 read = { handle, old ->
                     handle.snapshot(old?.revision)?.let { next ->
-                        val items = when (val payload = next.results) {
-                            Results.Missing -> null
-                            Results.Unchanged -> checkNotNull(old?.items)
-                            is Results.Updated -> payload.items
+                        val items = when (val payload = next.payload) {
+                            SearchPayload.Missing -> null
+                            SearchPayload.Unchanged -> checkNotNull(old?.items)
+                            is SearchPayload.Updated -> payload.value
                         }
-                        ViewState(next.revision, items, next.phase, next.previous)
+                        ViewState(next.revision, items, next.phase, next.previous, next.error)
                     }
                 },
                 release = { it.unsubscribe() },
@@ -43,7 +44,7 @@ fun Catalog.searches(driver: QueryDriver, input: StateFlow<String>): Flow<ViewSt
 
 fun checkReactive() = runBlocking {
     withTimeout(5_000) {
-        Catalog().use { catalog ->
+        SearchStore(8u).use { catalog ->
             val driver = QueryDriver(this, catalog::runOne, catalog::wakeAfterMs, catalog::takeChanged)
             try {
                 coroutineScope {

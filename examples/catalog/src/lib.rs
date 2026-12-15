@@ -1,168 +1,72 @@
-//! Handwritten UniFFI boundary for a prefix search over a small catalog.
-use ferro_query::{Observer, Options, Payload, Phase, Store};
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
-
+//! A generated UniFFI search and a hand-written paging example.
 uniffi::setup_scaffolding!();
 mod feed;
 
-type Queries = Store<String, Vec<String>, std::convert::Infallible>;
-
-#[derive(uniffi::Object)]
-pub struct Catalog {
-    queries: Arc<Mutex<Queries>>,
+#[derive(Clone, uniffi::Enum)]
+pub enum SearchFailure {
+    PrefixTooLong,
 }
 
-#[derive(uniffi::Object)]
-pub struct Search {
-    queries: Arc<Mutex<Queries>>,
-    id: Observer,
-}
-
-#[derive(uniffi::Enum)]
-pub enum Results {
-    Missing,
-    Unchanged,
-    Updated { items: Vec<String> },
-}
-
-#[derive(uniffi::Enum)]
-pub enum SearchPhase {
-    Waiting,
-    Queued,
-    Fetching,
-    Idle,
-}
-
-#[derive(uniffi::Record)]
-pub struct SearchSnapshot {
-    pub revision: Option<u64>,
-    pub results: Results,
-    pub previous: bool,
-    pub phase: SearchPhase,
-}
-
-#[uniffi::export]
-impl Catalog {
-    #[uniffi::constructor]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            queries: Arc::new(Mutex::new(Store::new(8))),
-        })
+#[ferro_query_uniffi::query(Search)]
+fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
+    if prefix.chars().count() > 64 {
+        return Err(SearchFailure::PrefixTooLong);
     }
+    let prefix = prefix.to_lowercase();
+    Ok(["R", "Ruby", "Rust", "Python", "Swift", "Kotlin"]
+        .into_iter()
+        .filter(|name| name.to_lowercase().starts_with(&prefix))
+        .map(str::to_owned)
+        .collect())
+}
 
-    pub fn observe(&self, prefix: String, debounce_ms: u32, keep_previous: bool) -> Arc<Search> {
-        let options = Options {
-            debounce: Duration::from_millis(debounce_ms.into()),
-            keep_previous,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_state_is_local_to_the_store() {
+        let make = |account: &'static str| {
+            SearchStore::with_reader(4, move |key| Ok(vec![format!("{account}/{key}")]))
         };
-        let id = self
-            .queries
-            .lock()
-            .unwrap()
-            .observe(prefix, options, Instant::now());
-        Arc::new(Search {
-            queries: self.queries.clone(),
-            id,
-        })
+        let first = make("first");
+        let second = make("second");
+        let a = first.observe("item".into(), 0, false);
+        let b = second.observe("item".into(), 0, false);
+        assert!(first.run_one() && second.run_one());
+        for (handle, expected) in [(a, "first/item"), (b, "second/item")] {
+            let SearchPayload::Updated { value } = handle.snapshot(None).unwrap().payload else {
+                panic!("missing data")
+            };
+            assert_eq!(value, [expected]);
+        }
+        first.refresh();
+        second.refresh();
+        assert!(!first.run_one() && !second.run_one());
     }
 
-    pub fn prefetch(&self, prefix: String) -> bool {
-        self.queries
-            .lock()
-            .unwrap()
-            .prefetch(prefix, Instant::now())
-    }
-
-    pub fn refresh(&self) {
-        self.queries
-            .lock()
-            .unwrap()
-            .invalidate(|_| true, Instant::now());
-    }
-
-    /// The host calls this on a worker. Never hold the store lock across a read.
-    pub fn run_one(&self) -> bool {
-        let job = self.queries.lock().unwrap().take_ready(Instant::now());
-        let Some(job) = job else {
-            return false;
-        };
-        let prefix = job.key().to_lowercase();
-        let items = ["R", "Ruby", "Rust", "Python", "Swift", "Kotlin"]
-            .into_iter()
-            .filter(|name| name.to_lowercase().starts_with(&prefix))
-            .map(str::to_owned)
-            .collect();
-        self.queries.lock().unwrap().complete(job, Ok(items));
-        true
-    }
-
-    /// None means there is no timer to arm. Round up to avoid a busy loop.
-    pub fn wake_after_ms(&self) -> Option<u64> {
-        self.queries.lock().unwrap().next_deadline().map(|t| {
-            t.saturating_duration_since(Instant::now())
-                .as_nanos()
-                .div_ceil(1_000_000) as u64
-        })
-    }
-
-    pub fn take_changed(&self) -> Vec<u64> {
-        self.queries
-            .lock()
-            .unwrap()
-            .take_changed()
-            .into_iter()
-            .map(Observer::token)
-            .collect()
-    }
-}
-
-#[uniffi::export]
-impl Search {
-    pub fn token(&self) -> u64 {
-        self.id.token()
-    }
-
-    pub fn set_prefix(&self, prefix: String) {
-        self.queries
-            .lock()
-            .unwrap()
-            .switch(self.id, prefix, Instant::now());
-    }
-
-    pub fn snapshot(&self, applied: Option<u64>) -> Option<SearchSnapshot> {
-        let state = self
-            .queries
-            .lock()
-            .unwrap()
-            .snapshot(self.id, Instant::now())?;
-        Some(SearchSnapshot {
-            revision: state.data_revision,
-            previous: state.previous,
-            phase: match state.phase {
-                Phase::Waiting => SearchPhase::Waiting,
-                Phase::Queued => SearchPhase::Queued,
-                Phase::Fetching => SearchPhase::Fetching,
-                Phase::Idle => SearchPhase::Idle,
-            },
-            results: match state.payload(applied) {
-                Payload::Missing => Results::Missing,
-                Payload::Unchanged => Results::Unchanged,
-                Payload::Updated(items) => Results::Updated {
-                    items: items.clone(),
-                },
-            },
-        })
-    }
-
-    pub fn unsubscribe(&self) {
-        self.queries.lock().unwrap().unsubscribe(self.id);
-    }
-}
-impl Drop for Search {
-    fn drop(&mut self) {
-        self.unsubscribe();
+    #[test]
+    fn concurrent_edit_during_a_read_does_not_block_or_replace_the_new_key() {
+        use std::sync::{Arc, Barrier};
+        let gate = Arc::new(Barrier::new(2));
+        let reader_gate = gate.clone();
+        let store = SearchStore::with_reader(2, move |key| {
+            if key == "old" {
+                reader_gate.wait();
+                reader_gate.wait();
+            }
+            Ok(vec![key])
+        });
+        let h = store.observe("old".into(), 0, false);
+        let worker = store.clone();
+        let job = std::thread::spawn(move || worker.run_one());
+        gate.wait();
+        h.set_key("new".into());
+        assert!(store.run_one());
+        gate.wait();
+        assert!(job.join().unwrap());
+        assert!(
+            matches!(h.snapshot(None).unwrap().payload,SearchPayload::Updated{value} if value==["new"])
+        );
     }
 }

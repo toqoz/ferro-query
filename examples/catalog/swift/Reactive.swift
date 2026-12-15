@@ -7,9 +7,10 @@ struct ViewState: Sendable {
     let items: [String]?
     let phase: SearchPhase
     let previous: Bool
+    let error: SearchFailure?
 }
 
-extension Catalog {
+extension SearchStore {
     func makeDriver() -> QueryDriver {
         QueryDriver(runOne: { self.runOne() }, wakeAfterMs: { self.wakeAfterMs() },
                     takeChanged: { self.takeChanged() })
@@ -21,13 +22,13 @@ extension Search {
         driver.observe(token: token(), read: { old in
             guard let next = self.snapshot(applied: old?.revision) else { return nil }
             let items: [String]?
-            switch next.results {
+            switch next.payload {
             case .missing: items = nil
             case .unchanged: items = old?.items
             case .updated(let rows): items = rows
             }
             return ViewState(revision: next.revision, items: items,
-                             phase: next.phase, previous: next.previous)
+                             phase: next.phase, previous: next.previous, error: next.error)
         }, release: { self.unsubscribe() })
     }
 }
@@ -38,17 +39,17 @@ extension Search {
 @MainActor
 final class SearchModel {
     private let driver: QueryDriver
-    private let catalog: Catalog
+    private let catalog: SearchStore
     private var search: Search?
     private(set) var state: ViewState?
     var prefix: String {
         didSet {
-            search?.setPrefix(prefix: prefix)
+            search?.setKey(key: prefix)
             driver.wake()
         }
     }
 
-    init(catalog: Catalog, driver: QueryDriver, prefix: String) {
+    init(catalog: SearchStore, driver: QueryDriver, prefix: String) {
         self.driver = driver
         self.prefix = prefix
         self.catalog = catalog
@@ -56,7 +57,7 @@ final class SearchModel {
 
     // A SwiftUI .task can restart when the view reappears.
     func run() async {
-        let handle = catalog.observe(prefix: prefix, debounceMs: 30, keepPrevious: true)
+        let handle = catalog.observe(key: prefix, debounceMs: 30, keepPrevious: true)
         search = handle
         let subscription = handle.subscribe(on: driver)
         defer {
@@ -72,7 +73,7 @@ final class SearchModel {
 
 @MainActor
 func checkReactive() async throws {
-    let catalog = Catalog()
+    let catalog = SearchStore(idleLimit: 8)
     let model = SearchModel(catalog: catalog, driver: catalog.makeDriver(), prefix: "ru")
     let task = Task { await model.run() }
     func expect(_ items: [String]) async throws {
