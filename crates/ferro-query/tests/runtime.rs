@@ -332,3 +332,28 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
         );
     }
 }
+
+#[test]
+fn payload_compares_against_the_consumers_copy_even_after_skipped_notifications() {
+    use ferro_query::Payload;
+    let t = Instant::now();
+    let mut store = Search::new(0);
+    let id = store.observe("r", Options::default(), t);
+    assert_eq!(
+        store.snapshot(id, t).unwrap().payload(None),
+        Payload::Missing
+    );
+    let first = store.take_ready(t).unwrap();
+    store.complete(first, Ok(1));
+    let applied = store.snapshot(id, t).unwrap().data_revision;
+    for n in 2..=4 {
+        store.invalidate(|_| true, t);
+        let job = store.take_ready(t).unwrap();
+        store.complete(job, Ok(n));
+    }
+    assert_eq!(store.take_changed(), [id]);
+    let last = store.snapshot(id, t).unwrap();
+    assert_eq!(last.payload(applied), Payload::Updated(&4));
+    assert_eq!(last.payload(last.data_revision), Payload::Unchanged);
+    assert_eq!(last.payload(None), Payload::Updated(&4));
+}

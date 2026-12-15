@@ -2,7 +2,7 @@
 
 Ferro Query is an experimental Rust library for sharing query results across native views. It lets each view keep its own search history while sharing cached values and in-flight work.
 
-The first milestone is a dependency-free Rust core. Swift and Kotlin adapters, generated bindings, and automatic infinite scrolling are still planned. The API can change.
+The Rust core has no dependencies. A [working UniFFI example](examples/catalog) exercises it from Swift and Kotlin. Reusable SwiftUI and Compose adapters and automatic infinite scrolling are still planned. The API can change.
 
 ## Try it
 

@@ -358,3 +358,29 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         })
     }
 }
+
+impl Observer {
+    /// Opaque process-local identity for routing coalesced notifications.
+    pub fn token(self) -> u64 {
+        self.0
+    }
+}
+
+/// A transport decision relative to the consumer's last applied revision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Payload<'a, V> {
+    Missing,
+    Unchanged,
+    Updated(&'a V),
+}
+
+impl<V, E> Snapshot<V, E> {
+    /// Pass None when there is no local copy, including after a view is rebuilt.
+    pub fn payload(&self, applied: Option<u64>) -> Payload<'_, V> {
+        match self.value.as_deref() {
+            None => Payload::Missing,
+            Some(_) if applied.is_some() && self.data_revision == applied => Payload::Unchanged,
+            Some(value) => Payload::Updated(value),
+        }
+    }
+}

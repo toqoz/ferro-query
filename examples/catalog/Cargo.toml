@@ -1,0 +1,21 @@
+[package]
+name = "ferro-catalog"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ferro-query = { path = "../../crates/ferro-query" }
+uniffi = "0.33"
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "bindgen"
+required-features = ["bindgen"]
