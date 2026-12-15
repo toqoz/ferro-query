@@ -51,6 +51,12 @@ A store owns one cache for one result type and one account. Create a fresh store
 - **Refreshes** preserve the last success on error. An equal result keeps its data revision. Invalidate to retry a failed request.
 - **Invalidation** advances the key's generation. Older completions cannot replace newer data. Use `changed` with a collection or item read set after a successful commit, or match keys directly with `invalidate`.
 
+## Prefetch on intent
+
+Call `store.prefetch(key, now)` when a user is likely to open a view. Attaching an observer promotes a queued read to ordinary visible demand. If a worker has already started the read, the observer shares that job. If the read finished, the observer gets the cached value immediately.
+
+Speculation runs after missing results and visible refreshes. The idle limit independently bounds the prefetch queue and idle cache. New speculative requests displace the oldest queued requests when full. Use `cancel_prefetch(&key)` to withdraw a queued hint. In-flight reads are never preempted.
+
 ## Drive the store
 
 The host owns time, worker capacity, and I/O. Serialize mutations to the store. Run user code and I/O outside its lock.

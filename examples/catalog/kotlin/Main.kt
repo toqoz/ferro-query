@@ -32,6 +32,14 @@ fun main() {
         check(catalog.takeChanged().isEmpty() && catalog.wakeAfterMs() == null)
         a.close()
         b.close()
+
+        check(catalog.prefetch("sw"))
+        check(catalog.runOne())
+        catalog.observe("sw", 0u, false).use { warm ->
+            check(warm.snapshot(null)?.results == Results.Updated(listOf("Swift")))
+            check(!catalog.runOne())
+            warm.unsubscribe()
+        }
     }
     println("Kotlin bridge passed")
 }

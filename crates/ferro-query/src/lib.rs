@@ -6,7 +6,7 @@
 pub mod window;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
     sync::{
         Arc,
@@ -120,6 +120,7 @@ pub struct Store<K, V, E> {
     owner: u64,
     entries: HashMap<K, Entry<V, E>>,
     watches: HashMap<Observer, Watch<K, V>>,
+    speculative: VecDeque<(K, Instant)>,
     idle_limit: usize,
     paused: bool,
 }
@@ -131,12 +132,43 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             owner: unique_id(),
             entries: HashMap::new(),
             watches: HashMap::new(),
+            speculative: VecDeque::new(),
             idle_limit,
             paused: false,
         }
     }
 
+    /// Request a one-shot read after all ready foreground work. The idle
+    /// cache capacity also bounds queued speculation. Zero disables prefetch.
+    pub fn prefetch(&mut self, key: K, now: Instant) -> bool {
+        if self.idle_limit == 0
+            || self
+                .entries
+                .get(&key)
+                .is_some_and(|e| e.running || !e.stale)
+            || self.watches.values().any(|w| w.key == key)
+            || self.speculative.iter().any(|(k, _)| *k == key)
+        {
+            return false;
+        }
+        if self.speculative.len() == self.idle_limit {
+            self.speculative.pop_front();
+        }
+        self.speculative.push_back((key, now));
+        true
+    }
+
+    /// Cancel queued speculation. Visible demand and running jobs are unaffected.
+    pub fn cancel_prefetch(&mut self, key: &K) -> bool {
+        let Some(index) = self.speculative.iter().position(|(k, _)| k == key) else {
+            return false;
+        };
+        self.speculative.remove(index);
+        true
+    }
+
     fn attach(&mut self, key: &K) -> &Entry<V, E> {
+        self.cancel_prefetch(key);
         let entry = self.entries.entry(key.clone()).or_insert_with(Entry::new);
         entry.last_used = unique_id();
         entry
@@ -203,20 +235,24 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
 
     fn prune(&mut self) {
         // Never evict an outstanding ticket, including invalidated work.
+        let active: HashSet<_> = self.watches.values().map(|w| &w.key).collect();
+        let mut idle = Vec::new();
         self.entries.retain(|key, entry| {
-            entry.running || entry.data.is_some() || self.watches.values().any(|w| &w.key == key)
-        });
-        let mut idle: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(k, e)| !e.running && !self.watches.values().any(|w| &w.key == *k))
-            .map(|(k, e)| (e.last_used, k.clone()))
-            .collect();
-        if idle.len() > self.idle_limit {
-            idle.sort_unstable_by_key(|pair| pair.0);
-            for (_, key) in idle.drain(..idle.len() - self.idle_limit) {
-                self.entries.remove(&key);
+            if entry.running || active.contains(key) {
+                return true;
             }
+            if entry.data.is_none() || self.idle_limit == 0 {
+                return false;
+            }
+            idle.push(entry.last_used);
+            true
+        });
+        // last_used is unique. Find the cutoff without sorting or cloning keys.
+        if idle.len() > self.idle_limit {
+            let excess = idle.len() - self.idle_limit;
+            let cutoff = *idle.select_nth_unstable(excess).1;
+            self.entries
+                .retain(|key, e| e.running || e.last_used >= cutoff || active.contains(key));
         }
     }
 
@@ -264,18 +300,27 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     fn pending(&self) -> impl Iterator<Item = &Watch<K, V>> {
         self.watches.values().filter(|w| {
             let e = &self.entries[&w.key];
-            !self.paused && e.stale && !e.running
+            e.stale && !e.running
         })
     }
 
     /// Arm one host timer for this deadline, recomputing after state changes.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.pending().map(|w| w.due).min()
+        if self.paused {
+            return None;
+        }
+        self.pending()
+            .map(|w| w.due)
+            .chain(self.speculative.front().map(|(_, t)| *t))
+            .min()
     }
 
-    /// Prefer a missing result over refreshing an existing value.
+    /// Priority order is missing results, visible refreshes, then speculation.
     pub fn take_ready(&mut self, now: Instant) -> Option<Job<K>> {
-        let key = self
+        if self.paused {
+            return None;
+        }
+        let visible = self
             .pending()
             .filter(|w| w.due <= now)
             .min_by_key(|w| {
@@ -284,9 +329,23 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                     w.due,
                     self.entries[&w.key].last_used,
                 )
-            })?
-            .key
-            .clone();
+            })
+            .map(|w| w.key.clone());
+        let key = match visible {
+            Some(key) => key,
+            None => {
+                let (_, due) = self.speculative.front()?;
+                if *due > now {
+                    return None;
+                }
+                let (key, _) = self.speculative.pop_front()?;
+                self.entries
+                    .entry(key.clone())
+                    .or_insert_with(Entry::new)
+                    .last_used = unique_id();
+                key
+            }
+        };
         let e = self.entries.get_mut(&key).unwrap();
         e.running = true;
         for w in self.watches.values_mut().filter(|w| w.key == key) {

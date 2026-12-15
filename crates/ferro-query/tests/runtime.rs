@@ -357,3 +357,71 @@ fn payload_compares_against_the_consumers_copy_even_after_skipped_notifications(
     assert_eq!(last.payload(last.data_revision), Payload::Unchanged);
     assert_eq!(last.payload(None), Payload::Updated(&4));
 }
+
+#[test]
+fn prefetch_is_promoted_on_observation_and_inflight_reads_are_shared() {
+    let t = Instant::now();
+    let mut store = Search::new(3);
+    assert!(store.prefetch("a", t));
+    assert!(store.prefetch("b", t));
+    assert!(!store.prefetch("b", t));
+    let b = store.observe("b", Options::default(), t);
+    assert!(!store.cancel_prefetch(&"b"));
+    let first = store.take_ready(t).unwrap();
+    assert_eq!(*first.key(), "b");
+    store.complete(first, Ok(2));
+    assert_eq!(store.snapshot(b, t).unwrap().value.as_deref(), Some(&2));
+    store.invalidate(|k| *k == "b", t);
+    let refresh = store.take_ready(t).unwrap();
+    assert_eq!(*refresh.key(), "b");
+    store.complete(refresh, Ok(2));
+    let running = store.take_ready(t).unwrap();
+    assert_eq!(*running.key(), "a");
+    let a = store.observe("a", Options::default(), t);
+    assert!(store.take_ready(t).is_none());
+    store.complete(running, Ok(1));
+    assert_eq!(store.snapshot(a, t).unwrap().value.as_deref(), Some(&1));
+    assert!(!store.prefetch("a", t));
+    assert!(store.next_deadline().is_none());
+}
+
+#[test]
+fn prefetch_is_bounded_cancelable_and_warms_the_cache_without_notifications() {
+    let t = Instant::now();
+    assert!(!Search::new(0).prefetch("a", t));
+    let mut store = Search::new(2);
+    for k in ["a", "b", "c"] {
+        assert!(store.prefetch(k, t));
+    }
+    assert!(!store.cancel_prefetch(&"a"));
+    assert!(store.cancel_prefetch(&"b"));
+    assert_eq!(store.next_deadline(), Some(t));
+    store.set_paused(true);
+    assert!(store.next_deadline().is_none());
+    assert!(store.take_ready(t).is_none());
+    store.set_paused(false);
+    let job = store.take_ready(t).unwrap();
+    assert_eq!(*job.key(), "c");
+    store.complete(job, Ok(3));
+    assert!(store.take_changed().is_empty());
+    assert!(!store.prefetch("c", t));
+    let view = store.observe("c", Options::default(), t);
+    assert_eq!(store.snapshot(view, t).unwrap().value.as_deref(), Some(&3));
+    assert!(store.take_ready(t).is_none());
+}
+
+#[test]
+fn invalidated_speculation_does_not_retry_until_observed() {
+    let t = Instant::now();
+    let mut store = Search::new(1);
+    store.prefetch("a", t);
+    let job = store.take_ready(t).unwrap();
+    store.invalidate(|_| true, t);
+    assert!(!store.complete(job, Ok(1)));
+    assert!(store.next_deadline().is_none());
+    let id = store.observe("a", Options::default(), t);
+    assert!(store.snapshot(id, t).unwrap().value.is_none());
+    let job = store.take_ready(t).unwrap();
+    store.complete(job, Ok(2));
+    assert_eq!(store.snapshot(id, t).unwrap().value.as_deref(), Some(&2));
+}

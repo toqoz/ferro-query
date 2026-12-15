@@ -68,6 +68,13 @@ impl Catalog {
         })
     }
 
+    pub fn prefetch(&self, prefix: String) -> bool {
+        self.queries
+            .lock()
+            .unwrap()
+            .prefetch(prefix, Instant::now())
+    }
+
     pub fn refresh(&self) {
         self.queries
             .lock()
