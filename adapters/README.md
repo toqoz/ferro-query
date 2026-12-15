@@ -40,3 +40,7 @@ The Swift package at the repository root exposes FerroQuery. Import it in your a
 Both adapters expose the latest value immediately. The loading indicator defaults to a 150 ms delay. A second loading emission within the same read does not restart the timer. Finish or cancel the subscription to clear it. The search example excludes the debounce interval from loading time.
 
 See the working [SwiftUI view](../examples/catalog/swift/CatalogView.swift) and [Compose functions](../examples/catalog/compose/CatalogList.kt). The host tests do not measure pixel offsets. Stable identity lets the platform keep a visible row across replacement, subject to the native layout engine.
+
+## Build the JVM artifact
+
+Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p adapters build` from the repository root to create the binary and sources jars under adapters/build/libs. For a local consumer, `gradle -p adapters publishToMavenLocal` installs dev.ferro.query:ferro-query:0.1.0-SNAPSHOT. The host supplies Compose runtime and foundation. The build compiles against JetBrains Compose Desktop 1.8.2 and does not bundle a UI toolkit. For Android builds that need to compile against a particular Compose BOM, include the Kotlin and Compose source directories in the Android module instead.

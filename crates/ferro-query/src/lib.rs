@@ -1,4 +1,4 @@
-#![doc = include_str!("../../../README.md")]
+#![doc = include_str!(concat!("../", env!("CARGO_PKG_README")))]
 //! A single-owner state machine. Dispatch work outside the owner's lock.
 //! Each store is an isolation boundary for one account and one result type.
 #![forbid(unsafe_code)]
@@ -395,6 +395,12 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             .iter_mut()
             .filter_map(|(id, w)| std::mem::take(&mut w.dirty).then_some(*id))
             .collect()
+    }
+
+    fn current_value(&self, id: Observer, revision: u64) -> Option<&V> {
+        let watch = self.watches.get(&id)?;
+        let (current, value) = self.entries[&watch.key].data.as_ref()?;
+        (*current == revision).then_some(value.as_ref())
     }
 
     pub fn snapshot(&self, id: Observer, now: Instant) -> Option<Snapshot<V, E>> {

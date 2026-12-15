@@ -112,13 +112,9 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         range: Range<usize>,
         now: Instant,
     ) -> Viewport {
-        let Some(s) = self.store.snapshot(id, now) else {
-            return Viewport::Ignored;
-        };
-        if s.data_revision != Some(revision) || s.previous {
-            return Viewport::Ignored;
-        }
-        let Some(window) = s.value else {
+        // This hot path only needs a borrowed, current window. A previous
+        // window is display-only while a new request is pending.
+        let Some(window) = self.store.current_value(id, revision) else {
             return Viewport::Ignored;
         };
         let len = window.items.len();

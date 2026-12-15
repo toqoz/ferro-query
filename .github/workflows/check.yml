@@ -14,6 +14,17 @@ jobs:
         with:
           persist-credentials: false
       - run: bash check.sh
+  kotlin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - run: gradle -p adapters build
   swift:
     runs-on: macos-latest
     timeout-minutes: 20

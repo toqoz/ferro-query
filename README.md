@@ -129,3 +129,11 @@ bash check.sh
 ```
 
 This checks formatting, Clippy, and Rust tests for both workspaces. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
+
+## Packages and measurements
+
+- Rust consumers can depend on the two crate directories by path. Only binding generation requires ferro-query-uniffi. Run `cargo package --workspace --locked` to verify both source archives locally.
+- Add the root Swift package to use the FerroQuery library. Build it with `swift build`.
+- Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
+
+Run `cargo bench -p ferro-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.

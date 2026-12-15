@@ -10,7 +10,7 @@ gen="$(mktemp -d)"
 trap 'rm -rf "$gen"' EXIT
 case "$(uname -s)" in
   Linux) extension=so ;;
-  Darwin) extension=dylib ;;
+  Darwin) extension=dylib; export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}" ;;
   *) echo "Expected Linux or macOS" >&2; exit 1 ;;
 esac
 
