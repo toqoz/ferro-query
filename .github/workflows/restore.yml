@@ -1,0 +1,29 @@
+name: Restore Lab
+on:
+  push:
+    paths:
+      - 'experiments/restore/**'
+      - '.github/workflows/restore.yml'
+permissions:
+  contents: read
+concurrency:
+  group: restore-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    name: Restore on ${{ matrix.device }}
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iphone, ipad]
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash experiments/restore/test.sh
+      - run: command -v xcodegen || brew install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+      - run: bash experiments/restore/test-ios.sh ${{ matrix.device }}
