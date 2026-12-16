@@ -45,7 +45,6 @@ impl Tables {
 #[derive(Default)]
 struct Dependency {
     tables: HashSet<String>,
-    unknown: bool,
     next: u64,
     // Each snapshot can start at a different commit. Keep only distinct
     // writes since its registration, never a log of individual transactions.
@@ -82,25 +81,13 @@ impl Drop for Reading<'_> {
         // A batch that already invalidated this store covers every earlier
         // ticket. Still learn its tables for subsequent reads.
         let pending = entry.pending.remove(&self.ticket);
-        let retry = if let Some(access) = self.observed.take() {
-            let overlap = pending.is_some_and(|w| access.reads.iter().any(|t| w.contains(t)));
-            entry.tables.extend(access.reads);
-            overlap
-        } else if let Some(writes) = pending {
-            // Failed discovery needs at most one conservative wake. Do not
-            // fire callbacks while unwinding a user panic.
-            if writes.is_empty() || std::thread::panicking() {
-                entry.unknown = true;
-                false
-            } else {
-                true
-            }
-        } else {
-            false
+        let Some(access) = self.observed.take() else {
+            return;
         };
-        if retry {
+        let overlap = pending.is_some_and(|w| access.reads.iter().any(|t| w.contains(t)));
+        entry.tables.extend(access.reads);
+        if overlap {
             entry.pending.clear();
-            entry.unknown = false;
             drop(all);
             let mut batch = Changes::default();
             batch.mark_type(self.id);
@@ -140,11 +127,9 @@ impl ReactiveDb {
             {
                 let mut all = tracked.lock().unwrap();
                 for (id, dep) in all.iter_mut() {
-                    if dep.unknown
-                        || batch.includes_type(*id)
+                    if batch.includes_type(*id)
                         || access.writes.iter().any(|table| dep.tables.contains(table))
                     {
-                        dep.unknown = false;
                         dep.pending.clear();
                         batch.mark_type(*id);
                     } else {
@@ -245,12 +230,9 @@ impl ReactiveDb {
         let mut guard = Reading::start(self, id);
         let run = |session: &Session<'_>| {
             let result = read(session);
-            let access = session.access();
-            // A mapper can fail after preparation revealed its source tables.
-            // Keep those dependencies so unrelated writes cannot starve it.
-            if result.is_ok() || !access.reads.is_empty() {
-                guard.observed = Some(access);
-            }
+            // Even a failed mapper can reveal tables. An empty read set
+            // contributes no new dependencies and never implies a retry.
+            guard.observed = Some(session.access());
             result
         };
         let result = match stop {
@@ -258,7 +240,7 @@ impl ReactiveDb {
             None => self.db.read(run),
         };
         if matches!(result, Err(Error::Cancelled)) {
-            guard.observed = Some(Access::default());
+            guard.observed = None;
         }
         result
     }

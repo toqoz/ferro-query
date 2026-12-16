@@ -34,7 +34,9 @@ Generated queries and pagers supply the store identity during each synchronous r
 
 Outside a generated reader, `db.read` is an ordinary snapshot. Use `db.observe::<Marker, _>` for manual subscriptions. Inside a generated reader the store identity takes precedence over that marker. Existing `db.database().read(...)` calls follow the same rules. The accessor now returns `&ReactiveDb`, so helpers expecting a raw `&Database` should accept `&ReactiveDb` or take a `&Session` inside the read.
 
-The adapter retains the union of tables across keys of each store type. During discovery each active read remembers distinct tables written since it started. Overlapping writes trigger a refresh once the tables are known. Notifications already sent to that store cover earlier reads. A mapper error keeps known dependencies. If discovery failed before any table was identified, one subsequent commit wakes the store to retry.
+The adapter retains the union of tables across keys of each store type. During discovery each active read remembers distinct tables written since it started. Overlapping writes trigger a refresh once the tables are known. Notifications already sent to that store cover earlier reads.
+
+An empty result or a row mapping error still records the tables SQLite identified. A failure before any table was identified, such as a query against a missing table, adds no dependencies. Unrelated commits do not trigger retries, even when they race that failure. Previously learned tables and explicit declarations still apply to the entire store. Call `store.invalidate(key)` to retry an individual query or `store.refresh()` to refresh a whole store. The adapter does not schedule retries for transient failures.
 
 The worker installs `whit_query::changes::ReadScope` only for the duration of the synchronous call. When moving SQL to a different thread, capture `ReadScope::current()` on the worker and call `scope.run(|| ...)` on the destination thread. Join the work before returning. A spawned task does not inherit the scope automatically.
 

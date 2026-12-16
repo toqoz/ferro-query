@@ -375,7 +375,7 @@ fn generated_pager_reuses_an_unchanged_range_and_rebases_after_deletion() -> Res
 }
 
 #[test]
-fn unrelated_commits_do_not_restart_a_read_or_permanently_follow_an_error() -> Result<()> {
+fn unrelated_commits_do_not_restart_a_read() -> Result<()> {
     let dir = tempdir().unwrap();
     let db = Arc::new(open(&dir.path().join("db"))?);
     let source = db.clone();
@@ -407,14 +407,91 @@ fn unrelated_commits_do_not_restart_a_read_or_permanently_follow_an_error() -> R
         !store.run_one(),
         "unrelated commits restarted a successful query"
     );
-    let failed = db
-        .observe::<OverviewStore, _>(|r| r.one("SELECT 'invalid'", [], |row| row.get::<_, i64>(0)));
-    assert!(failed.is_err());
-    for i in 0..5 {
-        db.database()
-            .write(|w| w.execute("INSERT INTO tags(label) VALUES('x')", []))?;
-        assert_eq!(store.run_one(), i == 0, "unknown dependency at commit {i}");
+    Ok(())
+}
+
+#[test]
+fn missing_table_does_not_retry_either_key_on_unrelated_commits() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(ReactiveDb::new(
+        Database::open(dir.path().join("db"), Config::default(), &[SQL])?,
+        Tables::default(),
+    ));
+    let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counts = || [calls[0].load(SeqCst), calls[1].load(SeqCst)];
+    let store = OverviewStore::with_reader(1, {
+        let (source, calls) = (db.clone(), calls.clone());
+        move |key| {
+            let missing = key == "missing";
+            calls[usize::from(missing)].fetch_add(1, SeqCst);
+            let sql = if missing {
+                "SELECT title FROM missing"
+            } else {
+                "SELECT title FROM books"
+            };
+            source
+                .read(|s| s.query(sql, [], |r| r.get(0)))
+                .map_err(|e| e.to_string())
+        }
+    });
+    store.connect(db.bus());
+    let healthy = store.observe("books".into(), 0, false);
+    let missing = store.observe("missing".into(), 0, false);
+    assert!(store.run_one() && store.run_one() && !store.run_one());
+    assert!(
+        matches!(healthy.snapshot(None).unwrap().payload, OverviewPayload::Updated{value} if value.is_empty())
+    );
+    assert!(missing.snapshot(None).unwrap().error.is_some());
+    assert_eq!(counts(), [1, 1]);
+    for _ in 0..10 {
+        db.write(|w| w.execute("INSERT INTO tags(label) VALUES('red')", []))?;
+        assert!(!store.run_one());
     }
+    assert_eq!(counts(), [1, 1]);
+    store.invalidate("missing".into());
+    assert!(store.run_one() && !store.run_one());
+    assert_eq!(counts(), [1, 2]);
+    Ok(())
+}
+
+#[test]
+fn failed_discovery_ignores_racing_writes_and_retains_previous_dependencies() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir.path().join("db"))?);
+    let source = db.clone();
+    let calls = AtomicUsize::new(0);
+    let store = OverviewStore::with_reader(1, move |_| {
+        source
+            .read(|s| {
+                if calls.fetch_add(1, SeqCst) == 1 {
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                source.write(|w| w.execute("INSERT INTO tags DEFAULT VALUES", []))
+                            })
+                            .join()
+                            .unwrap()
+                    })?;
+                    return s.query("SELECT NULL", [], |r| r.get(0));
+                }
+                s.query("SELECT title FROM books", [], |r| r.get(0))
+            })
+            .map_err(|e| e.to_string())
+    });
+    store.connect(db.bus());
+    let view = store.observe("".into(), 0, false);
+    assert!(store.run_one());
+    let revision = view.snapshot(None).unwrap().revision;
+    store.refresh();
+    assert!(store.run_one() && !store.run_one());
+    let failed = view.snapshot(None).unwrap();
+    assert!(failed.error.is_some());
+    assert_eq!(failed.revision, revision);
+    db.write(|w| w.execute("INSERT INTO books(title) VALUES('Rust')", []))?;
+    assert!(store.run_one() && !store.run_one());
+    let frame = view.snapshot(revision).unwrap();
+    assert!(frame.error.is_none());
+    assert!(matches!(frame.payload, OverviewPayload::Updated{value} if value == ["Rust"]));
     Ok(())
 }
 
