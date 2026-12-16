@@ -4,6 +4,7 @@ edition = "2024"
 version = "0.1.0"
 description = "Generate Swift and Kotlin query models from UniFFI library metadata"
 repository = "https://github.com/toqoz/whit"
+license.workspace = true
 publish = false
 
 [dependencies]

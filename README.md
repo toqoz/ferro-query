@@ -273,3 +273,9 @@ This checks migration history, runs the upgrade example, and checks formatting, 
 - Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
 
 Run `cargo bench -p whit-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.
+
+## License
+
+Whit is available under either the [MIT License](https://github.com/toqoz/whit/blob/main/LICENSE-MIT)
+or the [Apache License, Version 2.0](https://github.com/toqoz/whit/blob/main/LICENSE-APACHE), at your option.
+Third-party dependencies retain their own licenses.

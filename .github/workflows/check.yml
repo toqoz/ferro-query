@@ -40,7 +40,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.14.3"
-      - run: gradle -p adapters build
+      - run: gradle -p adapters build generatePomFileForJvmPublication
+      - name: Verify adapter licenses
+        run: |
+          for jar in adapters/build/libs/*.jar; do
+            for license in LICENSE-MIT LICENSE-APACHE; do
+              unzip -p "$jar" "META-INF/$license" | cmp - "$license"
+            done
+          done
+          pom=adapters/build/publications/jvm/pom-default.xml
+          grep -F '<name>MIT</name>' "$pom"
+          grep -F '<name>Apache-2.0</name>' "$pom"
   swift:
     runs-on: macos-latest
     timeout-minutes: 20

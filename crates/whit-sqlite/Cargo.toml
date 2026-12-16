@@ -3,6 +3,7 @@ name = "whit-sqlite"
 version = "0.1.0"
 description = "SQLite snapshots, migrations and transaction-scoped change tracking for Rust apps"
 edition = "2024"
+license.workspace = true
 publish = false
 repository = "https://github.com/toqoz/whit"
 

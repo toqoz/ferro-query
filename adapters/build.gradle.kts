@@ -18,6 +18,9 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
     withSourcesJar()
 }
+tasks.withType<Jar>().configureEach {
+    metaInf { from("../LICENSE-MIT", "../LICENSE-APACHE") }
+}
 dependencies {
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2")
     compileOnly("androidx.lifecycle:lifecycle-common-jvm:2.9.2") { isTransitive = false }
@@ -33,6 +36,17 @@ publishing {
     publications {
         create<MavenPublication>("jvm") {
             from(components["java"])
+            pom {
+                licenses {
+                    listOf("MIT", "Apache-2.0").forEach { id ->
+                        license {
+                            name.set(id)
+                            url.set("https://spdx.org/licenses/$id.html")
+                            comments.set("MIT OR Apache-2.0, at your option.")
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ edition = "2024"
 description = "Generate typed UniFFI query handles from synchronous Rust functions"
 readme = "../../README.md"
 repository = "https://github.com/toqoz/whit"
+license.workspace = true
 publish = false
 
 [lib]
