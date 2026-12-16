@@ -13,7 +13,7 @@ cargo run --locked -p ferro-query-sqlite --example library
 ```rust,ignore
 #[query(BookTitles)]
 fn titles(db: &ReactiveDb, prefix: String) -> Result<Vec<String>, String> {
-    db.observe::<BookTitlesStore, _>(|r| {
+    db.read(|r| {
         r.query("SELECT title FROM books WHERE instr(title, ?1) = 1 ORDER BY title LIMIT 50",
                 [prefix], |row| row.get(0))
     }).map_err(|e| e.to_string())
@@ -21,7 +21,7 @@ fn titles(db: &ReactiveDb, prefix: String) -> Result<Vec<String>, String> {
 
 #[command(notify = external)]
 fn add_book(db: &ReactiveDb, title: String) -> Result<(), String> {
-    db.database().write(|tx| {
+    db.write(|tx| {
         tx.execute("INSERT INTO books(title) VALUES (?)", [title])?;
         Ok(())
     }).map_err(|e| e.to_string())
@@ -30,13 +30,21 @@ fn add_book(db: &ReactiveDb, title: String) -> Result<(), String> {
 
 Create an Arc around `ReactiveDb::new(database, Tables::default())`. Construct the store with `BookTitlesStore::new(4, db.clone())` and call `store.connect(db.bus())` before observing. Construct the command with `AddBookCommand::new(db.bus(), db.clone())`. The optional borrowed context on query functions is injected in Rust. Only the owned key and results cross UniFFI.
 
-Without a reads declaration, a store listens for its own type. Use that same generated type in `observe`. The adapter accumulates a union of tables for all keys of that type over the session lifetime. A commit racing dependency discovery conservatively invalidates the active reader. A failed discovery leaves that marker eligible on every subsequent commit. The memory cost depends on distinct tables and reader types, not on the number of search strings.
+Generated queries and pagers supply the store identity during each synchronous read. Use `db.read` even inside shared helpers. This works with `with_reader`, with or without a `reads` declaration. A missing connection or a connection to another session returns an error. Use `connect` for the store itself. A standalone `listen` registration only receives notifications.
+
+Outside a generated reader, `db.read` is an ordinary snapshot. Use `db.observe::<Marker, _>` for manual subscriptions. Inside a generated reader the store identity takes precedence over that marker. Existing `db.database().read(...)` calls follow the same rules. The accessor now returns `&ReactiveDb`, so helpers expecting a raw `&Database` should accept `&ReactiveDb` or take a `&Session` inside the read.
+
+The adapter retains the union of tables across keys of each store type. During discovery each active read remembers distinct tables written since it started. Overlapping writes trigger a refresh once the tables are known. Notifications already sent to that store cover earlier reads. A mapper error keeps known dependencies. If discovery failed before any table was identified, one subsequent commit wakes the store to retry.
+
+The worker installs `ferro_query::changes::ReadScope` only for the duration of the synchronous call. When moving SQL to a different thread, capture `ReadScope::current()` on the worker and call `scope.run(|| ...)` on the destination thread. Join the work before returning. A spawned task does not inherit the scope automatically.
+
+Generated `read` and `read_checked` calls use the job's cancellation flag. Losing the last observer or discarding the store signals SQLite during pool waits and SQL execution. Arbitrary row mapping code must return on its own. An explicit `read_cancellable` uses the supplied token.
 
 An empty table map is for dynamically tracked readers. Writes through the managed database publish after commit, including background sync writes. Use `notify = external` on these commands so the command layer does not publish a second batch. Keep each atomic command in one write closure. The source of truth is the actual transaction outcome.
 
 ## Check declarations
 
-For static dependencies, explicitly map every physical table to a collection marker.
+For static dependencies, map each table to a collection marker. For FTS5, map the virtual table. See [tracking limitations](../ferro-sqlite#tracking-contract) for external content.
 
 ```rust,ignore
 let tables = Tables::default().bind::<Books>("books").bind::<Tags>("tags");

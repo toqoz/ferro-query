@@ -82,16 +82,10 @@ impl Parse for Args {
 }
 
 pub fn registration(reads: &[Type], item: Option<&Path>) -> TokenStream {
-    let derived = [syn::parse_quote!(Self)];
-    let reads = if reads.is_empty() {
-        &derived[..]
-    } else {
-        reads
-    };
     let invalidate = if let Some(item) = item {
         let collection = &reads[0];
         quote!(store.inner.lock().unwrap().invalidate(
-            |key| batch.affects::<#collection>(&#item(key)), ::std::time::Instant::now()
+            |key| batch.includes_type(::std::any::TypeId::of::<Self>()) || batch.affects::<#collection>(&#item(key)), ::std::time::Instant::now()
         );)
     } else {
         quote!(let _ = batch; store.refresh();)
@@ -116,7 +110,7 @@ pub fn registration(reads: &[Type], item: Option<&Path>) -> TokenStream {
         pub fn listen(self: &::std::sync::Arc<Self>, bus:&::ferro_query::changes::ChangeBus,
             wake:impl Fn()+Send+Sync+'static)->::ferro_query::changes::Registration {
             let store = ::std::sync::Arc::downgrade(self);
-            bus.listen_batch(&[ #(::std::any::TypeId::of::<#reads>()),* ],move |batch| {
+            bus.listen_batch(&[::std::any::TypeId::of::<Self>(), #(::std::any::TypeId::of::<#reads>()),* ],move |batch| {
                 if let Some(store)=store.upgrade() {
                     #invalidate
                     wake();

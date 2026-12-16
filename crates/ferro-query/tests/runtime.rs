@@ -1,6 +1,6 @@
 use ferro_query::{Options, Phase, Scope, Store};
 use std::{
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Acquire},
     time::{Duration, Instant},
 };
 
@@ -60,6 +60,47 @@ fn an_old_key_can_still_have_live_demand() {
     s.complete(first, Ok(1));
     assert_eq!(s.snapshot(a, now).unwrap().value.as_deref(), Some(&2));
     assert_eq!(s.snapshot(b, now).unwrap().value.as_deref(), Some(&1));
+}
+
+#[test]
+fn only_losing_the_last_observer_cancels_a_shared_job() {
+    let now = Instant::now();
+    let mut s = Search::new(0);
+    let a = s.observe("a", Options::default(), now);
+    let b = s.observe("a", Options::default(), now);
+    let job = s.take_ready(now).unwrap();
+    let stop = job.cancellation();
+    s.switch(a, "b", now);
+    assert!(!stop.load(Acquire));
+    s.unsubscribe(b);
+    assert!(stop.load(Acquire));
+
+    // The key is live again before the cancelled worker has returned.
+    s.switch(a, "a", now);
+    assert!(s.take_ready(now).is_none());
+    assert!(!s.complete(job, Err("interrupted")));
+    let snapshot = s.snapshot(a, now).unwrap();
+    assert_eq!(snapshot.phase, Phase::Queued);
+    assert!(snapshot.error.is_none());
+    let retry = s.take_ready(now).unwrap();
+    assert_eq!(*retry.key(), "a");
+    assert!(!retry.cancellation().load(Acquire));
+    assert!(s.complete(retry, Ok(42)));
+    assert!(s.take_ready(now).is_none());
+}
+
+#[test]
+fn switching_keys_signals_but_does_not_discard_a_successful_read() {
+    let now = Instant::now();
+    let mut s = Search::new(1);
+    let id = s.observe("a", Options::default(), now);
+    let job = s.take_ready(now).unwrap();
+    s.switch(id, "b", now);
+    assert!(job.cancellation().load(Acquire));
+    assert!(s.complete(job, Ok(1)));
+    s.switch(id, "a", now);
+    assert_eq!(s.snapshot(id, now).unwrap().value.as_deref(), Some(&1));
+    assert!(s.take_ready(now).is_none());
 }
 
 #[test]
@@ -378,10 +419,28 @@ fn prefetch_is_promoted_on_observation_and_inflight_reads_are_shared() {
     let running = store.take_ready(t).unwrap();
     assert_eq!(*running.key(), "a");
     let a = store.observe("a", Options::default(), t);
+    assert!(!store.cancel_prefetch(&"a"));
+    assert!(!running.cancellation().load(Acquire));
     assert!(store.take_ready(t).is_none());
     store.complete(running, Ok(1));
     assert_eq!(store.snapshot(a, t).unwrap().value.as_deref(), Some(&1));
     assert!(!store.prefetch("a", t));
+    assert!(store.next_deadline().is_none());
+}
+
+#[test]
+fn an_inflight_prefetch_has_independent_demand_until_cancelled() {
+    let t = Instant::now();
+    let mut store = Search::new(2);
+    assert!(store.prefetch("a", t));
+    let job = store.take_ready(t).unwrap();
+    let other = store.observe("b", Options::default(), t);
+    store.unsubscribe(other);
+    assert!(!job.cancellation().load(Acquire));
+    assert!(store.cancel_prefetch(&"a"));
+    assert!(!store.cancel_prefetch(&"a"));
+    assert!(job.cancellation().load(Acquire));
+    assert!(!store.complete(job, Err("interrupted")));
     assert!(store.next_deadline().is_none());
 }
 
@@ -434,6 +493,7 @@ fn continuous_writes_allow_progress_but_discard_fences_off_old_data() {
     for n in 1..=50 {
         let job = s.take_ready(now).unwrap();
         s.invalidate(|_| true, now + ms(80));
+        assert!(!job.cancellation().load(Acquire));
         now += ms(100);
         assert!(!s.complete_at(job, Ok(n), now));
         assert_eq!(s.last_read, Some(ms(100)));
@@ -443,6 +503,7 @@ fn continuous_writes_allow_progress_but_discard_fences_off_old_data() {
     }
     let late = s.take_ready(now).unwrap();
     s.discard(now);
+    assert!(late.cancellation().load(Acquire));
     assert!(!s.complete(late, Ok(51)));
     assert!(s.snapshot(id, now).unwrap().value.is_none());
 }

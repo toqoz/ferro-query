@@ -238,7 +238,7 @@ fn racing_registration_cannot_miss_a_commit() -> Result<()> {
                 .unwrap()
         })?;
         assert_eq!(old, 0);
-        assert_eq!(count.load(SeqCst), 1);
+        assert_eq!(count.load(SeqCst), 0);
         Ok(())
     })?;
     db.database()
@@ -318,7 +318,7 @@ fn book_pages(
     request: Request<String, i64>,
 ) -> std::result::Result<ferro_query::window::Window<i64>, String> {
     let key = request.anchor.unwrap_or(i64::MIN);
-    db.observe::<BookPagesStore, _>(|session| {
+    db.read(|session| {
         window(
             session,
             &request,
@@ -371,5 +371,267 @@ fn generated_pager_reuses_an_unchanged_range_and_rebases_after_deletion() -> Res
     assert!(store.run_one());
     let next = view.snapshot(Some(rev)).unwrap().updated.unwrap();
     assert_eq!(next.items[next.anchor_index.unwrap() as usize], row + 1);
+    Ok(())
+}
+
+#[test]
+fn unrelated_commits_do_not_restart_a_read_or_permanently_follow_an_error() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir.path().join("db"))?);
+    let source = db.clone();
+    let store = OverviewStore::with_reader(1, move |_| {
+        source
+            .observe::<OverviewStore, _>(|r| {
+                let values = r.query("SELECT title FROM books", [], |row| row.get(0))?;
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            for _ in 0..50 {
+                                source.database().write(|w| {
+                                    w.execute("INSERT INTO tags(label) VALUES('x')", [])
+                                })?;
+                            }
+                            Ok::<_, Error>(())
+                        })
+                        .join()
+                        .unwrap()
+                })?;
+                Ok(values)
+            })
+            .map_err(|e| e.to_string())
+    });
+    store.connect(db.bus());
+    let _view = store.observe("".into(), 0, false);
+    assert!(store.run_one());
+    assert!(
+        !store.run_one(),
+        "unrelated commits restarted a successful query"
+    );
+    let failed = db
+        .observe::<OverviewStore, _>(|r| r.one("SELECT 'invalid'", [], |row| row.get::<_, i64>(0)));
+    assert!(failed.is_err());
+    for i in 0..5 {
+        db.database()
+            .write(|w| w.execute("INSERT INTO tags(label) VALUES('x')", []))?;
+        assert_eq!(store.run_one(), i == 0, "unknown dependency at commit {i}");
+    }
+    Ok(())
+}
+
+#[ferro_query_uniffi::query(Direct, reads=[Books])]
+fn direct(db: &ReactiveDb, _key: String) -> std::result::Result<i64, String> {
+    db.database()
+        .read(|s| s.one("SELECT count(*) FROM books", [], |r| r.get(0)))
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn generated_stores_track_direct_reads_and_override_a_wrong_marker() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(ReactiveDb::new(
+        Database::open(dir.path().join("db"), Config::default(), &[SQL])?,
+        Tables::default(),
+    ));
+    let store = DirectStore::new(1, db.clone());
+    store.connect(db.bus());
+    let view = store.observe("".into(), 0, false);
+    let source = db.clone();
+    let wrong = OverviewStore::with_reader(1, move |_| {
+        source
+            .observe::<LabelsStore, _>(|s| s.query("SELECT title FROM books", [], |r| r.get(0)))
+            .map_err(|e| e.to_string())
+    });
+    wrong.connect(db.bus());
+    let wrong_view = wrong.observe("".into(), 0, false);
+    assert!(store.run_one() && wrong.run_one());
+    db.database()
+        .write(|w| w.execute("INSERT INTO books(title) VALUES('Rust')", []))?;
+    assert!(store.run_one() && !store.run_one());
+    assert!(wrong.run_one() && !wrong.run_one());
+    assert!(matches!(
+        view.snapshot(None).unwrap().payload,
+        DirectPayload::Updated { value: 1 }
+    ));
+    assert!(
+        matches!(wrong_view.snapshot(None).unwrap().payload,OverviewPayload::Updated{value} if value == ["Rust"])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_commit_that_races_discovery_refreshes_the_generated_store_once() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir.path().join("db"))?);
+    let source = db.clone();
+    let store = DirectStore::with_reader(1, move |_| {
+        source
+            .read(|r| {
+                let n: i64 = r.one("SELECT count(*) FROM tags", [], |row| row.get(0))?;
+                if n == 0 {
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            for _ in 0..3 {
+                                source.write(|w| {
+                                    w.execute("INSERT INTO tags(label) VALUES('red')", [])
+                                })?;
+                            }
+                            Ok::<_, Error>(())
+                        })
+                        .join()
+                        .unwrap()
+                    })?;
+                }
+                Ok(n)
+            })
+            .map_err(|e| e.to_string())
+    });
+    store.connect(db.bus());
+    let view = store.observe("".into(), 0, false);
+    assert!(store.run_one());
+    assert!(matches!(
+        view.snapshot(None).unwrap().payload,
+        DirectPayload::Updated { value: 0 }
+    ));
+    assert!(store.run_one() && !store.run_one());
+    assert!(matches!(
+        view.snapshot(None).unwrap().payload,
+        DirectPayload::Updated { value: 3 }
+    ));
+    Ok(())
+}
+
+#[test]
+fn overlapping_discovery_tracks_each_snapshot_separately() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("db"))?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = count.clone();
+    let _sub = db.bus().listen(&[TypeId::of::<Shelf>()], move || {
+        c.fetch_add(1, SeqCst);
+    });
+    db.observe::<Shelf, _>(|r| {
+        let n: i64 = r.one("SELECT count(*) FROM books", [], |row| row.get(0))?;
+        assert_eq!(n, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                db.write(|w| w.execute("INSERT INTO tags(label) VALUES('red')", []))?;
+                db.observe::<Shelf, _>(|other| {
+                    let n: i64 = other.one("SELECT count(*) FROM tags", [], |row| row.get(0))?;
+                    assert_eq!(n, 1);
+                    Ok(())
+                })
+            })
+            .join()
+            .unwrap()
+        })?;
+        Ok(())
+    })?;
+    assert_eq!(count.load(SeqCst), 0);
+    db.write(|w| w.execute("INSERT INTO tags(label) VALUES('green')", []))?;
+    db.write(|w| w.execute("INSERT INTO books(title) VALUES('One')", []))?;
+    assert_eq!(count.load(SeqCst), 2);
+    Ok(())
+}
+
+#[test]
+fn a_disconnected_or_wrong_session_fails_and_scope_is_restored() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir.path().join("db"))?);
+    let other = open(&dir.path().join("other"))?;
+    let store = DirectStore::new(1, db.clone());
+    let view = store.observe("".into(), 0, false);
+    for bus in [None, Some(other.bus())] {
+        if let Some(bus) = bus {
+            store.connect(bus);
+            store.refresh();
+        }
+        assert!(store.run_one());
+        assert!(
+            view.snapshot(None)
+                .unwrap()
+                .error
+                .unwrap()
+                .contains("connect")
+        );
+        db.read(|_| Ok(()))?;
+    }
+    store.connect(db.bus());
+    store.refresh();
+    assert!(store.run_one());
+    assert!(matches!(
+        view.snapshot(None).unwrap().payload,
+        DirectPayload::Updated { value: 0 }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_key_change_interrupts_sql_on_the_generated_worker_and_releases_the_reader() -> Result<()> {
+    use std::sync::Barrier;
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir.path().join("db"))?);
+    let start = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let store = DirectStore::with_reader(1, {
+        let (start, resume, cancelled, db) =
+            (start.clone(), resume.clone(), cancelled.clone(), db.clone());
+        move |key| {
+            let result = db.read(|r| {
+                if key == "old" {
+                    start.wait();
+                    resume.wait();
+                    r.one("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000) SELECT max(x) FROM n",[], |row|row.get(0))
+                } else {
+                    r.one("SELECT 7",[],|row|row.get(0))
+                }
+            });
+            if matches!(result, Err(Error::Cancelled)) {
+                cancelled.fetch_add(1, SeqCst);
+            }
+            result.map_err(|e| e.to_string())
+        }
+    });
+    store.connect(db.bus());
+    let view = store.observe("old".into(), 0, false);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| store.run_one());
+        start.wait();
+        view.set_key("new".into());
+        resume.wait();
+        assert!(job.join().unwrap());
+    });
+    assert_eq!(cancelled.load(SeqCst), 1);
+    assert!(store.run_one() && !store.run_one());
+    let frame = view.snapshot(None).unwrap();
+    assert!(frame.error.is_none());
+    assert!(matches!(frame.payload, DirectPayload::Updated { value: 7 }));
+    Ok(())
+}
+
+#[test]
+fn failed_mapping_keeps_known_tables_and_a_later_change_recovers() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir.path().join("db"))?);
+    db.write(|w| w.execute("INSERT INTO books(title) VALUES(NULL)", []))?;
+    let source = db.clone();
+    let store = OverviewStore::with_reader(1, move |_| {
+        source
+            .read(|s| s.query("SELECT title FROM books", [], |row| row.get(0)))
+            .map_err(|e| e.to_string())
+    });
+    store.connect(db.bus());
+    let view = store.observe("".into(), 0, false);
+    assert!(store.run_one());
+    assert!(view.snapshot(None).unwrap().error.is_some());
+    for _ in 0..5 {
+        db.write(|w| w.execute("INSERT INTO tags(label) VALUES('a')", []))?;
+        assert!(!store.run_one());
+    }
+    db.write(|w| w.execute("UPDATE books SET title='fixed'", []))?;
+    assert!(store.run_one() && !store.run_one());
+    let frame = view.snapshot(None).unwrap();
+    assert!(frame.error.is_none());
+    assert!(matches!(frame.payload,OverviewPayload::Updated{value} if value == ["fixed"]));
     Ok(())
 }

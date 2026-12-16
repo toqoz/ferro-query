@@ -192,7 +192,9 @@ A store owns one cache for one result type and one account. Create a fresh store
 
 Call `store.prefetch(key, now)` when a user is likely to open a view. Attaching an observer promotes a queued read to ordinary visible demand. If a worker has already started the read, the observer shares that job. If the read finished, the observer gets the cached value immediately.
 
-Speculation runs after missing results and visible refreshes. The idle limit independently bounds the prefetch queue and idle cache. New speculative requests displace the oldest queued requests when full. Use `cancel_prefetch(&key)` to withdraw a queued hint. In-flight reads are never preempted.
+Speculation runs after missing results and visible refreshes. The idle limit independently bounds the prefetch queue and idle cache. New speculative requests displace the oldest queued requests when full. Use `cancel_prefetch(&key)` to withdraw a queued hint or signal an in-flight speculative reader. Attaching an observer protects the job from speculative cancellation.
+
+Workers can poll `job.cancellation()` with Acquire ordering. The flag is set when the last observer switches away or unsubscribes, or the store discards its data. Invalidation alone leaves the read running. The SQLite adapter passes this flag to its reader pool and SQLite progress handler. Always return the job. A cancelled error leaves the key eligible for renewed demand and a successful result can still populate the cache unless fenced by discard.
 
 ## Drive the store
 

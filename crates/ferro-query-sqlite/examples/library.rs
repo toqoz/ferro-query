@@ -8,7 +8,7 @@ uniffi::setup_scaffolding!();
 
 #[query(BookTitles)]
 fn titles(db: &ReactiveDb, prefix: String) -> Result<Vec<String>, String> {
-    db.observe::<BookTitlesStore, _>(|r| {
+    db.read(|r| {
         r.query(
             "SELECT title FROM books WHERE instr(title, ?1) = 1 ORDER BY title LIMIT 50",
             [prefix],
@@ -20,12 +20,11 @@ fn titles(db: &ReactiveDb, prefix: String) -> Result<Vec<String>, String> {
 
 #[command(notify = external)]
 fn add_book(db: &ReactiveDb, title: String) -> Result<(), String> {
-    db.database()
-        .write(|tx| {
-            tx.execute("INSERT INTO books(title) VALUES (?)", [title])?;
-            Ok(())
-        })
-        .map_err(|e| e.to_string())
+    db.write(|tx| {
+        tx.execute("INSERT INTO books(title) VALUES (?)", [title])?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn main() -> ferro_sqlite::Result<()> {

@@ -15,7 +15,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -56,11 +56,19 @@ pub struct Job<K> {
     started: Instant,
     key: K,
     generation: u64,
+    cancellation: Arc<AtomicBool>,
 }
 
 impl<K> Job<K> {
     pub fn key(&self) -> &K {
         &self.key
+    }
+
+    /// The store sets this flag when demand disappears or data is discarded.
+    /// A worker may poll it with Acquire ordering. Always complete the job,
+    /// including when the underlying operation stops early with an error.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancellation.clone()
     }
 }
 
@@ -98,7 +106,7 @@ struct Entry<V, E> {
     data: Option<Data<V>>,
     error: Option<Arc<E>>,
     generation: u64,
-    running: bool,
+    running: Option<Arc<AtomicBool>>,
     panicked: bool,
     barrier: u64,
     stale: bool,
@@ -111,7 +119,7 @@ impl<V, E> Entry<V, E> {
             data: None,
             error: None,
             generation: 0,
-            running: false,
+            running: None,
             panicked: false,
             barrier: 0,
             stale: true,
@@ -158,7 +166,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             || self
                 .entries
                 .get(&key)
-                .is_some_and(|e| e.running || !e.stale)
+                .is_some_and(|e| e.running.is_some() || !e.stale)
             || self.watches.values().any(|w| w.key == key)
             || self.speculative.iter().any(|(k, _)| *k == key)
         {
@@ -171,8 +179,20 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         true
     }
 
-    /// Cancel queued speculation. Visible demand and running jobs are unaffected.
+    /// Remove a queued hint or signal an in-flight speculative read.
+    /// Once an observer attaches, the work belongs to visible demand.
     pub fn cancel_prefetch(&mut self, key: &K) -> bool {
+        self.remove_hint(key) || self.cancel_if_unobserved(key)
+    }
+
+    fn cancel_if_unobserved(&self, key: &K) -> bool {
+        let Some(flag) = self.entries.get(key).and_then(|e| e.running.as_ref()) else {
+            return false;
+        };
+        !self.watches.values().any(|w| &w.key == key) && !flag.swap(true, Ordering::Release)
+    }
+
+    fn remove_hint(&mut self, key: &K) -> bool {
         let Some(index) = self.speculative.iter().position(|(k, _)| k == key) else {
             return false;
         };
@@ -181,7 +201,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     }
 
     fn attach(&mut self, key: &K) -> &Entry<V, E> {
-        self.cancel_prefetch(key);
+        self.remove_hint(key);
         let entry = self.entries.entry(key.clone()).or_insert_with(Entry::new);
         entry.last_used = unique_id();
         entry
@@ -222,21 +242,25 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         };
         let entry = self.attach(&key);
         let cached = entry.data.is_some();
-        let due = if cached || entry.running || entry.error.is_some() {
+        let due = if cached || entry.running.is_some() || entry.error.is_some() {
             now
         } else {
             now.checked_add(options.debounce).unwrap_or(now)
         };
-        self.watches.insert(
-            id,
-            Watch {
-                key,
-                options,
-                previous: if cached { None } else { previous },
-                due,
-                dirty: true,
-            },
-        );
+        let old = self
+            .watches
+            .insert(
+                id,
+                Watch {
+                    key,
+                    options,
+                    previous: if cached { None } else { previous },
+                    due,
+                    dirty: true,
+                },
+            )
+            .unwrap();
+        self.cancel_if_unobserved(&old.key);
         self.prune();
         true
     }
@@ -247,8 +271,10 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     }
 
     pub fn unsubscribe(&mut self, id: Observer) {
-        self.watches.remove(&id);
-        self.prune();
+        if let Some(old) = self.watches.remove(&id) {
+            self.cancel_if_unobserved(&old.key);
+            self.prune();
+        }
     }
 
     fn prune(&mut self) {
@@ -256,7 +282,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let active: HashSet<_> = self.watches.values().map(|w| &w.key).collect();
         let mut idle = Vec::new();
         self.entries.retain(|key, entry| {
-            if entry.running || active.contains(key) {
+            if entry.running.is_some() || active.contains(key) {
                 return true;
             }
             if entry.data.is_none() || self.idle_limit == 0 {
@@ -269,8 +295,9 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         if idle.len() > self.idle_limit {
             let excess = idle.len() - self.idle_limit;
             let cutoff = *idle.select_nth_unstable(excess).1;
-            self.entries
-                .retain(|key, e| e.running || e.last_used >= cutoff || active.contains(key));
+            self.entries.retain(|key, e| {
+                e.running.is_some() || e.last_used >= cutoff || active.contains(key)
+            });
         }
     }
 
@@ -316,6 +343,9 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         self.invalidate(|_| true, now);
         self.speculative.clear();
         for e in self.entries.values_mut() {
+            if let Some(flag) = &e.running {
+                flag.store(true, Ordering::Release);
+            }
             e.barrier = e.generation;
             e.data = None;
             e.error = None;
@@ -335,7 +365,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     fn pending(&self) -> impl Iterator<Item = &Watch<K, V>> {
         self.watches.values().filter(|w| {
             let e = &self.entries[&w.key];
-            e.stale && !e.running
+            e.stale && e.running.is_none()
         })
     }
 
@@ -401,7 +431,8 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             }
         };
         let e = self.entries.get_mut(&key).unwrap();
-        e.running = true;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        e.running = Some(cancellation.clone());
         e.panicked = false;
         for w in self.watches.values_mut().filter(|w| w.key == key) {
             w.dirty = true;
@@ -411,11 +442,12 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             started: now,
             key,
             generation: e.generation,
+            cancellation,
         })
     }
 
-    /// Return false if invalidation overtook this request. A new job becomes
-    /// eligible only if there is still demand for its key.
+    /// Return false if invalidation overtook this request or a cancelled read
+    /// failed. A new job becomes eligible only if there is demand for its key.
     pub fn complete(&mut self, job: Job<K>, result: Result<V, E>) -> bool {
         self.complete_at(job, result, Instant::now())
     }
@@ -433,8 +465,12 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         assert_eq!(self.owner, job.owner, "job returned to a different store");
         self.last_read = Some(now.saturating_duration_since(job.started));
         let e = self.entries.get_mut(&job.key).unwrap();
-        e.running = false;
-        let current = e.generation == job.generation;
+        e.running = None;
+        // An operation that ignored the signal can still populate the cache.
+        // Never expose its cancellation error to a returning observer.
+        let cancelled_error =
+            result.as_ref().is_some_and(Result::is_err) && job.cancellation.load(Ordering::Acquire);
+        let current = e.generation == job.generation && !cancelled_error;
         // One read per key is in flight. A soft invalidation can race every
         // read indefinitely. Publish a successful sample and keep demand live.
         let sample = job.generation >= e.barrier
@@ -478,7 +514,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let w = self.watches.get(&id)?;
         let e = &self.entries[&w.key];
         let data = e.data.as_ref().or(w.previous.as_ref());
-        let phase = if e.running {
+        let phase = if e.running.is_some() {
             Phase::Fetching
         } else if !e.stale {
             Phase::Idle

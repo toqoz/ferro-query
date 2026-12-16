@@ -1,8 +1,8 @@
 //! Bind one SQLite database to one Ferro Query session.
 #![forbid(unsafe_code)]
 
-use ferro_query::changes::{ChangeBus, Changes, Reads, Writes};
-use ferro_sqlite::{Access, Database, Error, Result, Session};
+use ferro_query::changes::{ChangeBus, Changes, ReadScope, Reads, Writes};
+use ferro_sqlite::{Access, Cancellation, Checkpoint, Database, Error, Metrics, Result, Session};
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
@@ -44,26 +44,67 @@ impl Tables {
 
 #[derive(Default)]
 struct Dependency {
-    active: usize,
     tables: HashSet<String>,
     unknown: bool,
+    next: u64,
+    // Each snapshot can start at a different commit. Keep only distinct
+    // writes since its registration, never a log of individual transactions.
+    pending: HashMap<u64, HashSet<String>>,
 }
 type Dependencies = Mutex<HashMap<TypeId, Dependency>>;
 
 struct Reading<'a> {
-    dependencies: &'a Dependencies,
+    db: &'a ReactiveDb,
     id: TypeId,
+    ticket: u64,
     observed: Option<Access>,
 }
+
+impl<'a> Reading<'a> {
+    fn start(db: &'a ReactiveDb, id: TypeId) -> Self {
+        let mut deps = db.dependencies.lock().unwrap();
+        let entry = deps.entry(id).or_default();
+        entry.next += 1;
+        entry.pending.insert(entry.next, HashSet::new());
+        Self {
+            db,
+            id,
+            ticket: entry.next,
+            observed: None,
+        }
+    }
+}
+
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
-        let mut all = self.dependencies.lock().unwrap();
+        let mut all = self.db.dependencies.lock().unwrap();
         let entry = all.get_mut(&self.id).unwrap();
-        entry.active -= 1;
-        if let Some(access) = self.observed.take() {
+        // A batch that already invalidated this store covers every earlier
+        // ticket. Still learn its tables for subsequent reads.
+        let pending = entry.pending.remove(&self.ticket);
+        let retry = if let Some(access) = self.observed.take() {
+            let overlap = pending.is_some_and(|w| access.reads.iter().any(|t| w.contains(t)));
             entry.tables.extend(access.reads);
+            overlap
+        } else if let Some(writes) = pending {
+            // Failed discovery needs at most one conservative wake. Do not
+            // fire callbacks while unwinding a user panic.
+            if writes.is_empty() || std::thread::panicking() {
+                entry.unknown = true;
+                false
+            } else {
+                true
+            }
         } else {
-            entry.unknown = true;
+            false
+        };
+        if retry {
+            entry.pending.clear();
+            entry.unknown = false;
+            drop(all);
+            let mut batch = Changes::default();
+            batch.mark_type(self.id);
+            self.db.bus.publish(batch);
         }
     }
 }
@@ -91,19 +132,25 @@ impl ReactiveDb {
                         batch.mark_type(*id);
                     }
                 } else if !map.0.is_empty() {
-                    // Unknown trigger targets and virtual-table shadow writes
+                    // Unknown trigger targets and unmapped writes
                     // must not silently miss a statically declared reader.
                     batch.mark_all();
                 }
             }
             {
-                let all = tracked.lock().unwrap();
-                for (id, dep) in all.iter() {
+                let mut all = tracked.lock().unwrap();
+                for (id, dep) in all.iter_mut() {
                     if dep.unknown
-                        || dep.active > 0
+                        || batch.includes_type(*id)
                         || access.writes.iter().any(|table| dep.tables.contains(table))
                     {
+                        dep.unknown = false;
+                        dep.pending.clear();
                         batch.mark_type(*id);
+                    } else {
+                        for pending in dep.pending.values_mut() {
+                            pending.extend(access.writes.iter().cloned());
+                        }
                     }
                 }
             }
@@ -119,8 +166,21 @@ impl ReactiveDb {
     pub fn bus(&self) -> &ChangeBus {
         &self.bus
     }
-    pub fn database(&self) -> &Database {
-        &self.db
+    /// Keep existing database().read() calls inside the tracked boundary.
+    pub fn database(&self) -> &Self {
+        self
+    }
+    pub fn write<T>(&self, write: impl FnOnce(&mut Session<'_>) -> Result<T>) -> Result<T> {
+        self.db.write(write)
+    }
+    pub fn readers(&self) -> usize {
+        self.db.readers()
+    }
+    pub fn metrics(&self) -> Metrics {
+        self.db.metrics()
+    }
+    pub fn checkpoint(&self) -> Result<Checkpoint> {
+        self.db.checkpoint()
     }
 
     /// Call after an external writer has committed, including another process.
@@ -130,43 +190,100 @@ impl ReactiveDb {
         self.bus.publish(batch);
     }
 
-    /// Accumulate the union of read tables across keys of one logical collection.
-    /// Register before the read transaction starts so a racing commit wakes it.
+    fn scope(&self) -> Result<Option<ReadScope>> {
+        let scope = ReadScope::current();
+        if scope.as_ref().is_some_and(|s| !s.connected_to(&self.bus)) {
+            return Err(Error::Invalid(
+                "connect the store to this database's bus before reading",
+            ));
+        }
+        Ok(scope)
+    }
+
+    /// Generated stores supply identity and cancellation for the duration of
+    /// the synchronous reader. Outside a store this is an ordinary snapshot.
+    pub fn read<T>(&self, read: impl FnOnce(&Session<'_>) -> Result<T>) -> Result<T> {
+        let Some(scope) = self.scope()? else {
+            return self.db.read(read);
+        };
+        self.tracked(
+            scope.store,
+            Some(&Cancellation::from_flag(scope.cancellation)),
+            read,
+        )
+    }
+
+    pub fn read_cancellable<T>(
+        &self,
+        stop: &Cancellation,
+        read: impl FnOnce(&Session<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(scope) = self.scope()? else {
+            return self.db.read_cancellable(stop, read);
+        };
+        self.tracked(scope.store, Some(stop), read)
+    }
+
+    /// Select a marker for a manual observer. A generated reader always
+    /// registers its own store, even when a helper supplies another marker.
     pub fn observe<C: 'static, T>(
         &self,
         read: impl FnOnce(&Session<'_>) -> Result<T>,
     ) -> Result<T> {
-        let id = TypeId::of::<C>();
-        self.dependencies
-            .lock()
-            .unwrap()
-            .entry(id)
-            .or_default()
-            .active += 1;
-        let mut guard = Reading {
-            dependencies: &self.dependencies,
-            id,
-            observed: None,
+        if ReadScope::current().is_some() {
+            return self.read(read);
+        }
+        self.tracked(TypeId::of::<C>(), None, read)
+    }
+
+    fn tracked<T>(
+        &self,
+        id: TypeId,
+        stop: Option<&Cancellation>,
+        read: impl FnOnce(&Session<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = Reading::start(self, id);
+        let run = |session: &Session<'_>| {
+            let result = read(session);
+            let access = session.access();
+            // A mapper can fail after preparation revealed its source tables.
+            // Keep those dependencies so unrelated writes cannot starve it.
+            if result.is_ok() || !access.reads.is_empty() {
+                guard.observed = Some(access);
+            }
+            result
         };
-        let (value, access) = self.db.read(|session| {
-            let value = read(session)?;
-            Ok((value, session.access()))
-        })?;
-        guard.observed = Some(access);
-        Ok(value)
+        let result = match stop {
+            Some(stop) => self.db.read_cancellable(stop, run),
+            None => self.db.read(run),
+        };
+        if matches!(result, Err(Error::Cancelled)) {
+            guard.observed = Some(Access::default());
+        }
+        result
     }
 
     /// Validate a generated query's declared dependencies, including cached SQL.
-    pub fn read_checked<Q: Reads, T>(
+    pub fn read_checked<Q: Reads + 'static, T>(
         &self,
         read: impl FnOnce(&Session<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.db.read(|session| {
+        let run = |session: &Session<'_>| {
             let value = read(session)?;
             self.tables
                 .check(&session.access().reads, &Q::reads(), "read")?;
             Ok(value)
-        })
+        };
+        let Some(scope) = self.scope()? else {
+            return self.db.read(run);
+        };
+        if scope.store != TypeId::of::<Q>() {
+            return Err(Error::Invalid(
+                "checked read requires the current store type",
+            ));
+        }
+        self.db
+            .read_cancellable(&Cancellation::from_flag(scope.cancellation), run)
     }
 
     /// Validation precedes commit. A declaration error rolls the transaction back.

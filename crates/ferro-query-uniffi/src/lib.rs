@@ -188,7 +188,12 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                     return false;
                 };
                 // Do not hold the store lock across user code.
-                let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| (self.reader)(job.key().clone())));
+                let scope = ::ferro_query::changes::ReadScope::for_store::<Self>(
+                    self.connection.lock().unwrap().as_ref(), job.cancellation(),
+                );
+                let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(||
+                    scope.run(|| (self.reader)(job.key().clone()))
+                ));
                 let mut inner = self.inner.lock().unwrap();
                 match outcome {
                     Ok(result) => { inner.complete(job,result); }
