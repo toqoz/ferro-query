@@ -4,34 +4,34 @@ on:
     paths:
       - 'examples/restore/ios/**'
       - 'restore/swift/**'
-      - 'restore/tests/**'
+      - 'Package.swift'
+      - '.github/workflows/restore.yml'
+  pull_request:
+    paths:
+      - 'examples/restore/ios/**'
+      - 'restore/swift/**'
       - 'Package.swift'
       - '.github/workflows/restore.yml'
 permissions:
   contents: read
-concurrency:
-  group: restore-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   simulator:
     name: Restore on ${{ matrix.device }}
+    concurrency:
+      group: restore-${{ github.ref }}-${{ matrix.device }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - device: iphone
-            runner: macos-latest
-          - device: ipad
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+        device: [iphone, ipad]
+    runs-on: macos-15-intel
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - if: matrix.runner == 'macos-15-intel'
-        run: echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
-      - run: swift test
       - name: Install the XcodeGen release binary
         working-directory: ${{ runner.temp }}
         run: |

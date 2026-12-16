@@ -54,6 +54,37 @@ struct RestorationTests {
         #expect(restored.scope(for: split.id)["index", default: "fallback"] == "fallback")
     }
 
+    @Test func fieldsAreObservedIndividually() async {
+        await confirmation("Editing another field leaves the name alone", expectedCount: 0) { changes in
+            let fields = RestorationScope()
+            _ = withObservationTracking {
+                fields["name", default: ""]
+            } onChange: { changes() }
+            fields["preview", default: false] = true
+        }
+        await confirmation("Editing the name notifies its reader") { changes in
+            let fields = RestorationScope()
+            _ = withObservationTracking {
+                fields["name", default: ""]
+            } onChange: { changes() }
+            fields["name", default: ""] = "edited"
+        }
+    }
+
+    @Test func anExplicitNilSurvivesANonNilDefault() async throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let visit = Visit(product: 42)
+        let session = try await Session.open(at: file, initial: Navigation(path: [visit]))
+        let field = session.scope(for: visit.id)
+        let fallback: Int? = 42
+        #expect(field["value", default: fallback] == 42)
+        field["value", default: fallback] = nil
+        #expect(field["value", default: fallback] == nil)
+        await session.flush()
+        let resumed = try await Session.open(at: file, initial: Navigation())
+        #expect(resumed.scope(for: visit.id)["value", default: fallback] == nil)
+    }
+
     @Test func lateCallbacksCannotReopenADeletedVisit() async throws {
         defer { try? FileManager.default.removeItem(at: dir) }
         let first = Visit(product: 1), second = Visit(product: 2)
