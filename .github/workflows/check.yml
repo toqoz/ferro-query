@@ -13,6 +13,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check previously recorded migrations
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          steps=crates/whit-sqlite/examples/upgrade/migrations
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            previous=$(git ls-tree "$BASE" -- "$steps/mod.rs")
+            if [[ -n "$previous" ]]; then
+              python3 tools/migrations.py "$steps" --base "$BASE"
+            fi
+          fi
       - run: bash check.sh
   kotlin:
     runs-on: ubuntu-latest
