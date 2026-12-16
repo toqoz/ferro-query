@@ -56,6 +56,63 @@ class MigrationHistory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected version 2"):
             check(self.steps)
 
+    def test_misnamed_steps_are_not_silently_omitted(self):
+        (self.steps / "README.md").touch()
+        (self.steps / ".gitattributes").touch()
+        check(self.steps)
+        original = self.index.read_bytes()
+        for name in ("v003_year.SQL", "v003_isbn.sql.txt", "v003_fill.RS", "v003_fill"):
+            path = self.steps / name
+            path.touch()
+            for mode in (False, True):
+                with self.subTest(name=name, append=mode):
+                    with self.assertRaisesRegex(ValueError, "v003_"):
+                        check(self.steps, append=mode)
+                    self.assertEqual(original, self.index.read_bytes())
+            path.unlink()
+
+    def test_rustfmt_preserves_steps_and_index_across_editions(self):
+        # Imports change order in 2024. Lexical module order puts v10 before v1.
+        self.sql.unlink()
+        self.rust.unlink()
+        self.index.unlink()
+        for n in range(1, 11):
+            (self.steps / f"v{n}_step.rs").write_text(
+                "use whit_sqlite::{rusqlite::params, Result, Session};\n"
+            )
+        (self.steps / ("v11_" + "long_" * 16 + "name.sql")).touch()
+        check(self.steps, append=True)
+        (self.root / "lib.rs").write_text("mod migrations;\n")
+        for edition in ("2021", "2024"):
+            with self.subTest(edition=edition):
+                result = subprocess.run(
+                    ["rustfmt", "--edition", edition, "--check", "lib.rs"],
+                    cwd=self.root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                check(self.steps)
+
+    def test_upgrade_requires_the_exact_old_index_and_unchanged_steps(self):
+        current = self.index.read_text()
+        marker = "#[rustfmt::skip]\n"
+        self.index.write_text(current.replace(marker, "", 1))
+        with self.assertRaisesRegex(ValueError, "edited"):
+            check(self.steps, append=True)
+        legacy = current.replace(marker, "")
+        self.index.write_text(legacy)
+        with self.assertRaisesRegex(ValueError, "--append"):
+            check(self.steps)
+        self.assertEqual(self.index.read_text(), legacy)
+        source = self.rust.read_bytes()
+        self.rust.write_bytes(source + b" ")
+        with self.assertRaisesRegex(ValueError, "migration 2"):
+            check(self.steps, append=True)
+        self.assertEqual(self.index.read_text(), legacy)
+        self.rust.write_bytes(source)
+        check(self.steps, append=True)
+        self.assertEqual(self.index.read_text(), current)
+        self.assertEqual(self.rust.read_bytes(), source)
+
     def test_index_cannot_be_reordered_or_relocked_against_a_release(self):
         # Do not inherit the caller's working tree or index when run from a hook.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -68,6 +125,8 @@ class MigrationHistory(unittest.TestCase):
             return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
 
         git("init", "-q")
+        # A release made before the formatter attributes must remain usable as a base.
+        self.index.write_text(self.index.read_text().replace("#[rustfmt::skip]\n", ""))
         git("add", "migrations")
         base = git("write-tree")
         (self.steps / "v003_more.sql").write_text("SELECT 1;")

@@ -84,9 +84,13 @@ Keep each Rust step self-contained. Copy and freeze the transformation it needs 
 
 The optional [migration checker](https://github.com/toqoz/whit/blob/main/tools/migrations.py) uses the Python 3 standard library. The [upgrade example](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite/examples/upgrade) uses the same ordered list in CI and at runtime. Existing inline migrations work without this tool.
 
-1. Put each step in a dedicated directory, for example `src/migrations/v001_books.sql` or `src/migrations/v002_fill.rs`. Start at 1 with no gaps. A Rust file defines `pub fn migrate(tx: &mut whit_sqlite::Session<'_>) -> whit_sqlite::Result<()>`.
+1. Put each step in a dedicated directory, for example `src/migrations/v001_books.sql` or `src/migrations/v002_fill.rs`. Start at 1 with no gaps. Zero padding is optional. A name starting with `v`, digits and an underscore must end in exactly `.sql` or `.rs` in lowercase. A Rust file defines `pub fn migrate(tx: &mut whit_sqlite::Session<'_>) -> whit_sqlite::Result<()>`.
 2. Run `python3 tools/migrations.py src/migrations --append` and commit the files and generated `mod.rs`. Declare `mod migrations;` and pass `migrations::STEPS` to `Database::open_with`.
 3. Run `python3 tools/migrations.py src/migrations` in CI. Add `--base v1.0.0` with your last release tag or a trusted commit available locally to catch a rewritten index as well.
+
+Format new Rust steps before recording them. The generated module declarations and step list use `#[rustfmt::skip]` so `cargo fmt` preserves recorded files and numeric order across edition changes. Running `rustfmt` directly on a step can still change it.
+
+For an older index without these attributes, run `--append` once and commit the updated `mod.rs`. The checker verifies the original index and hashes before updating it. The old format remains valid as a `--base` reference. If a formatter already changed a released file, restore its recorded contents first.
 
 The index pins the order, names and SHA-256 hashes of the file contents. Use `.gitattributes` to keep line endings consistent across checkouts, as in the example. The checker rejects edits, deletions and reordering. It cannot detect changes to external functions or dependencies. Hashes live in comments and add no database tables or runtime checks.
 
