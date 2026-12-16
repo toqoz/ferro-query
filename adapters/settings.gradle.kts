@@ -1,4 +1,4 @@
 pluginManagement {
     repositories { mavenCentral(); gradlePluginPortal() }
 }
-rootProject.name = "ferro-query"
+rootProject.name = "whit-query"

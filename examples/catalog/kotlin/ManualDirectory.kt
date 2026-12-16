@@ -1,9 +1,9 @@
-package dev.ferro.catalog
+package dev.whit.catalog
 
-import ferro.query.*
+import whit.query.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 class ManualDirectory(private val session: CatalogSession) {
     private val refreshes = MutableStateFlow(0L)

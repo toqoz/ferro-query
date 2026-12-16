@@ -1,4 +1,4 @@
-package ferro.query
+package whit.query
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*

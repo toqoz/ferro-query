@@ -1,21 +1,25 @@
-# Ferro Query
+# Whit
 
-Ferro Query is an experimental Rust library for sharing query results across native views. It lets each view keep its own search history while sharing cached values and in-flight work.
+A Rust toolkit for native apps.
 
-The Rust core has no dependencies. A [working UniFFI example](examples/catalog) exercises it from Swift and Kotlin. The [host drivers](https://github.com/toqoz/ferro-query/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
+Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write.
 
-## Local SQLite data
+## Whit Query
 
-[ferro-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/ferro-sqlite) provides pooled WAL snapshots, serialized writes, savepoints and table tracking. [ferro-query-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/ferro-query-sqlite) connects committed changes to query stores. Both are optional crates. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
+Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/ferro-query/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
 
-Run `cargo run --locked -p ferro-query-sqlite --example library` for a [working example](https://github.com/toqoz/ferro-query/blob/main/crates/ferro-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
+## Whit SQLite
+
+[whit-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/whit-sqlite) provides migrations, pooled WAL snapshots, serialized writes, savepoints and table tracking. [whit-query-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/whit-query-sqlite) connects committed changes to query stores. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
+
+Run `cargo run --locked -p whit-query-sqlite --example library` for a [working example](https://github.com/toqoz/ferro-query/blob/main/crates/whit-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
 
 ## A Rust query with native bindings
 
-The optional `ferro-query-uniffi` macro generates the store, observer handle, snapshot, phase, and payload types. UniFFI turns those types into Swift and Kotlin bindings. The original function stays directly callable in Rust.
+The optional `whit-query-uniffi` macro generates the store, observer handle, snapshot, phase, and payload types. UniFFI turns those types into Swift and Kotlin bindings. The original function stays directly callable in Rust.
 
 ```rust,ignore
-#[ferro_query_uniffi::query(Search, reads = [Products, Languages])]
+#[whit_query_uniffi::query(Search, reads = [Products, Languages])]
 fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
     if prefix.chars().count() > 64 {
         return Err(SearchFailure::PrefixTooLong);
@@ -33,13 +37,13 @@ See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/ca
 
 ## Use a generated model
 
-Run the model generator after UniFFI on the same unstripped library. Use a dedicated output directory. The optional final argument selects the Rust crate when a library contains multiple Ferro components.
+Run the model generator after UniFFI on the same unstripped library. Use a dedicated output directory. The optional final argument selects the Rust crate when a library contains multiple Whit components.
 
 ```sh
-cargo run --locked -p ferro-query-bindgen -- path/to/library.so path/to/generated
+cargo run --locked -p whit-query-bindgen -- path/to/library.so path/to/generated
 ```
 
-Compile FerroModels.swift alongside the Swift bindings and link the FerroQuery package. Compile FerroModels.kt alongside the Kotlin bindings. Add FerroCompose.kt for Compose. See the [build script](examples/catalog/generate.sh) for a complete invocation. The generator targets UniFFI 0.33 with its default package and type naming. Custom renames and package overrides are not supported.
+Compile WhitModels.swift alongside the Swift bindings and link the WhitQuery package. Compile WhitModels.kt alongside the Kotlin bindings. Add WhitCompose.kt for Compose. See the [build script](examples/catalog/generate.sh) for a complete invocation. The generator targets UniFFI 0.33 with its default package and type naming. Custom renames and package overrides are not supported.
 
 Create one SearchQueries per SearchStore and share it across views. On SwiftUI, create each model in view state, bind its key, and let a view task own the subscription.
 
@@ -74,7 +78,7 @@ Read data and progress in separate views to isolate status changes. The adapters
 Declare the collections a successful write changes. The optional first argument is a shared Rust context. Only the owned input crosses the native boundary.
 
 ```rust,ignore
-#[ferro_query_uniffi::command(writes = [Products])]
+#[whit_query_uniffi::command(writes = [Products])]
 fn add_product(db: &Inventory, name: String) -> Result<String, WriteFailure> {
     db.insert_and_commit(name)
 }
@@ -144,10 +148,10 @@ Both query macros accept `keep_previous`, `debounce_ms` and `loading_delay_ms`. 
 ## Try it
 
 ```sh
-cargo run -p ferro-query --example search
+cargo run -p whit-query --example search
 ```
 
-The [example](crates/ferro-query/examples/search.rs) simulates typing `r`, `ru`, `rus`, and `rust` while one worker is busy. It runs two searches.
+The [example](crates/whit-query/examples/search.rs) simulates typing `r`, `ru`, `rus`, and `rust` while one worker is busy. It runs two searches.
 
 ```text
 Searching for r
@@ -160,7 +164,7 @@ The scheduler derives work from current subscriptions. When a worker becomes ava
 ## Observe a query
 
 ```rust
-use ferro_query::{Options, Store};
+use whit_query::{Options, Store};
 use std::time::{Duration, Instant};
 
 let mut store = Store::<&str, Vec<String>, String>::new(16);
@@ -214,10 +218,10 @@ Generated readers catch unwinding panics, release the key and set `readerPanicke
 
 ## Bidirectional paging
 
-[Pager](crates/ferro-query/src/paging.rs) tracks a separate viewport for each observer. It requires a seekable source with a stable total order. Include a unique tie breaker in the cursor. To display descending keys, use Rust's `Reverse` in the cursor.
+[Pager](crates/whit-query/src/paging.rs) tracks a separate viewport for each observer. It requires a seekable source with a stable total order. Include a unique tie breaker in the cursor. To display descending keys, use Rust's `Reverse` in the cursor.
 
 ```rust
-use ferro_query::paging::{Pager, Viewport};
+use whit_query::paging::{Pager, Viewport};
 use std::time::Instant;
 
 let mut pages = Pager::<(), u32, u32, ()>::new(
@@ -248,7 +252,7 @@ Here 3 is the number of pages retained per active observer. Earlier pages are di
 
 ### Bounded list reads
 
-[Seek](crates/ferro-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
+[Seek](crates/whit-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
 
 The source owns ordering, uniqueness, and snapshot consistency. The helper bounds iterator consumption. Database scan cost depends on the query and indexes. The [mobile samples](examples/catalog/mobile) include a device checklist for scroll restoration.
 
@@ -262,8 +266,8 @@ This checks formatting, Clippy, and Rust tests for both workspaces. Set up the [
 
 ## Packages and measurements
 
-- Rust consumers can depend on the core and macro crate directories by path. The separate ferro-query-bindgen tool runs at build time. Run `cargo package --workspace --locked` to verify both source archives locally.
-- Add the root Swift package to use the FerroQuery library. Build it with `swift build`.
+- Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. The `whit-query-bindgen` tool runs at build time.
+- Add the root Swift package to use the WhitQuery library. Build it with `swift build`.
 - Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
 
-Run `cargo bench -p ferro-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.
+Run `cargo bench -p whit-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.

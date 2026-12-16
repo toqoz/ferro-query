@@ -1,4 +1,4 @@
-import ferro.query.QueryDriver
+import whit.query.QueryDriver
 import kotlinx.coroutines.*
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit

@@ -1,9 +1,9 @@
 //! One catalog per session. Reads and writes capture the same private data.
 use crate::directory::{DirectoryRows, DirectoryStore, PrependCommand};
 use crate::{Products, SearchStore, feed::FeedStore};
-use ferro_query::{changes::ChangeBus, paging::Request};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use whit_query::{changes::ChangeBus, paging::Request};
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum WriteFailure {
@@ -13,7 +13,7 @@ pub enum WriteFailure {
     Full,
 }
 
-impl ferro_query::changes::Collection for Products {
+impl whit_query::changes::Collection for Products {
     type Id = u32;
 }
 
@@ -21,7 +21,7 @@ fn product_id(id: &u32) -> u32 {
     *id
 }
 
-#[ferro_query_uniffi::query(Detail, reads = [Products], item = product_id)]
+#[whit_query_uniffi::query(Detail, reads = [Products], item = product_id)]
 fn detail(id: u32) -> Result<String, WriteFailure> {
     Ok(format!("Product {id}"))
 }
@@ -36,7 +36,7 @@ fn renamed(input: &Rename) -> u32 {
     input.id
 }
 
-#[ferro_query_uniffi::command(writes = [Products], item = renamed, key = renamed)]
+#[whit_query_uniffi::command(writes = [Products], item = renamed, key = renamed)]
 fn rename_product(products: &Inventory, input: Rename) -> Result<(), WriteFailure> {
     let name = input.name.trim();
     if name.is_empty() {
@@ -81,7 +81,7 @@ pub(crate) struct Contents {
     pub(crate) rows: Vec<(u32, String)>,
 }
 
-#[ferro_query_uniffi::command(writes = [Products], concurrency = reject)]
+#[whit_query_uniffi::command(writes = [Products], concurrency = reject)]
 fn add_product(products: &Inventory, name: String) -> Result<String, WriteFailure> {
     let name = name.trim();
     if name.is_empty() {
@@ -97,7 +97,7 @@ fn add_product(products: &Inventory, name: String) -> Result<String, WriteFailur
     Ok(name.to_owned())
 }
 
-#[ferro_query_uniffi::command(RemoveProduct, writes = [Products], concurrency = parallel)]
+#[whit_query_uniffi::command(RemoveProduct, writes = [Products], concurrency = parallel)]
 fn remove_product(products: &Inventory, name: String) -> Result<(), WriteFailure> {
     let mut data = products.data.lock().unwrap();
     let i = data
@@ -271,7 +271,7 @@ mod tests {
         drop(b);
     }
 
-    #[ferro_query_uniffi::command(writes = [Products])]
+    #[whit_query_uniffi::command(writes = [Products])]
     fn validate(name: String) -> Result<String, WriteFailure> {
         if name.is_empty() {
             Err(WriteFailure::EmptyName)

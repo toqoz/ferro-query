@@ -2,9 +2,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.snapshots.SnapshotStateObserver
 import androidx.lifecycle.*
-import ferro.query.*
+import whit.query.*
 import kotlinx.coroutines.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 private class Owner : LifecycleOwner {
     override val lifecycle = LifecycleRegistry.createUnsafe(this)

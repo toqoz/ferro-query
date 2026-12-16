@@ -1,4 +1,3 @@
-use ferro_catalog::{SearchPayload, SearchPhase, SearchStore};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -6,6 +5,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
 };
+use whit_catalog::{SearchPayload, SearchPhase, SearchStore};
 
 /// An unwinding reader releases its key for a later refresh.
 #[test]

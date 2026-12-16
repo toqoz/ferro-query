@@ -12,7 +12,7 @@ pub enum SearchFailure {
     InvalidToken,
 }
 
-#[ferro_query_uniffi::query(Search, reads = [Products, Languages])]
+#[whit_query_uniffi::query(Search, reads = [Products, Languages])]
 fn search(prefix: String) -> Result<Vec<String>, SearchFailure> {
     if prefix.chars().count() > 64 {
         return Err(SearchFailure::PrefixTooLong);
@@ -79,11 +79,11 @@ mod tests {
 #[cfg(test)]
 mod integration {
     use super::{feed::*, *};
-    use ferro_query::changes::ChangeBus;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::SeqCst},
     };
+    use whit_query::changes::ChangeBus;
 
     #[test]
     fn one_commit_reaches_only_matching_stores_once() {
@@ -165,7 +165,7 @@ mod async_example {
             }
         }
     }
-    #[ferro_query_uniffi::query(AsyncItem, block_on = drive)]
+    #[whit_query_uniffi::query(AsyncItem, block_on = drive)]
     async fn async_item(id: u32) -> Result<u32, String> {
         let mut first = true;
         std::future::poll_fn(move |cx| {

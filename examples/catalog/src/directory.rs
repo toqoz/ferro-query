@@ -3,8 +3,8 @@ use crate::{
     Products,
     writes::{Inventory, WriteFailure},
 };
-use ferro_query::{paging::Request, window::Window};
 use std::sync::atomic::Ordering;
+use whit_query::{paging::Request, window::Window};
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ProductRow {
@@ -16,7 +16,7 @@ fn key(row: &ProductRow) -> u32 {
     row.id
 }
 
-#[ferro_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, limit = 250, margin = 15)]
+#[whit_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, limit = 250, margin = 15)]
 fn directory(req: Request<String, u32>) -> Result<Window<ProductRow>, WriteFailure> {
     Ok(Inventory::demo().read(req))
 }
@@ -42,7 +42,7 @@ impl Inventory {
     }
 }
 
-#[ferro_query_uniffi::command(writes = [Products])]
+#[whit_query_uniffi::command(writes = [Products])]
 pub fn prepend(products: &Inventory, count: u32) -> Result<(), WriteFailure> {
     let mut data = products.data.lock().unwrap();
     let end = data.rows.first().map_or(1, |r| r.0);

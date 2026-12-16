@@ -1,5 +1,5 @@
 [package]
-name = "ferro-catalog"
+name = "whit-catalog"
 edition = "2024"
 version = "0.1.0"
 publish = false
@@ -10,8 +10,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ferro-query = { path = "../../crates/ferro-query" }
-ferro-query-uniffi = { path = "../../crates/ferro-query-uniffi" }
+whit-query = { path = "../../crates/whit-query" }
+whit-query-uniffi = { path = "../../crates/whit-query-uniffi" }
 uniffi = "0.33"
 
 [features]

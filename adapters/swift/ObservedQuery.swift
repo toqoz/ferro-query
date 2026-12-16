@@ -1,4 +1,4 @@
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 import Observation
 #endif
 
@@ -38,7 +38,7 @@ public struct QueryWindow: Sendable, Equatable {
 
 /// Generated factories return one of these per view. Creating it opens no Rust
 /// observer. Each run owns a single subscription for the lifetime of the task.
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 @Observable
 #endif
 @MainActor

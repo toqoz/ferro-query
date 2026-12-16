@@ -1,4 +1,4 @@
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 import Observation
 #endif
 
@@ -19,7 +19,7 @@ public struct QuerySession<Key, Value: Sendable> {
 }
 
 /// Own one model per view. Keep the store and driver shared across views.
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 @Observable
 #endif
 @MainActor

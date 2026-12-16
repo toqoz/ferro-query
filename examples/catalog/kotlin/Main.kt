@@ -1,4 +1,4 @@
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 fun main() {
     checkLoading()

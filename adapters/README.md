@@ -51,12 +51,12 @@ The generated code targets AndroidX Lifecycle 2.9.2 (runtime and runtime-compose
 
 ## Declarative views
 
-The Swift package at the repository root exposes FerroQuery. Import it in your app with FerroModels.swift. The generator supplies QuerySession and a typed observed factory. The sample check script compiles the adapter sources directly. In a package-based application, import FerroQuery alongside the generated binding module.
+The Swift package at the repository root exposes WhitQuery. Import it in your app with WhitModels.swift. The generator supplies QuerySession and a typed observed factory. The sample check script compiles the adapter sources directly. In a package-based application, import WhitQuery alongside the generated binding module.
 
 - [QueryView](swift/SwiftUI.swift) binds a QueryModel to the view task on iOS 17 or macOS 14 and newer. Create the model once in @State. Change its key to reuse the current subscription.
 - [InfiniteQueryList](swift/SwiftUI.swift) uses scroll visibility changes on iOS 18 or macOS 15 and newer. Pass a unique stable ID key path. Earlier systems can use QueryView and report the visible range manually.
-- [collectAsQueryState](compose/FerroQuery.kt) collects a stable Flow in composition. For lifecycle-aware collection, use presented() directly with collectAsStateWithLifecycle.
-- [collectAsLazyItems](compose/FerroQuery.kt) takes the same LazyListState and key function used by LazyColumn. The list must contain only data rows. Its source identity must change when the backing store or filter changes.
+- [collectAsQueryState](compose/WhitQuery.kt) collects a stable Flow in composition. For lifecycle-aware collection, use presented() directly with collectAsStateWithLifecycle.
+- [collectAsLazyItems](compose/WhitQuery.kt) takes the same LazyListState and key function used by LazyColumn. The list must contain only data rows. Its source identity must change when the backing store or filter changes.
 
 Both adapters expose the latest value immediately. The loading indicator defaults to a 150 ms delay. A second loading emission within the same read does not restart the timer. Finish or cancel the subscription to clear it. The search example excludes the debounce interval from loading time.
 
@@ -64,4 +64,4 @@ See the working [SwiftUI view](../examples/catalog/swift/CatalogView.swift) and 
 
 ## Build the JVM artifact
 
-Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p adapters build` from the repository root to create the binary and sources jars under adapters/build/libs. For a local consumer, `gradle -p adapters publishToMavenLocal` installs dev.ferro.query:ferro-query:0.1.0-SNAPSHOT. The host supplies Compose runtime and foundation. The build compiles against JetBrains Compose Desktop 1.8.2 and does not bundle a UI toolkit. For Android builds that need to compile against a particular Compose BOM, include the Kotlin and Compose source directories in the Android module instead.
+Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p adapters build` from the repository root to create the binary and sources jars under adapters/build/libs. For a local consumer, `gradle -p adapters publishToMavenLocal` installs dev.whit.query:whit-query:0.1.0-SNAPSHOT. The host supplies Compose runtime and foundation. The build compiles against JetBrains Compose Desktop 1.8.2 and does not bundle a UI toolkit. For Android builds that need to compile against a particular Compose BOM, include the Kotlin and Compose source directories in the Android module instead.

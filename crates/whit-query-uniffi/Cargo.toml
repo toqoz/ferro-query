@@ -1,0 +1,17 @@
+[package]
+name = "whit-query-uniffi"
+version = "0.1.0"
+edition = "2024"
+description = "Generate typed UniFFI query handles from synchronous Rust functions"
+readme = "../../README.md"
+repository = "https://github.com/toqoz/ferro-query"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+heck = "0.5"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

@@ -5,10 +5,10 @@ plugins {
 }
 
 android {
-    namespace = "dev.ferro.catalog"
+    namespace = "dev.whit.catalog"
     compileSdk = 36
     defaultConfig {
-        applicationId = "dev.ferro.catalog"
+        applicationId = "dev.whit.catalog"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -20,8 +20,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     sourceSets.getByName("main") {
-        java.srcDirs("../generated", "../../../../adapters/kotlin", "../../../../adapters/compose")
-        jniLibs.srcDir("../generated/jniLibs")
+        java.srcDirs("../generated/whit", "../../../../adapters/kotlin", "../../../../adapters/compose")
+        jniLibs.srcDir("../generated/whit/jniLibs")
     }
 }
 

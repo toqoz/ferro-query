@@ -1,8 +1,8 @@
-import ferro.query.*
+import whit.query.*
 import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 private fun File.restoreRows(): List<UInt>? {
     if (length() > 4096) return null

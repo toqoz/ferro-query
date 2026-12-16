@@ -1,4 +1,4 @@
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 import Observation
 import Dispatch
 

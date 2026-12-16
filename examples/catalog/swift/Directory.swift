@@ -3,7 +3,7 @@ import Foundation
 func checkDirectory() {
     let session = CatalogSession.demo()
     let store = session.directory()
-    let count = ProcessInfo.processInfo.environment["FERRO_BENCH"] == "1" ? 120 : 4
+    let count = ProcessInfo.processInfo.environment["WHIT_BENCH"] == "1" ? 120 : 4
     var manual: [UInt64] = []
     var managed: [UInt64] = []
     for i in 0..<count {

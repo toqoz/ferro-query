@@ -1,6 +1,6 @@
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 fun checkCommands() = runBlocking {
     withTimeout(10_000) {

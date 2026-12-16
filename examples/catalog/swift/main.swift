@@ -47,6 +47,6 @@ try await checkForward()
 checkDirectory()
 try await checkManualModel()
 try await checkLoading()
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 checkObservation()
 #endif

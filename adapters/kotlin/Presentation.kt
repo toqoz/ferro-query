@@ -1,4 +1,4 @@
-package ferro.query
+package whit.query
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*

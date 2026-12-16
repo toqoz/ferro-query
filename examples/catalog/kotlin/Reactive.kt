@@ -1,6 +1,6 @@
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 fun checkReactive() = runBlocking {
     withTimeout(5_000) {

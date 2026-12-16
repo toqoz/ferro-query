@@ -1,6 +1,6 @@
 import androidx.compose.foundation.lazy.*
 import androidx.compose.runtime.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 @Composable
 fun CatalogList(queries: FeedQueries, row: @Composable (UInt) -> Unit) {

@@ -9,8 +9,8 @@ case "$(uname -s)" in
   *) echo "Expected Linux or macOS" >&2; exit 1 ;;
 esac
 cargo build --locked --features bindgen
-"$out/bindgen" generate --library "$out/libferro_catalog.$extension" \
+"$out/bindgen" generate --library "$out/libwhit_catalog.$extension" \
     --language swift --language kotlin --out-dir "$gen" --no-format
 
-cargo run --quiet --locked --manifest-path ../../Cargo.toml -p ferro-query-bindgen -- \
-    "$out/libferro_catalog.$extension" "$gen"
+cargo run --quiet --locked --manifest-path ../../Cargo.toml -p whit-query-bindgen -- \
+    "$out/libwhit_catalog.$extension" "$gen"

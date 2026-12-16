@@ -37,7 +37,7 @@ Android Studio can open the android directory after preparation. Use an ARM64 de
 The default launch uses the generated directory query. Relaunch with the Xcode scheme argument `-manual` or an Android intent extra to compare the direct UniFFI implementation.
 
 ```sh
-adb shell am start -S -n dev.ferro.catalog/.MainActivity --ez manual true
+adb shell am start -S -n dev.whit.catalog/.MainActivity --ez manual true
 ```
 
 The [Swift](../swift/ManualDirectory.swift) and [Kotlin](../kotlin/ManualDirectory.kt) baselines own their pagination and refresh decisions. They use the same native list, detail query, write commands and bounded Rust reader. Only the list path changes. Both implementations are linked in the sample, so compare binary size in separate builds if that matters.

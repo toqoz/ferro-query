@@ -1,13 +1,13 @@
-import dev.ferro.catalog.ManualDirectory
-import ferro.query.Viewport
+import dev.whit.catalog.ManualDirectory
+import whit.query.Viewport
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.*
+import uniffi.whit_catalog.*
 
 fun checkDirectory() {
     CatalogSession.demo().use { session ->
         session.directory().use { store ->
-            val count = if (System.getenv("FERRO_BENCH") == "1") 120 else 4
+            val count = if (System.getenv("WHIT_BENCH") == "1") 120 else 4
             val samples = listOf(mutableListOf<Long>(), mutableListOf<Long>())
             repeat(count) { i ->
                 val anchor = (100500 + i * 67).toUInt()

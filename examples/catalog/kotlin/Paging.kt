@@ -1,9 +1,9 @@
-import ferro.query.*
+import whit.query.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import uniffi.ferro_catalog.FeedStore
-import uniffi.ferro_catalog.FeedQueries
-import uniffi.ferro_catalog.FeedPageError
+import uniffi.whit_catalog.FeedStore
+import uniffi.whit_catalog.FeedQueries
+import uniffi.whit_catalog.FeedPageError
 
 fun checkPaging() = runBlocking {
     withTimeout(10_000) {
@@ -50,8 +50,8 @@ fun checkPaging() = runBlocking {
 
 fun checkForward() = runBlocking {
     withTimeout(5_000) {
-        uniffi.ferro_catalog.RecentStore(1u).use { store ->
-            val queries = uniffi.ferro_catalog.RecentQueries(this, store)
+        uniffi.whit_catalog.RecentStore(1u).use { store ->
+            val queries = uniffi.whit_catalog.RecentQueries(this, store)
             try {
                 val ranges = MutableSharedFlow<Viewport>(replay = 1)
                 var end = 0

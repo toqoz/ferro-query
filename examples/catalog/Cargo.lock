@@ -217,29 +217,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
-name = "ferro-catalog"
-version = "0.1.0"
-dependencies = [
- "ferro-query",
- "ferro-query-uniffi",
- "uniffi",
-]
-
-[[package]]
-name = "ferro-query"
-version = "0.1.0"
-
-[[package]]
-name = "ferro-query-uniffi"
-version = "0.1.0"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "fs-err"
 version = "3.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -793,6 +770,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "998d2c24ec099a87daf9467808859f9d82b61f1d9c9701251aea037f514eae0e"
 dependencies = [
  "nom",
+]
+
+[[package]]
+name = "whit-catalog"
+version = "0.1.0"
+dependencies = [
+ "uniffi",
+ "whit-query",
+ "whit-query-uniffi",
+]
+
+[[package]]
+name = "whit-query"
+version = "0.1.0"
+
+[[package]]
+name = "whit-query-uniffi"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

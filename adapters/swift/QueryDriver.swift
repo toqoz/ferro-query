@@ -3,7 +3,7 @@ import Dispatch
 /// Serialize delivery and scheduling while independent keys read concurrently.
 /// The event source coalesces wakeups, including those sent while a read runs.
 public final class QueryDriver: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "ferro.query", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "whit.query", qos: .userInitiated)
     private let signal: DispatchSourceUserDataAdd
     private let timer: DispatchSourceTimer
     private let parallelism: Int

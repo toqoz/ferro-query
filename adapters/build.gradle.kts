@@ -5,7 +5,7 @@ plugins {
     `maven-publish`
 }
 
-group = "dev.ferro.query"
+group = "dev.whit.query"
 version = "0.1.0-SNAPSHOT"
 repositories { mavenCentral(); google() }
 
@@ -40,7 +40,7 @@ publishing {
 // Compile and run the examples against the public adapter API, including
 // a headless Compose composition and real lifecycle state transitions.
 val catalog = file("../examples/catalog")
-val generated = layout.buildDirectory.dir("generated/catalog")
+val generated = layout.buildDirectory.dir("generated/whit_catalog")
 val nativeDir = file(System.getenv("CARGO_TARGET_DIR") ?: "${catalog}/target").resolve("debug")
 val generateCatalog by tasks.registering(Exec::class) {
     workingDir(catalog)

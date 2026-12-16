@@ -2,8 +2,8 @@
 import PackageDescription
 
 let package = Package(
-    name: "FerroQuery",
+    name: "WhitQuery",
     platforms: [.iOS(.v17), .macOS(.v14)],
-    products: [.library(name: "FerroQuery", targets: ["FerroQuery"])],
-    targets: [.target(name: "FerroQuery", path: "adapters/swift")]
+    products: [.library(name: "WhitQuery", targets: ["WhitQuery"])],
+    targets: [.target(name: "WhitQuery", path: "adapters/swift")]
 )

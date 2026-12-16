@@ -1,4 +1,4 @@
-#if canImport(SwiftUI) || FERRO_OBSERVATION
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 import Dispatch
 import Observation
 #endif
@@ -20,12 +20,12 @@ func checkCommands() async throws {
         }
     }
     try await expect([], [])
-    #if canImport(SwiftUI) || FERRO_OBSERVATION
+    #if canImport(SwiftUI) || WHIT_OBSERVATION
     let changes = DispatchSemaphore(value: 0)
     _ = withObservationTracking { add.isRunning } onChange: { changes.signal() }
     #endif
     let name = try await add(" Rust ")
-    #if canImport(SwiftUI) || FERRO_OBSERVATION
+    #if canImport(SwiftUI) || WHIT_OBSERVATION
     precondition(changes.wait(timeout: .now()) == .success)
     #endif
     precondition(name == "Rust" && !add.isRunning)
