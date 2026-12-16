@@ -4,6 +4,30 @@ A Rust toolkit for native apps.
 
 Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write.
 
+## Whit Build
+
+[Whit Build](crates/whit-build) compiles the requested Rust targets and reads
+their UniFFI metadata to generate matching Swift and Kotlin bindings. It
+supports plain UniFFI components and optional Whit Query models.
+
+```sh
+cargo install --locked --path crates/whit-build
+cd examples/catalog
+whit build host --locked
+```
+
+Use `whit build android` or `whit build ios` with the appropriate toolchain.
+See [Catalog's Gradle and Xcode setup](examples/catalog/mobile) for IDE builds.
+
+## Whit Restore
+
+Keep native navigation and choose which screen fields should survive
+recreation. [SwiftUI](restore/swift) saves the app's navigation and per-visit
+fields in a window checkpoint. [Compose](restore/kotlin) scopes Android
+saved state to a session and supports custom containers and Navigation 3.
+Neither library depends on Rust. Try the [iOS restoration sample](examples/restore/ios)
+or the [Android editor](examples/catalog/mobile#try-android-restoration).
+
 ## Whit Query
 
 Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
@@ -42,7 +66,7 @@ See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/ca
 Run the model generator after UniFFI on the same unstripped library. Use a dedicated output directory. The optional final argument selects the Rust crate when a library contains multiple Whit components.
 
 ```sh
-cargo run --locked -p whit-query-bindgen -- path/to/library.so path/to/generated
+whit query generate path/to/library.so path/to/generated
 ```
 
 Compile WhitModels.swift alongside the Swift bindings and link the WhitQuery package. Compile WhitModels.kt alongside the Kotlin bindings. Add WhitCompose.kt for Compose. See the [build script](examples/catalog/generate.sh) for a complete invocation. The generator targets UniFFI 0.33 with its default package and type naming. Custom renames and package overrides are not supported.

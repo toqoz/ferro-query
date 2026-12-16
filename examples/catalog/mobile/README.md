@@ -2,7 +2,7 @@
 
 The two app targets use the same Rust session with 10,000 in-memory records. They start near ID 100500, fetch windows of 250 rows and shift within 15 rows of an edge. Search, open a row, rename it, or simulate synchronization with **Sync +10**. Relaunching resets the fixture. These are device samples, separate from the desktop checks.
 
-On a subsequent launch the apps can display up to 40 cached IDs from the initial public fixture while the session opens. Labels are reconstructed from the IDs. Search strings and edited names are never persisted. The sample uses a single demo account. Applications with multiple accounts must scope the cache and the model to their session.
+On a subsequent launch the apps can display up to 40 cached IDs from the initial public fixture while the session opens. Labels are reconstructed from the IDs. Search strings and edited names stay out of this cache. The sample uses a single demo account. Applications with multiple accounts must scope the cache and the model to their session.
 
 ## Build
 
@@ -55,6 +55,23 @@ libraries, compiled Kotlin bindings, models, adapters and manual comparison.
 Consumers of the raw AAR must supply the module's declared dependencies,
 including the JNA Android AAR. The debug APK is for functional checks.
 Profile an optimized build signed locally.
+
+## Try Android restoration
+
+The optional Android example uses [Whit Restore](../../../restore/kotlin)
+with an ordinary Compose dialog. Launch a fresh task with the opt-in flag.
+
+```sh
+adb shell am start -S -n dev.whit.catalog/.MainActivity --ez restore true
+```
+
+Open an original product and edit its name without submitting. Press Home,
+then run `adb shell am kill dev.whit.catalog`. Return via Recents. The saved
+dialog can reopen once the Rust session connects, even when the list has not
+loaded the product yet. Dismiss it and open it again to start a fresh edit.
+Use sample text only. This mode saves the visit and the name using Android
+saved instance state. A force stop or removing the task can clear that state.
+Rows created by **Sync +10** disappear when the fixture resets.
 
 ## Compare the list drivers
 

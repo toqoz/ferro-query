@@ -33,7 +33,10 @@ impl Slice {
 
     pub fn configure(&self, cargo: &mut Command) {
         match self {
-            Self::Host => {}
+            Self::Host => {
+                // Ignore project-level build.target and CARGO_BUILD_TARGET.
+                cargo.args(["--target", "host-tuple"]);
+            }
             Self::Apple(target) => {
                 cargo.arg("--target").arg(target);
             }
@@ -183,6 +186,13 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+fn framework_name(filename: &str) -> Result<&str> {
+    filename
+        .strip_prefix("lib")
+        .and_then(|n| n.strip_suffix(".a"))
+        .context("expected a static library named lib<crate>.a")
+}
+
 fn combine(inputs: &[&Utf8PathBuf], output: &Utf8Path) -> Result<()> {
     if inputs.len() == 1 {
         fs::copy(inputs[0], output)?;
@@ -256,7 +266,7 @@ pub fn package(
                 tool.arg("-headers").arg(&headers);
             }
         }
-        let name = filename.trim_start_matches("lib").trim_end_matches(".a");
+        let name = framework_name(filename)?;
         run(tool
             .arg("-output")
             .arg(out.join(format!("{name}.xcframework"))))?;
@@ -266,4 +276,60 @@ pub fn package(
         combine(&paths.iter().collect::<Vec<_>>(), &dir.join(filename))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Command as Action};
+    use clap::Parser;
+
+    fn build(args: &[&str]) -> Build {
+        let cli = Cli::parse_from(["whit", "build"].into_iter().chain(args.iter().copied()));
+        let Action::Build(options) = cli.command else {
+            unreachable!()
+        };
+        options
+    }
+
+    #[test]
+    fn native_targets_and_flags_are_checked_before_building() {
+        let config = Settings::default();
+        for args in [
+            &["host", "--min-sdk", "26"][..],
+            &["ios", "--abi", "arm64-v8a"],
+            &["android", "--target", DEVICE],
+            &["android", "--abi", "arm64"],
+            &["ios", "--target", "unknown"],
+            &["ios", "--target", SIM, "--target", SIM],
+            &["ios", "--target", SIM, "--target", DEVICE],
+            &["ios", "--xcframework", "--target", DEVICE],
+        ] {
+            assert!(plan(&build(args), &config).is_err(), "{args:?}");
+        }
+        assert_eq!(
+            android("armeabi-v7a").unwrap().1,
+            "armv7a-linux-androideabi"
+        );
+    }
+
+    #[test]
+    fn explicit_targets_take_precedence_over_manifest_and_defaults() {
+        let config: Settings =
+            serde_json::from_str(r#"{"ios":{"targets":["x86_64-apple-ios"]}}"#).unwrap();
+        assert_eq!(
+            plan(&build(&["ios"]), &config).unwrap()[0].label(),
+            INTEL_SIM
+        );
+        assert_eq!(
+            plan(&build(&["ios", "--target", SIM]), &config).unwrap()[0].label(),
+            SIM
+        );
+        let slices = plan(&build(&["ios", "--xcframework"]), &Settings::default()).unwrap();
+        assert_eq!(
+            slices.iter().map(Slice::label).collect::<Vec<_>>(),
+            [DEVICE, SIM]
+        );
+        assert_eq!(framework_name("liblibrary.a").unwrap(), "library");
+    }
 }

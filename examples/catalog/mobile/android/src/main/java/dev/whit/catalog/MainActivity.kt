@@ -3,6 +3,7 @@ package dev.whit.catalog
 import android.os.Bundle
 import android.util.AtomicFile
 import java.io.File
+import java.util.UUID
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
@@ -10,6 +11,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import whit.restore.RestorationScope
+import whit.restore.rememberRestorationHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import whit.query.*
@@ -35,7 +40,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val file = remember { AtomicFile(File(cacheDir, "demo-directory-v1")) }
-                DirectoryScreen(catalog, file)
+                val resume = intent.getBooleanExtra("restore", false)
+                RestorationScope(if (resume) "catalog-demo" else "catalog-transient") {
+                    DirectoryScreen(catalog, file, resume)
+                }
             }
         }
     }
@@ -63,7 +71,7 @@ private class Catalog(val scope: CoroutineScope, direct: Boolean) {
     }
 }
 
-// Persist only IDs from the fixed demo fixture. Never save user edits.
+// The preview cache stores only IDs. Form fields never go into this file.
 private fun restore(file: AtomicFile): List<ProductRow>? = runCatching {
     val ids = file.openRead().bufferedReader().useLines { lines ->
         lines.take(40).map { it.toUInt() }.toList()
@@ -83,11 +91,33 @@ private fun save(file: AtomicFile, rows: List<ProductRow>) {
     } catch (_: java.io.IOException) { file.failWrite(output) }
 }
 
+private class Edit(val row: ProductRow, val visit: String = UUID.randomUUID().toString())
+
+// Only the original demo rows exist again after process death. An empty page
+// during startup cannot establish that a product has disappeared.
+private val editSaver = listSaver<MutableState<Edit?>, String>(
+    save = { state -> state.value?.let { listOf(it.visit, it.row.id.toString()) }.orEmpty() },
+    restore = { saved ->
+        val id = saved.getOrNull(1)?.toUIntOrNull()
+        val edit = if (id != null && id in 100000u..109999u) {
+            Edit(ProductRow(id, "Product $id"), saved.first())
+        } else null
+        mutableStateOf(edit)
+    },
+)
+
 @Composable
-private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile) {
+private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile, resume: Boolean) {
     var text by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("") }
-    var selected by remember { mutableStateOf<ProductRow?>(null) }
+    var selected by if (resume) {
+        rememberSaveable(saver = editSaver) { mutableStateOf<Edit?>(null) }
+    } else {
+        remember { mutableStateOf<Edit?>(null) }
+    }
+    // Keep the visit alive while the Rust session connects. The dialog
+    // only enters composition once its queries and command are available.
+    val editors = rememberRestorationHolder(listOfNotNull(selected?.visit))
     val list = rememberLazyListState()
     var cached by remember(file) { mutableStateOf<List<ProductRow>?>(null) }
     LaunchedEffect(file, catalog) {
@@ -145,35 +175,42 @@ private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile) {
                     trailingContent = { Text(row.id.toString()) },
                     modifier = Modifier.clickable(enabled = !rows.isPlaceholderData) {
                         catalog.scope.launch { catalog.details.prefetch(row.id) }
-                        selected = row
+                        selected = Edit(row)
                     },
                 )
             }
         }
     }
-    selected?.let { row ->
-        val detail = catalog.details.rememberQuery(row.id, placeholder = row.name)
-        val rename = catalog.rename.rememberAction()
-        val saving by rename.isRunning.collectAsState()
-        val error by rename.error.collectAsState()
-        var name by remember(row.id) { mutableStateOf(row.name) }
-        AlertDialog(
-            onDismissRequest = { selected = null },
-            title = { Text(detail.data ?: row.name) },
-            text = {
-                OutlinedTextField(name, { name = it }, isError = error != null,
-                    label = { Text("Unique name") })
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    catalog.scope.launch {
-                        if (rename(Rename(row.id, name)) == RenameProductOutcome.Success) {
-                            direct?.refresh()
-                            withContext(Dispatchers.Main) { if (selected == row) selected = null }
+    selected?.let { edit ->
+        editors.SaveableStateProvider(edit.visit) {
+            val row = edit.row
+            val detail = catalog.details.rememberQuery(row.id, placeholder = row.name)
+            val rename = catalog.rename.rememberAction()
+            val saving by rename.isRunning.collectAsState()
+            val error by rename.error.collectAsState()
+            var name by if (resume) {
+                rememberSaveable { mutableStateOf(row.name) }
+            } else {
+                remember { mutableStateOf(row.name) }
+            }
+            AlertDialog(
+                onDismissRequest = { selected = null },
+                title = { Text(detail.data ?: row.name) },
+                text = {
+                    OutlinedTextField(name, { name = it }, isError = error != null,
+                        label = { Text("Unique name") })
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        catalog.scope.launch {
+                            if (rename(Rename(row.id, name)) == RenameProductOutcome.Success) {
+                                direct?.refresh()
+                                withContext(Dispatchers.Main) { if (selected === edit) selected = null }
+                            }
                         }
-                    }
-                }, enabled = !saving) { Text("Save") }
-            },
-        )
+                    }, enabled = !saving) { Text("Save") }
+                },
+            )
+        }
     }
 }

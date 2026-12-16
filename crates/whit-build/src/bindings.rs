@@ -83,7 +83,12 @@ pub fn generate(
         )?;
         if let Some(models) = &models {
             for file in files {
-                fs::copy(models.path().join(file), out_dir.join(file))?;
+                let destination = out_dir.join(file);
+                ensure!(
+                    !destination.try_exists()?,
+                    "UniFFI output conflicts with {file}"
+                );
+                fs::copy(models.path().join(file), destination)?;
             }
         }
     }
