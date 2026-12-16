@@ -2,13 +2,13 @@
 
 Ferro Query is an experimental Rust library for sharing query results across native views. It lets each view keep its own search history while sharing cached values and in-flight work.
 
-The Rust core has no dependencies. A [working UniFFI example](examples/catalog) exercises it from Swift and Kotlin. The [host drivers](adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
+The Rust core has no dependencies. A [working UniFFI example](examples/catalog) exercises it from Swift and Kotlin. The [host drivers](https://github.com/toqoz/ferro-query/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
 
 ## Local SQLite data
 
-[ferro-sqlite](crates/ferro-sqlite) provides pooled WAL snapshots, serialized writes, savepoints and table tracking. [ferro-query-sqlite](crates/ferro-query-sqlite) connects committed changes to query stores. Both are optional crates. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
+[ferro-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/ferro-sqlite) provides pooled WAL snapshots, serialized writes, savepoints and table tracking. [ferro-query-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/ferro-query-sqlite) connects committed changes to query stores. Both are optional crates. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
 
-Run `cargo run --locked -p ferro-query-sqlite --example library` for a [working example](crates/ferro-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
+Run `cargo run --locked -p ferro-query-sqlite --example library` for a [working example](https://github.com/toqoz/ferro-query/blob/main/crates/ferro-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
 
 ## A Rust query with native bindings
 
@@ -67,7 +67,7 @@ LazyColumn {
 }
 ```
 
-Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](adapters) for ownership, paging and Android dependencies.
+Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](https://github.com/toqoz/ferro-query/tree/main/adapters) for ownership, paging and Android dependencies.
 
 ## Write through a command
 
