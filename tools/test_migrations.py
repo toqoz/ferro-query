@@ -1,11 +1,38 @@
 import os
+import runpy
 import subprocess
+import sys
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from migrations import check
+from migrations import CHECKER
+
+check = runpy.run_path(str(CHECKER))["check"]
+
+
+class PackagedChecker(unittest.TestCase):
+    def test_archive_ships_a_standalone_checker_and_matching_example(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(
+                ["cargo", "package", "--locked", "--allow-dirty", "--no-verify",
+                 "-p", "whit-sqlite", "--target-dir", tmp],
+                cwd=CHECKER.parent.parent, check=True,
+            )
+            archive, = (Path(tmp) / "package").glob("whit-sqlite-*.crate")
+            script = Path(tmp) / "migrations.py"
+            steps = Path(tmp) / "steps"
+            steps.mkdir()
+            with tarfile.open(archive) as package:
+                script.write_bytes(package.extractfile(f"{archive.stem}/tools/migrations.py").read())
+                self.assertEqual(script.read_bytes(), CHECKER.read_bytes())
+                for member in package.getmembers():
+                    path = Path(member.name)
+                    if member.isfile() and path.parent == Path(archive.stem) / "examples/upgrade/migrations":
+                        (steps / path.name).write_bytes(package.extractfile(member).read())
+            subprocess.run([sys.executable, "-I", script, steps], cwd=tmp, check=True)
 
 
 class MigrationHistory(unittest.TestCase):
