@@ -1,8 +1,8 @@
-use crate::{Access, Error, Result, Session, tracking::Worker};
+use crate::{Access, Error, ForeignKeyViolation, Result, Session, tracking::Worker};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig};
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::Path,
     sync::{
         Arc, Condvar, Mutex,
@@ -165,6 +165,59 @@ fn configure(
     Ok(())
 }
 
+fn apply_step(worker: &Worker, step: &Migration<'_>, version: usize) -> Result<()> {
+    match step {
+        Migration::Sql(sql) => worker.migrate_batch(sql)?,
+        Migration::Rust(apply) => {
+            let mut session = worker.session();
+            apply(&mut session)?;
+            session.check()?;
+        }
+    }
+    if worker.conn.is_autocommit() {
+        return Err(Error::Invalid("migration ended its transaction"));
+    }
+    worker
+        .conn
+        .pragma_update(None, "user_version", version as i64)?;
+    Ok(())
+}
+
+fn check_foreign_keys(conn: &Connection, from: usize, to: usize) -> Result<()> {
+    let mut check = conn.prepare("PRAGMA main.foreign_key_check")?;
+    let mut rows = check.query([])?;
+    // Stream the full result, retaining only one example and a count per
+    // constraint. Constraint numbers are local to each child table.
+    let mut groups = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let key = (row.get::<_, String>(0)?, row.get::<_, i64>(3)?);
+        let (_, _, count) = groups
+            .entry(key)
+            .or_insert((row.get(2)?, row.get(1)?, 0_u64));
+        *count += 1;
+    }
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let violations = groups
+        .into_iter()
+        .map(
+            |((table, constraint), (parent, rowid, count))| ForeignKeyViolation {
+                table,
+                parent,
+                constraint,
+                count,
+                rowid,
+            },
+        )
+        .collect();
+    Err(Error::ForeignKeyViolations {
+        from,
+        to,
+        violations,
+    })
+}
+
 fn migrate(conn: Connection, capacity: usize, migrations: &[Migration<'_>]) -> Result<Connection> {
     // DROP TABLE can run cascading deletes when rebuilding a parent. Disable
     // enforcement outside the transaction, then check the final schema once.
@@ -175,30 +228,15 @@ fn migrate(conn: Connection, capacity: usize, migrations: &[Migration<'_>]) -> R
     if version > migrations.len() {
         return Err(Error::Invalid("database is newer than supplied migrations"));
     }
-    for (index, migration) in migrations.iter().enumerate().skip(version) {
-        match migration {
-            Migration::Sql(sql) => worker.migrate_batch(sql)?,
-            Migration::Rust(apply) => {
-                let mut session = worker.session();
-                apply(&mut session)?;
-                session.check()?;
-            }
-        }
-        if tx.is_autocommit() {
-            return Err(Error::Invalid("migration ended its transaction"));
-        }
-        tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+    for (index, step) in migrations.iter().enumerate().skip(version) {
+        let target = index + 1;
+        apply_step(&worker, step, target).map_err(|source| Error::MigrationFailed {
+            version: target,
+            source: Box::new(source),
+        })?;
     }
     if version < migrations.len() {
-        let mut check = tx.prepare("PRAGMA main.foreign_key_check")?;
-        if let Some(row) = check.query([])?.next()? {
-            return Err(Error::ForeignKeyViolation {
-                table: row.get(0)?,
-                rowid: row.get(1)?,
-                parent: row.get(2)?,
-                constraint: row.get(3)?,
-            });
-        }
+        check_foreign_keys(&tx, version, migrations.len())?;
     }
     tx.commit()?;
     // Errors above drop the connection. Only return a fully configured writer.

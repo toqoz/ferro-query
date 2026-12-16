@@ -10,6 +10,20 @@ pub use tracking::{Access, Session};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// One failed constraint at the end of a migration batch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForeignKeyViolation {
+    /// Child table containing the reference.
+    pub table: String,
+    pub parent: String,
+    /// Constraint index in the child table's `PRAGMA foreign_key_list`.
+    pub constraint: i64,
+    /// Number of child rows that violate this constraint.
+    pub count: u64,
+    /// One example child row, or `None` for a WITHOUT ROWID table.
+    pub rowid: Option<i64>,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Sqlite(rusqlite::Error),
@@ -18,11 +32,17 @@ pub enum Error {
         operation: &'static str,
         table: String,
     },
-    ForeignKeyViolation {
-        table: String,
-        rowid: Option<i64>,
-        parent: String,
-        constraint: i64,
+    /// A single step failed while applying its one-based version.
+    MigrationFailed {
+        version: usize,
+        source: Box<Error>,
+    },
+    /// The final check includes pre-existing violations. No individual step
+    /// is assumed to have caused them. The batch from `from` to `to` rolls back.
+    ForeignKeyViolations {
+        from: usize,
+        to: usize,
+        violations: Vec<ForeignKeyViolation>,
     },
     Cancelled,
 }
@@ -39,18 +59,28 @@ impl std::fmt::Display for Error {
             Self::Undeclared { operation, table } => {
                 write!(f, "undeclared {operation} on table {table}")
             }
-            Self::ForeignKeyViolation {
-                table,
-                rowid,
-                parent,
-                constraint,
+            Self::MigrationFailed { version, source } => {
+                write!(f, "migration to version {version} failed ({source})")
+            }
+            Self::ForeignKeyViolations {
+                from,
+                to,
+                violations,
             } => {
                 write!(
                     f,
-                    "migration violated foreign key {constraint} from {table} to {parent}"
+                    "foreign key check failed after migrations from version {from} to {to}"
                 )?;
-                if let Some(rowid) = rowid {
-                    write!(f, " at row {rowid}")?;
+                for v in violations {
+                    write!(
+                        f,
+                        "\n  {} -> {} (constraint {}, count {}",
+                        v.table, v.parent, v.constraint, v.count
+                    )?;
+                    if let Some(rowid) = v.rowid {
+                        write!(f, ", example rowid {rowid}")?;
+                    }
+                    write!(f, ")")?;
                 }
                 Ok(())
             }
@@ -60,10 +90,10 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        if let Self::Sqlite(e) = self {
-            Some(e)
-        } else {
-            None
+        match self {
+            Self::Sqlite(e) => Some(e),
+            Self::MigrationFailed { source, .. } => Some(source.as_ref()),
+            _ => None,
         }
     }
 }

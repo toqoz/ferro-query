@@ -1,8 +1,8 @@
-use std::cell::Cell;
+use std::{cell::Cell, error::Error as _};
 use tempfile::tempdir;
 use whit_sqlite::{
     Config, ConnectionRole, Database, Error, Migration, Result,
-    rusqlite::{Connection, functions::FunctionFlags, params},
+    rusqlite::{self, Connection, functions::FunctionFlags, params},
 };
 
 const FAMILY: &str = "
@@ -11,6 +11,10 @@ const FAMILY: &str = "
     INSERT INTO parent VALUES (1), (2);
     INSERT INTO child VALUES (1), (2);
 ";
+
+fn scalar(conn: &Connection, sql: &str) -> rusqlite::Result<i64> {
+    conn.query_row(sql, [], |row| row.get(0))
+}
 
 #[test]
 fn rebuilding_a_parent_preserves_children_and_restores_cascades() -> Result<()> {
@@ -44,30 +48,147 @@ fn rebuilding_a_parent_preserves_children_and_restores_cascades() -> Result<()> 
 }
 
 #[test]
-fn a_broken_reference_rolls_back_all_pending_versions() -> Result<()> {
+fn a_later_step_can_repair_a_violation_after_a_failed_upgrade() -> Result<()> {
     let dir = tempdir().unwrap();
     let file = dir.path().join("db");
-    Database::open(&file, Config::default(), &[FAMILY])?;
-    let bad = [
+    let steps = [
         FAMILY,
         "ALTER TABLE parent ADD COLUMN name TEXT",
         "DELETE FROM parent WHERE id=1",
+        "INSERT INTO parent(id, name) VALUES(1, 'restored')",
     ];
-    assert!(matches!(
-        Database::open(&file, Config::default(), &bad),
-        Err(Error::ForeignKeyViolation { table, parent, rowid: Some(1), constraint: 0 })
-            if table == "child" && parent == "parent"
-    ));
-    let raw = Connection::open(file)?;
-    assert_eq!(
-        raw.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        1
-    );
-    assert_eq!(
-        raw.query_row("SELECT count(*) FROM child", [], |row| row.get::<_, i64>(0))?,
-        2
-    );
+    Database::open(&file, Config::default(), &steps[..1])?;
+    let Err(Error::ForeignKeyViolations {
+        from: 1,
+        to: 3,
+        violations,
+    }) = Database::open(&file, Config::default(), &steps[..3])
+    else {
+        panic!("expected a failed batch from version 1 to 3");
+    };
+    assert_eq!(violations.len(), 1);
+    let v = &violations[0];
+    assert_eq!((v.table.as_str(), v.parent.as_str()), ("child", "parent"));
+    assert_eq!((v.rowid, v.constraint, v.count), (Some(1), 0, 1));
+    let raw = Connection::open(&file)?;
+    assert_eq!(scalar(&raw, "PRAGMA user_version")?, 1);
+    assert_eq!(scalar(&raw, "SELECT count(*) FROM child")?, 2);
     assert!(raw.prepare("SELECT name FROM parent").is_err());
+    Database::open(&file, Config::default(), &steps)?;
+    assert_eq!(scalar(&raw, "PRAGMA user_version")?, 4);
+    let sql = "SELECT count(*) FROM parent JOIN child ON parent_id=id WHERE name='restored'";
+    assert_eq!(scalar(&raw, sql)?, 1);
+    Ok(())
+}
+
+#[test]
+fn legacy_orphans_are_counted_per_constraint_and_require_explicit_repair() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("db");
+    let steps = [
+        FAMILY,
+        "CREATE TABLE links(
+            id INTEGER PRIMARY KEY,
+            src INTEGER REFERENCES parent(id),
+            dst INTEGER REFERENCES parent(id)
+        ) WITHOUT ROWID",
+        "CREATE TABLE unrelated(id INTEGER PRIMARY KEY)",
+        "INSERT INTO parent(id) VALUES(99)",
+    ];
+    Database::open(&file, Config::default(), &steps[..2])?;
+    let raw = Connection::open(&file)?;
+    raw.pragma_update(None, "foreign_keys", false)?;
+    raw.execute_batch(
+        "INSERT INTO child VALUES(99);
+         INSERT INTO links VALUES(1,99,99),(2,1,99);",
+    )?;
+    // No pending migration, so no validation yet.
+    Database::open(&file, Config::default(), &steps[..2])?;
+    let error = Database::open(&file, Config::default(), &steps[..3])
+        .err()
+        .unwrap();
+    let Error::ForeignKeyViolations {
+        from: 2,
+        to: 3,
+        violations,
+    } = &error
+    else {
+        panic!("unexpected failure: {error}");
+    };
+    let message = error.to_string();
+    for detail in ["links", "child", "parent", "count 2"] {
+        assert!(message.contains(detail), "{message}");
+    }
+    assert_eq!(violations.len(), 3);
+    let constraint = |column: &str| {
+        raw.query_row(
+            "SELECT id FROM pragma_foreign_key_list('links') WHERE [from]=?",
+            [column],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let mut counts: Vec<_> = violations
+        .iter()
+        .map(|v| {
+            assert_eq!(v.parent, "parent");
+            (v.table.as_str(), v.constraint, v.rowid, v.count)
+        })
+        .collect();
+    counts.sort_unstable_by_key(|v| (v.0, v.3));
+    assert_eq!(
+        counts,
+        [
+            ("child", 0, Some(3), 1),
+            ("links", constraint("src")?, None, 1),
+            ("links", constraint("dst")?, None, 2),
+        ]
+    );
+    assert!(raw.prepare("SELECT * FROM unrelated").is_err());
+    assert_eq!(scalar(&raw, "PRAGMA user_version")?, 2);
+    Database::open(&file, Config::default(), &steps)?;
+    assert_eq!(scalar(&raw, "PRAGMA user_version")?, 4);
+    assert_eq!(scalar(&raw, "SELECT count(*) FROM links WHERE dst=99")?, 2);
+    assert!(!raw.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn a_failed_statement_keeps_the_sqlite_cause_and_stops_before_a_later_fix() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("db");
+    Database::open(&file, Config::default(), &[FAMILY])?;
+    let ran = Cell::new(false);
+    let error = Database::open_with(
+        &file,
+        Config::default(),
+        &[
+            Migration::Sql(FAMILY),
+            Migration::Sql("INSERT INTO parent VALUES(3); INSERT INTO parent VALUES(3)"),
+            Migration::Rust(&|tx| {
+                ran.set(true);
+                tx.execute("DELETE FROM parent WHERE id=3", [])?;
+                Ok(())
+            }),
+        ],
+        |_, _| Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert!(!ran.get());
+    let Error::MigrationFailed { version: 2, source } = &error else {
+        panic!("unexpected failure: {error}");
+    };
+    assert!(error.to_string().contains("version 2"));
+    assert!(error.to_string().contains(&source.to_string()));
+    let cause = error.source().unwrap().source().unwrap();
+    let sql = cause.downcast_ref::<rusqlite::Error>().unwrap();
+    assert_eq!(
+        sql.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    let raw = Connection::open(file)?;
+    assert_eq!(scalar(&raw, "PRAGMA user_version")?, 1);
+    assert_eq!(scalar(&raw, "SELECT count(*) FROM parent")?, 2);
     Ok(())
 }
 
@@ -132,16 +253,16 @@ fn failed_rust_steps_roll_back_schema_data_and_version() -> Result<()> {
             ],
             |_, _| Ok(()),
         );
-        assert!(matches!(result, Err(Error::Invalid(_))));
+        let Err(Error::MigrationFailed { version: 3, source }) = result else {
+            panic!("expected version 3 to fail");
+        };
+        assert!(matches!(*source, Error::Invalid(_)));
+        if !suppressed {
+            assert!(matches!(*source, Error::Invalid("transformation failed")));
+        }
         let raw = Connection::open(&file)?;
-        assert_eq!(
-            raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            1
-        );
-        assert_eq!(
-            raw.query_row("SELECT count(*) FROM parent", [], |r| r.get::<_, i64>(0))?,
-            2
-        );
+        assert_eq!(scalar(&raw, "PRAGMA user_version")?, 1);
+        assert_eq!(scalar(&raw, "SELECT count(*) FROM parent")?, 2);
         assert!(raw.prepare("SELECT * FROM extra").is_err());
     }
     Ok(())
