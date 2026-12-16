@@ -35,10 +35,11 @@ private struct Launch: View {
             let file = URL.applicationSupportDirectory.appending(path: "\(slot).json")
             let archive = Archive<Catalog>(file: file)
             do {
-                var value = try await archive.load()
+                let value = try await archive.load()
                 guard !Task.isCancelled else { return }
-                value.navigation.validate(against: Set(products))
-                session = Session(archive: archive, restoring: value)
+                let restored = Session(archive: archive, restoring: value)
+                restored.navigation.validate(against: Set(products))
+                session = restored
             } catch {
                 failed = true
             }
