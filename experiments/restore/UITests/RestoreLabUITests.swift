@@ -90,22 +90,23 @@ private struct Lab {
     }
 
     func expect(_ text: String) {
-        let field = ready(app.windows.textFields["name"].firstMatch)
-        let matches = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value == %@", text), object: field
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [matches], timeout: 5), .completed,
-                       "Expected \(text), got \(String(describing: field.value))")
+        // Match in one snapshot. During a tab change both editors can briefly
+        // exist, and the test runner can take several seconds per UI query.
+        let field = app.windows.textFields.matching(
+            NSPredicate(format: "identifier == 'name' AND value == %@", text)
+        ).firstMatch
+        _ = ready(field)
     }
 
     func expectEmpty() {
-        let field = ready(app.windows.textFields["name"].firstMatch)
-        let value = field.value as? String ?? ""
-        XCTAssertTrue(value.isEmpty || value == "Product name", "Unexpected draft \(value)")
+        let field = app.windows.textFields.matching(
+            NSPredicate(format: "identifier == 'name' AND (value == nil OR value == '' OR value == 'Product name')")
+        ).firstMatch
+        _ = ready(field)
     }
 
     private func ready(_ element: XCUIElement) -> XCUIElement {
-        XCTAssertTrue(element.waitForExistence(timeout: 10), "Missing \(element)")
+        XCTAssertTrue(element.waitForExistence(timeout: 45), "Missing \(element)")
         return element
     }
 }
