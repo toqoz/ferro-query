@@ -63,6 +63,33 @@ All pending versions share one transaction. Foreign key actions are disabled dur
 
 The trusted setup hook runs once on the writer before migrations and once per reader after migrations commit. Register custom functions and collations on every connection that uses them. Keep autocommit on and leave schema and data changes to migrations. A reader setup failure aborts opening the database but leaves committed migrations in place.
 
+### Recovering from an upgrade failure
+
+Handle the result of opening the database at startup. Keep the original file and report the error. Never erase user data to get past a failed upgrade.
+
+- `Error::MigrationFailed { version, source }` identifies the one-based step that stopped the batch. The original error is available through `std::error::Error::source`. A later step cannot run past this failure. Reproduce the failing upgrade and resolve its cause before retrying.
+- `Error::ForeignKeyViolations { from, to, violations }` reports the starting version and the target of the **whole batch**. The final check includes old orphans, even when a pending step changes an unrelated table. Without pending steps, opening the file does not run this check. Each group has a child table, parent table, constraint index, count and one example row ID when available. Use `PRAGMA foreign_key_list(child_table)` to look up the index. A child row can violate several constraints. WITHOUT ROWID tables have no sample row ID.
+
+All pending steps run before the final foreign key check. For a known orphan, append a step that restores the intended relationship according to your application's data model. Reopening the original database runs the rolled-back steps and the new step together. Whit does not infer a repair or ignore existing violations.
+
+### Testing upgrades
+
+Test a fresh install and upgrades from each supported version. Open a temporary file using `Database::open(path, config, &steps[..n])` for SQL or `Database::open_with(path, config, &steps[..n], setup)` for mixed steps. Populate it with representative data, close it and reopen with the full list. Check the resulting data as well as the version.
+
+To simulate an old writer, open the **test fixture** with `whit_sqlite::rusqlite::Connection` and disable foreign keys on that connection before inserting an orphan. Verify rollback and then reopen with a repair step appended. See the [regression tests](https://github.com/toqoz/whit/blob/main/crates/whit-sqlite/tests/migrations.rs). In production, enable `PRAGMA foreign_keys = ON` on every external writer before starting a transaction.
+
+Keep each Rust step self-contained. Copy and freeze the transformation it needs in its own versioned file. Calling a changing application helper can silently change what a fresh install does.
+
+### Checking released steps in CI
+
+The optional [migration checker](https://github.com/toqoz/whit/blob/main/tools/migrations.py) uses the Python 3 standard library. The [upgrade example](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite/examples/upgrade) uses the same ordered list in CI and at runtime. Existing inline migrations work without this tool.
+
+1. Put each step in a dedicated directory, for example `src/migrations/v001_books.sql` or `src/migrations/v002_fill.rs`. Start at 1 with no gaps. A Rust file defines `pub fn migrate(tx: &mut whit_sqlite::Session<'_>) -> whit_sqlite::Result<()>`.
+2. Run `python3 tools/migrations.py src/migrations --append` and commit the files and generated `mod.rs`. Declare `mod migrations;` and pass `migrations::STEPS` to `Database::open_with`.
+3. Run `python3 tools/migrations.py src/migrations` in CI. Add `--base v1.0.0` with your last release tag or a trusted commit available locally to catch a rewritten index as well.
+
+The index pins the order, names and SHA-256 hashes of the file contents. Use `.gitattributes` to keep line endings consistent across checkouts, as in the example. The checker rejects edits, deletions and reordering. It cannot detect changes to external functions or dependencies. Hashes live in comments and add no database tables or runtime checks.
+
 ## Boundaries
 
 - Open the file off the UI thread. The default configuration uses WAL, four read-only connections, one serialized writer, a two-second busy timeout and a 1,000-page automatic checkpoint. `checkpoint()` requests a passive checkpoint. Use a local filesystem that supports WAL.

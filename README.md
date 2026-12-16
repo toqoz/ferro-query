@@ -12,6 +12,8 @@ Views share cached results and in-flight reads while keeping their own search hi
 
 [whit-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite) provides migrations, pooled WAL snapshots, serialized writes, savepoints and table tracking. [whit-query-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-query-sqlite) connects committed changes to query stores. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
 
+See [testing upgrades and checking released migrations](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite#testing-upgrades) for a file-based example with SQL and Rust steps.
+
 Run `cargo run --locked -p whit-query-sqlite --example library` for a [working example](https://github.com/toqoz/whit/blob/main/crates/whit-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
 
 ## A Rust query with native bindings
@@ -262,7 +264,7 @@ The source owns ordering, uniqueness, and snapshot consistency. The helper bound
 bash check.sh
 ```
 
-This checks formatting, Clippy, and Rust tests for both workspaces. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
+This checks migration history, runs the upgrade example, and checks formatting, Clippy and Rust tests for both workspaces. The migration checks use Python 3 and Git. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
 
 ## Packages and measurements
 

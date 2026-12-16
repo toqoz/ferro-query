@@ -2,6 +2,9 @@
 # Run from any directory. Set HOST_CHECKS=both to include the native clients.
 set -euo pipefail
 cd "$(dirname "$0")"
+python3 -B tools/test_migrations.py
+python3 tools/migrations.py crates/whit-sqlite/examples/upgrade/migrations
+cargo run --locked -p whit-sqlite --example upgrade
 for manifest in Cargo.toml examples/catalog/Cargo.toml; do
     cargo fmt --manifest-path "$manifest" --all -- --check
     cargo clippy --manifest-path "$manifest" --locked --workspace --all-targets --all-features -- -D warnings
