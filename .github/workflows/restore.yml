@@ -1,0 +1,42 @@
+name: Whit Restore
+on:
+  push:
+    paths:
+      - 'examples/restore/ios/**'
+      - 'restore/swift/**'
+      - 'restore/tests/**'
+      - 'Package.swift'
+      - '.github/workflows/restore.yml'
+permissions:
+  contents: read
+concurrency:
+  group: restore-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    name: Restore on ${{ matrix.device }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: iphone
+            runner: macos-latest
+          - device: ipad
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: matrix.runner == 'macos-15-intel'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+      - run: swift test
+      - name: Install the XcodeGen release binary
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - run: bash examples/restore/ios/test-ios.sh ${{ matrix.device }}
