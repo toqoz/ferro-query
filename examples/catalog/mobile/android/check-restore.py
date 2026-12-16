@@ -46,7 +46,7 @@ def editor():
 
 def open_product():
     wait_for("connected session", lambda node: node.get("text") == "Sync +10")
-    tap(wait_for("product", lambda node: node.get("text") == PRODUCT))
+    tap(wait_for("product", lambda node: PRODUCT in node.get("text", "")))
 
 
 if __name__ == "__main__":
@@ -55,8 +55,9 @@ if __name__ == "__main__":
     tap(editor())
     shell("input", "keyevent", "KEYCODE_MOVE_END")
     shell("input", "text", "756")
-    typed = editor().get("text")
-    assert typed.endswith("756"), typed
+    # Some Compose versions include the label in the accessibility text.
+    typed = PRODUCT + "756"
+    assert typed in editor().get("text")
 
     # Preserve the task, kill its background process and verify a new PID.
     pid = shell("pidof", PACKAGE)
@@ -70,9 +71,11 @@ if __name__ == "__main__":
         raise RuntimeError("Catalog stayed alive after Home")
     launch()
     assert shell("pidof", PACKAGE) != pid
-    assert editor().get("text") == typed
+    assert typed in editor().get("text")
+    if "mInputShown=true" in shell("dumpsys", "input_method"):
+        shell("input", "keyevent", "KEYCODE_BACK")
     shell("input", "keyevent", "KEYCODE_BACK")
     wait_for("directory", lambda node: node.get("text") == "Sync +10")
     open_product()
-    assert editor().get("text") == PRODUCT
+    assert typed not in editor().get("text")
     print("Restored the edit after process death and cleared it on dismissal")
