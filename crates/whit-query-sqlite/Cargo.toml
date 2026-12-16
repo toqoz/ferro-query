@@ -3,7 +3,7 @@ name = "whit-query-sqlite"
 version = "0.1.0"
 edition = "2024"
 publish = false
-repository = "https://github.com/toqoz/ferro-query"
+repository = "https://github.com/toqoz/whit"
 
 [dependencies]
 whit-query = { version = "0.1.0", path = "../whit-query" }

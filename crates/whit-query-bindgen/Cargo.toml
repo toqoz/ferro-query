@@ -3,7 +3,7 @@ name = "whit-query-bindgen"
 edition = "2024"
 version = "0.1.0"
 description = "Generate Swift and Kotlin query models from UniFFI library metadata"
-repository = "https://github.com/toqoz/ferro-query"
+repository = "https://github.com/toqoz/whit"
 publish = false
 
 [dependencies]

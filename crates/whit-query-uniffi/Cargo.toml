@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Generate typed UniFFI query handles from synchronous Rust functions"
 readme = "../../README.md"
-repository = "https://github.com/toqoz/ferro-query"
+repository = "https://github.com/toqoz/whit"
 publish = false
 
 [lib]

@@ -6,13 +6,13 @@ Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use 
 
 ## Whit Query
 
-Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/ferro-query/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
+Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
 
 ## Whit SQLite
 
-[whit-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/whit-sqlite) provides migrations, pooled WAL snapshots, serialized writes, savepoints and table tracking. [whit-query-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/whit-query-sqlite) connects committed changes to query stores. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
+[whit-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite) provides migrations, pooled WAL snapshots, serialized writes, savepoints and table tracking. [whit-query-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-query-sqlite) connects committed changes to query stores. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
 
-Run `cargo run --locked -p whit-query-sqlite --example library` for a [working example](https://github.com/toqoz/ferro-query/blob/main/crates/whit-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
+Run `cargo run --locked -p whit-query-sqlite --example library` for a [working example](https://github.com/toqoz/whit/blob/main/crates/whit-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
 
 ## A Rust query with native bindings
 
@@ -71,7 +71,7 @@ LazyColumn {
 }
 ```
 
-Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](https://github.com/toqoz/ferro-query/tree/main/adapters) for ownership, paging and Android dependencies.
+Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](https://github.com/toqoz/whit/tree/main/adapters) for ownership, paging and Android dependencies.
 
 ## Write through a command
 

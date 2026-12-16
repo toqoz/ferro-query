@@ -80,7 +80,7 @@ On open, SQLite identifies shadow tables through `PRAGMA main.table_list`. Acces
 
 For external-content FTS5, keep the index in sync with the content table in the same transaction, for example with triggers. SQLite may cache its internal content lookup across statements. If independent changes to the content table affect the result, join it explicitly or declare dependencies on both tables.
 
-Only managed connections participate. Schema operations belong in migrations. Direct transaction control, ATTACH, DETACH and arbitrary PRAGMAs are rejected in managed statements. Use trusted SQL and bind values. Tracking is a cache-coherence mechanism, not a security sandbox. External processes, file changes, clocks and non-database dependencies need explicit refreshes. For the reactive integration see [whit-query-sqlite](https://github.com/toqoz/ferro-query/tree/main/crates/whit-query-sqlite).
+Only managed connections participate. Schema operations belong in migrations. Direct transaction control, ATTACH, DETACH and arbitrary PRAGMAs are rejected in managed statements. Use trusted SQL and bind values. Tracking is a cache-coherence mechanism, not a security sandbox. External processes, file changes, clocks and non-database dependencies need explicit refreshes. For the reactive integration see [whit-query-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-query-sqlite).
 
 ## Verification
 
