@@ -63,7 +63,7 @@ See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/ca
 
 ## Use a generated model
 
-Run the model generator after UniFFI on the same unstripped library. Use a dedicated output directory. The optional final argument selects the Rust crate when a library contains multiple Whit components.
+Whit Build generates models alongside the bindings when you enable Query. To generate models separately, use the same unstripped library as UniFFI and a dedicated output directory. Pass `--component CRATE` when a library contains multiple Whit components.
 
 ```sh
 whit query generate path/to/library.so path/to/generated
@@ -288,12 +288,13 @@ The source owns ordering, uniqueness, and snapshot consistency. The helper bound
 bash check.sh
 ```
 
-This checks migration history, runs the upgrade example, and checks formatting, Clippy and Rust tests for both workspaces. The migration checks use Python 3 and Git. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
+This checks migration history, runs the upgrade example, checks formatting, Clippy and Rust tests for both workspaces, and builds a standalone UniFFI fixture with Whit Build. The scripts use Python 3 and Git. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
 
 ## Packages and measurements
 
-- Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. The `whit-query-bindgen` tool runs at build time.
-- Add the root Swift package to use the WhitQuery library. Build it with `swift build`.
+- Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. Whit Build uses `whit-query-bindgen` to generate the models.
+- Add the root Swift package and choose WhitQuery, WhitRestore or both. Run `swift test` to check restoration.
+- Run `gradle -p restore/kotlin check jar` for the standalone Compose restoration library.
 - Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
 
 Run `cargo bench -p whit-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.

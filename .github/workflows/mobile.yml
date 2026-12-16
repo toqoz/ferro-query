@@ -59,17 +59,21 @@ jobs:
       - name: Restore the Catalog editor after Android process death
         timeout-minutes: 10
         run: |
-          image="system-images;android-35;default;x86_64"
-          sdkmanager "emulator" "$image"
-          echo no | avdmanager create avd --name Whit --package "$image" --device pixel_6
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          manager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -print -quit)
+          test -x "$manager"
+          export PATH="$(dirname "$manager"):$sdk/platform-tools:$PATH"
+          image="system-images;android-35;google_apis;x86_64"
+          sdkmanager "emulator" "$image" >/dev/null
+          avdmanager create avd --name Whit --package "$image" --device pixel_6 <<< no
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -avd Whit -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          "$sdk/emulator/emulator" -avd Whit -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader > "$RUNNER_TEMP/emulator.log" 2>&1 &
           trap 'adb emu kill || true' EXIT
           trap 'tail -60 "$RUNNER_TEMP/emulator.log" && adb logcat -d -b crash || true' ERR
-          adb wait-for-device
-          until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done
+          timeout 120 adb wait-for-device
+          timeout 240 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
           adb shell input keyevent KEYCODE_WAKEUP
           adb shell wm dismiss-keyguard
           adb install examples/catalog/mobile/android/build/outputs/apk/debug/*.apk
