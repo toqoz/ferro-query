@@ -52,7 +52,7 @@ jobs:
           grep -F '<name>MIT</name>' "$pom"
           grep -F '<name>Apache-2.0</name>' "$pom"
   swift:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

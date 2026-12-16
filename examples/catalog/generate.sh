@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-gen="${1:?Provide an output directory}"
-out="${2:?Provide the Cargo debug directory}"
-case "$(uname -s)" in
-  Linux) extension=so ;;
-  Darwin) extension=dylib ;;
-  *) echo "Expected Linux or macOS" >&2; exit 1 ;;
-esac
-cargo build --locked --features bindgen
-"$out/bindgen" generate --library "$out/libwhit_catalog.$extension" \
-    --language swift --language kotlin --out-dir "$gen" --no-format
-
-cargo run --quiet --locked --manifest-path ../../Cargo.toml -p whit-query-bindgen -- \
-    "$out/libwhit_catalog.$extension" "$gen"
+out="${1:?Provide an output directory}"
+set --
+if [[ "${WHIT_BENCH:-}" == 1 ]]; then set -- --release; fi
+exec cargo run --quiet --locked --manifest-path ../../Cargo.toml -p whit-build -- \
+    build host --locked --manifest-path "$PWD/Cargo.toml" --out-dir "$out" "$@"

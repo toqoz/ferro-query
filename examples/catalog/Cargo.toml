@@ -21,3 +21,6 @@ bindgen = ["uniffi/cli"]
 [[bin]]
 name = "bindgen"
 required-features = ["bindgen"]
+
+[package.metadata.whit]
+query = true

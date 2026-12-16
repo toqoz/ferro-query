@@ -1,0 +1,87 @@
+"""Exercise real Cargo and UniFFI artifacts, including a target-dependent API."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def build(directory, platform, *args, failure=None):
+    command = [
+        "cargo", "run", "--quiet", "--locked", "-p", "whit-build", "--",
+        "build", platform, "--manifest-path", directory / "Cargo.toml",
+        "--out-dir", directory / "generated", *args,
+    ]
+    result = subprocess.run(command, cwd=ROOT, text=True, stderr=subprocess.PIPE)
+    if failure is None:
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+    elif result.returncode == 0 or failure not in result.stderr:
+        raise AssertionError(result.stderr)
+
+
+def check(directory, platform):
+    src = directory / "src"
+    src.mkdir()
+    (directory / "Cargo.toml").write_text("""
+[workspace]
+[package]
+name = "bridge-test"
+version = "0.1.0"
+edition = "2024"
+[lib]
+name = "inventory"
+[dependencies]
+uniffi = "0.33"
+[features]
+extra = []
+""")
+    code = """uniffi::setup_scaffolding!();
+#[uniffi::export]
+pub fn count() -> u32 { 42 }
+#[cfg(feature = "extra")]
+#[uniffi::export]
+pub fn another() {}
+"""
+    source = src / "lib.rs"
+    source.write_text(code)
+    extra = ["--abi", "arm64-v8a,x86_64"] if platform == "android" else []
+    build(directory, platform, *extra)
+    out = directory / "generated"
+    kotlin = out / "kotlin/uniffi/inventory/inventory.kt"
+    assert "uniffi_inventory_fn_func_another(" not in kotlin.read_text()
+    assert not (out / "kotlin/WhitModels.kt").exists()
+    if platform == "host":
+        assert (out / "swift/inventory.swift").is_file()
+    else:
+        assert not (out / "swift").exists()
+
+    before = kotlin.stat().st_mtime_ns
+    libs = [p for p in out.rglob("*") if p.suffix in (".so", ".dylib", ".dll")]
+    assert len(libs) == (2 if extra else 1)
+    previous = libs[0].read_bytes()
+    source.write_text(code.replace("42", "43"))
+    build(directory, platform, "--locked", *extra)
+    assert kotlin.stat().st_mtime_ns == before
+    assert libs[0].read_bytes() != previous
+
+    build(directory, platform, "--features", "extra", *extra)
+    assert "uniffi_inventory_fn_func_another(" in kotlin.read_text()
+    snapshot = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    if platform == "android":
+        source.write_text(code.replace('feature = "extra"', 'target_arch = "x86_64"'))
+        build(directory, platform, *extra, failure="UniFFI interfaces differ")
+    else:
+        build(directory, platform, "--query", failure="expected one Whit component")
+    assert snapshot == {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+
+if __name__ == "__main__":
+    # Use the checkout's Cargo configuration and reuse its target cache.
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    os.environ["CARGO_TARGET_DIR"] = str(target)
+    target.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=target, prefix="whit fixture ") as tmp:
+        check(Path(tmp), "android" if "--android" in sys.argv else "host")
