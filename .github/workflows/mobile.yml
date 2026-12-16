@@ -1,0 +1,86 @@
+name: Whit Build
+on:
+  push:
+    paths:
+      - 'crates/whit-build/**'
+      - 'crates/whit-query-bindgen/**'
+      - 'examples/catalog/mobile/**'
+      - 'examples/catalog/src/**'
+      - 'examples/catalog/Cargo.*'
+      - '.github/workflows/mobile.yml'
+  pull_request:
+    paths:
+      - 'crates/whit-build/**'
+      - 'crates/whit-query-bindgen/**'
+      - 'examples/catalog/mobile/**'
+      - 'examples/catalog/src/**'
+      - 'examples/catalog/Cargo.*'
+      - '.github/workflows/mobile.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - run: gradle -p examples/catalog/mobile/android :assembleDebug :core:assembleRelease
+      - name: Verify both native libraries and the generated client
+        working-directory: examples/catalog/mobile/android
+        run: |
+          archive=core/build/outputs/aar/core-release.aar
+          apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
+          for abi in arm64-v8a x86_64; do
+            unzip -Z1 "$archive" | grep -Fx "jni/$abi/libwhit_catalog.so"
+            unzip -Z1 "$apk" | grep -Fx "lib/$abi/libwhit_catalog.so"
+          done
+          unzip -p "$archive" classes.jar > "$RUNNER_TEMP/catalog.jar"
+          jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'uniffi/whit_catalog/SearchQueries.class'
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Build the catalog from a clean checkout
+        working-directory: examples/catalog/mobile
+        run: |
+          bash prepare.sh ios
+          grep -q 'WhitModels.swift in Sources' ios/Catalog.xcodeproj/project.pbxproj
+          xcodebuild -project ios/Catalog.xcodeproj -scheme Catalog -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      - name: Package device and universal simulator libraries
+        run: |
+          cargo run --locked -p whit-build -- build ios --locked --xcframework \
+            --manifest-path examples/catalog/Cargo.toml --out-dir "$RUNNER_TEMP/component" \
+            --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          framework="$RUNNER_TEMP/component/whit_catalog.xcframework"
+          test -f "$framework/Info.plist"
+          test -f "$framework/ios-arm64/Headers/module.modulemap"
+          xcrun lipo "$framework"/ios-*-simulator/libwhit_catalog.a -verify_arch arm64 x86_64

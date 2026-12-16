@@ -55,13 +55,13 @@ publishing {
 // a headless Compose composition and real lifecycle state transitions.
 val catalog = file("../examples/catalog")
 val generated = layout.buildDirectory.dir("generated/whit_catalog")
-val nativeDir = file(System.getenv("CARGO_TARGET_DIR") ?: "${catalog}/target").resolve("debug")
+val nativeDir = generated.map { it.dir("lib") }
 val generateCatalog by tasks.registering(Exec::class) {
     workingDir(catalog)
-    commandLine("bash", "generate.sh", generated.get().asFile, nativeDir)
+    commandLine("bash", "generate.sh", generated.get().asFile)
 }
 kotlin.sourceSets.test {
-    kotlin.srcDirs(catalog.resolve("kotlin"), catalog.resolve("compose"), generated)
+    kotlin.srcDirs(catalog.resolve("kotlin"), catalog.resolve("compose"), generated.map { it.dir("kotlin") })
 }
 tasks.named("compileTestKotlin") { dependsOn(generateCatalog) }
 configurations.testImplementation { extendsFrom(configurations.compileOnly.get()) }
@@ -82,7 +82,7 @@ listOf("MainKt", "LifecycleCheckKt").forEach { entry ->
         mainClass.set(entry)
         classpath = sourceSets.test.get().runtimeClasspath
         systemProperty("java.awt.headless", "true")
-        systemProperty("jna.library.path", nativeDir.absolutePath)
+        systemProperty("jna.library.path", nativeDir.get().asFile.absolutePath)
     }
     tasks.check { dependsOn(runner) }
 }

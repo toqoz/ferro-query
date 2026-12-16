@@ -6,31 +6,55 @@ On a subsequent launch the apps can display up to 40 cached IDs from the initial
 
 ## Build
 
-Run commands from this directory. Use a Rust toolchain with the device target installed. The preparation script builds the host library for code generation and the release library for a physical ARM64 device. Run it again after changing the Rust API.
+Run these commands in this directory. Both IDEs run [Whit Build](../../../crates/whit-build)
+from the repository on every build. Cargo checks for Rust changes. The CLI generates
+bindings from the requested target and updates changed files only. Debug and release
+builds use separate output directories.
 
 ### iOS
 
-Use a Mac with Xcode 16 or later and XcodeGen.
+Use a Mac with Xcode 16 or later and XcodeGen. Install the device target and the
+simulator targets you intend to build. This example uses iOS 18 or later.
 
 ```sh
-rustup target add aarch64-apple-ios
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
 bash prepare.sh ios
 open ios/Catalog.xcodeproj
 ```
 
-Select the signing team and a physical iOS 18 or newer device. The sample includes the Swift adapter sources directly.
+Select a simulator or configure a signing team for a physical device, then press
+Run. The [build phase](ios/build-whit.sh) reads the active SDK, architectures and
+configuration and writes to `$DERIVED_FILE_DIR/whit`. The sample disables script
+sandboxing for this target so Cargo can read the workspace and use its caches.
+Rerun XcodeGen when the project specification or list of Swift sources changes.
+
+For a simulator build from the command line after project generation:
+
+```sh
+xcodebuild -project ios/Catalog.xcodeproj -scheme Catalog -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  ARCHS="$(uname -m)" CODE_SIGNING_ALLOWED=NO build
+```
 
 ### Android
 
-Use JDK 17, Gradle 8.14.3, Android SDK 36, the NDK, and cargo-ndk. Point ANDROID_HOME and ANDROID_NDK_HOME at the installed tools.
+Use JDK 17 or 21, Gradle 8.14.3, Android SDK 36 and the NDK. Set
+`ANDROID_NDK_HOME` to your NDK root or install the NDK selected by the Android
+Gradle plugin. Open `android` in Android Studio and press Run after installing
+the Rust targets. Gradle runs Whit Build without a separate preparation step.
 
 ```sh
-rustup target add aarch64-linux-android
-bash prepare.sh android
-gradle -p android assembleDebug
+rustup target add aarch64-linux-android x86_64-linux-android
+gradle -p android :assembleDebug :core:assembleRelease
 ```
 
-Android Studio can open the android directory after preparation. Use an ARM64 device. The debug APK is for functional checks. Profile an optimized build signed locally.
+For a single ABI, add `-PwhitAbis=arm64-v8a` or `-PwhitAbis=x86_64`. The app
+depends on [the core module](android/core/build.gradle.kts). Its release AAR
+in `android/core/build/outputs/aar/core-release.aar` contains the matching native
+libraries, compiled Kotlin bindings, models, adapters and manual comparison.
+Consumers of the raw AAR must supply the module's declared dependencies,
+including the JNA Android AAR. The debug APK is for functional checks.
+Profile an optimized build signed locally.
 
 ## Compare the list drivers
 

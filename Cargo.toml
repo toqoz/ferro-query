@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/whit-build",
     "crates/whit-query",
     "crates/whit-query-uniffi",
     "crates/whit-query-bindgen",

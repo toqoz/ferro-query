@@ -8,8 +8,24 @@ targets:
       - CatalogApp.swift
       - ../../swift/ManualDirectory.swift
       - ../../../../adapters/swift
-      - ../generated/whit/WhitModels.swift
-      - ../generated/whit/whit_catalog.swift
+      # Real compile inputs even on the first build, before the files exist.
+      - path: $(DERIVED_FILE_DIR)/whit/swift/WhitModels.swift
+        type: file
+        optional: true
+      - path: $(DERIVED_FILE_DIR)/whit/swift/whit_catalog.swift
+        type: file
+        optional: true
+    preBuildScripts:
+      - name: Build Whit
+        path: build-whit.sh
+        shell: /bin/bash
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/whit/swift/WhitModels.swift
+          - $(DERIVED_FILE_DIR)/whit/swift/whit_catalog.swift
+          - $(DERIVED_FILE_DIR)/whit/swift/whit_catalogFFI.h
+          - $(DERIVED_FILE_DIR)/whit/swift/whit_catalogFFI.modulemap
+          - $(DERIVED_FILE_DIR)/whit/lib/libwhit_catalog.a
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.whit.catalog
@@ -17,5 +33,6 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../generated/whit/whit_catalogFFI.modulemap"
-        OTHER_LDFLAGS: "$(inherited) -L$(SRCROOT)/../generated/whit -lwhit_catalog"
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        OTHER_SWIFT_FLAGS: '$(inherited) -Xcc "-fmodule-map-file=$(DERIVED_FILE_DIR)/whit/swift/whit_catalogFFI.modulemap"'
+        OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/whit/lib/libwhit_catalog.a"'
