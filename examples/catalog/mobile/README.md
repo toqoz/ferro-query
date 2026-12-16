@@ -56,6 +56,29 @@ Consumers of the raw AAR must supply the module's declared dependencies,
 including the JNA Android AAR. The debug APK is for functional checks.
 Profile an optimized build signed locally.
 
+## Try Android restoration
+
+The optional Android example uses [Whit Restore](../../../restore/kotlin)
+with an ordinary Compose dialog. Launch a fresh task with the opt-in flag.
+
+```sh
+adb shell am start -S -n dev.whit.catalog/.MainActivity --ez restore true
+```
+
+Open an original product and edit its name without submitting. Press Home,
+then run `adb shell am kill dev.whit.catalog`. Return via Recents. The saved
+dialog can reopen once the Rust session connects, even when the list has not
+loaded the product yet. Dismiss it and open it again to start a fresh edit.
+Use sample text only. This mode saves the visit and the name using Android
+saved instance state. A force stop or removing the task can clear that state.
+Rows created by **Sync +10** disappear when the fixture resets.
+
+Tap **New post**, type a message and repeat the same Home, kill and return
+sequence. The unsent text should reappear. **Send & new** simulates a
+successful send and opens a blank post in place. **Discard** closes the
+editor. Opening **New post** again should also start empty. The demo sends
+nothing over the network.
+
 ## Compare the list drivers
 
 The default launch uses the generated directory query. Relaunch with the Xcode scheme argument `-manual` or an Android intent extra to compare the direct UniFFI implementation.

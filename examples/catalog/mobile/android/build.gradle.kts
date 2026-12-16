@@ -26,6 +26,7 @@ android {
 
 kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    sourceSets.named("main") { kotlin.srcDir("../../../../restore/kotlin/src/main/kotlin") }
 }
 dependencies {
     implementation(project(":core"))
