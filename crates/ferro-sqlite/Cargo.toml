@@ -6,7 +6,7 @@ publish = false
 repository = "https://github.com/toqoz/ferro-query"
 
 [dependencies]
-rusqlite = { version = "0.43", features = ["bundled", "hooks", "extra_check"] }
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "extra_check", "functions", "collation"] }
 
 [dev-dependencies]
 tempfile = "3"

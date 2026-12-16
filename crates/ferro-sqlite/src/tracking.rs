@@ -43,19 +43,59 @@ impl Access {
 struct Trace {
     active: Option<Access>,
     cache: HashMap<String, Access>,
+    shadows: HashMap<String, String>,
+    migration: bool,
 }
+
+fn shadow_tables(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare("PRAGMA main.table_list")?;
+    let mut tables = stmt.query([])?;
+    let mut shadows = HashMap::new();
+    while let Some(row) = tables.next()? {
+        if row.get::<_, String>("type")? == "shadow" {
+            // SQLite's bundled modules use <virtual table>_<suffix>. Check
+            // the shadow flag first so ordinary tables keep their identity.
+            let name = row.get::<_, String>("name")?.to_ascii_lowercase();
+            if let Some((parent, _)) = name.rsplit_once('_') {
+                let parent = parent.to_owned();
+                shadows.insert(name, parent);
+            }
+        }
+    }
+    Ok(shadows)
+}
+
 impl Trace {
     fn record(&mut self, ctx: AuthContext<'_>) -> Authorization {
+        use AuthAction::*;
+        if self.migration
+            && matches!(
+                ctx.action,
+                Transaction { .. }
+                    | Savepoint { .. }
+                    | Attach { .. }
+                    | Detach { .. }
+                    | Pragma {
+                        pragma_value: Some(_),
+                        ..
+                    }
+            )
+        {
+            return Authorization::Deny;
+        }
         let Some(access) = self.active.as_mut() else {
             return Authorization::Allow;
         };
-        use AuthAction::*;
+        let table = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            self.shadows.get(&name).cloned().unwrap_or(name)
+        };
         match ctx.action {
             Read { table_name, .. } => {
-                access.reads.insert(table_name.to_ascii_lowercase());
+                access.reads.insert(table(table_name));
             }
             Insert { table_name } | Delete { table_name } | Update { table_name, .. } => {
-                access.writes.insert(table_name.to_ascii_lowercase());
+                access.writes.insert(table(table_name));
             }
             Select | Function { .. } | Recursive => {}
             // FTS5 consults these during initialization.
@@ -77,8 +117,24 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub fn new(mut conn: Connection, capacity: usize) -> Result<Self> {
-        let trace = Arc::new(Mutex::new(Trace::default()));
+    pub fn new(conn: Connection, capacity: usize) -> Result<Self> {
+        let shadows = shadow_tables(&conn)?;
+        Self::install(
+            conn,
+            capacity,
+            Trace {
+                shadows,
+                ..Trace::default()
+            },
+        )
+    }
+
+    pub fn for_migrations(conn: Connection, capacity: usize) -> Result<Self> {
+        Self::install(conn, capacity, Trace::default())
+    }
+
+    fn install(mut conn: Connection, capacity: usize, initial: Trace) -> Result<Self> {
+        let trace = Arc::new(Mutex::new(initial));
         let log = trace.clone();
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
             log.lock().unwrap().record(ctx)
@@ -89,6 +145,16 @@ impl Worker {
             trace,
             capacity,
         })
+    }
+
+    pub fn migrate_batch(&self, script: &str) -> Result<()> {
+        self.trace.lock().unwrap().migration = true;
+        let result = self.conn.execute_batch(script);
+        let mut trace = self.trace.lock().unwrap();
+        trace.migration = false;
+        self.conn.flush_prepared_statement_cache();
+        trace.cache.clear();
+        result.map_err(Error::from)
     }
 
     pub fn session(&self) -> Session<'_> {

@@ -1,8 +1,5 @@
 use crate::{Access, Error, Result, Session, tracking::Worker};
-use rusqlite::{
-    Connection, OpenFlags, Transaction, TransactionBehavior,
-    hooks::{AuthAction, AuthContext, Authorization},
-};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig};
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -35,6 +32,11 @@ impl Default for Config {
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 impl Cancellation {
+    /// Share a cancellation flag with the task that owns this read.
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
@@ -132,56 +134,102 @@ pub struct Database {
     handlers: Vec<Handler>,
 }
 
-fn configure(conn: &Connection, config: Config) -> Result<()> {
+/// Identifies the connection passed to the setup hook in [`Database::open_with`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionRole {
+    Writer,
+    Reader,
+}
+
+/// One append-only schema version. SQL supports DDL and multiple statements.
+/// Rust callbacks use the ordinary session API for data transformations.
+pub enum Migration<'a> {
+    Sql(&'a str),
+    Rust(&'a dyn Fn(&mut Session<'_>) -> Result<()>),
+}
+
+fn configure(
+    conn: &Connection,
+    config: Config,
+    role: ConnectionRole,
+    setup: &mut impl FnMut(&Connection, ConnectionRole) -> Result<()>,
+) -> Result<()> {
     conn.busy_timeout(config.busy_timeout)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
+    setup(conn, role)?;
+    if !conn.is_autocommit() {
+        return Err(Error::Invalid("connection setup left a transaction open"));
+    }
+    // Untracked statements prepared by the setup hook must never be reused.
+    conn.flush_prepared_statement_cache();
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
     Ok(())
 }
 
-fn migrate(conn: &mut Connection, scripts: &[&str]) -> Result<()> {
-    let applying = Arc::new(AtomicBool::new(false));
-    let gate = applying.clone();
-    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-        if gate.load(Ordering::Relaxed)
-            && matches!(
-                ctx.action,
-                AuthAction::Transaction { .. }
-                    | AuthAction::Savepoint { .. }
-                    | AuthAction::Attach { .. }
-                    | AuthAction::Detach { .. }
-                    | AuthAction::Pragma {
-                        pragma_value: Some(_),
-                        ..
-                    }
-            )
-        {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn migrate(conn: Connection, capacity: usize, migrations: &[Migration<'_>]) -> Result<Connection> {
+    // DROP TABLE can run cascading deletes when rebuilding a parent. Disable
+    // enforcement outside the transaction, then check the final schema once.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+    let worker = Worker::for_migrations(conn, capacity)?;
+    let tx = Transaction::new_unchecked(&worker.conn, TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? as usize;
-    if version > scripts.len() {
+    if version > migrations.len() {
         return Err(Error::Invalid("database is newer than supplied migrations"));
     }
-    for (index, script) in scripts.iter().enumerate().skip(version) {
-        applying.store(true, Ordering::Relaxed);
-        tx.execute_batch(script)?;
-        applying.store(false, Ordering::Relaxed);
+    for (index, migration) in migrations.iter().enumerate().skip(version) {
+        match migration {
+            Migration::Sql(sql) => worker.migrate_batch(sql)?,
+            Migration::Rust(apply) => {
+                let mut session = worker.session();
+                apply(&mut session)?;
+                session.check()?;
+            }
+        }
         if tx.is_autocommit() {
             return Err(Error::Invalid("migration ended its transaction"));
         }
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
     }
+    if version < migrations.len() {
+        let mut check = tx.prepare("PRAGMA main.foreign_key_check")?;
+        if let Some(row) = check.query([])?.next()? {
+            return Err(Error::ForeignKeyViolation {
+                table: row.get(0)?,
+                rowid: row.get(1)?,
+                parent: row.get(2)?,
+                constraint: row.get(3)?,
+            });
+        }
+    }
     tx.commit()?;
-    Ok(())
+    // Errors above drop the connection. Only return a fully configured writer.
+    let conn = worker.conn;
+    conn.flush_prepared_statement_cache();
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
+    Ok(conn)
 }
 
 impl Database {
-    /// Use append-only migration scripts. Empty scripts leave an existing
-    /// application's schema and version untouched.
+    /// Run append-only SQL migrations with the same foreign key checks as
+    /// [`Self::open_with`]. An empty slice leaves the schema and version untouched.
     pub fn open(path: impl AsRef<Path>, config: Config, migrations: &[&str]) -> Result<Self> {
+        let steps: Vec<_> = migrations.iter().copied().map(Migration::Sql).collect();
+        Self::open_with(path, config, &steps, |_, _| Ok(()))
+    }
+
+    /// Configure the writer before migrations and each reader before use.
+    /// Use the trusted setup hook for functions, collations and connection
+    /// settings. Leave schema changes to migrations and keep autocommit on.
+    /// A reader setup failure closes the database after migrations commit.
+    ///
+    /// All pending versions run in one transaction with foreign key actions
+    /// disabled. Explicitly repair child rows during data transformations.
+    /// The final schema must pass `foreign_key_check` before commit.
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        config: Config,
+        migrations: &[Migration<'_>],
+        mut setup: impl FnMut(&Connection, ConnectionRole) -> Result<()>,
+    ) -> Result<Self> {
         let path = path.as_ref();
         if config.readers == 0
             || config.statement_capacity == 0
@@ -199,7 +247,7 @@ impl Database {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        configure(&writer, config)?;
+        configure(&writer, config, ConnectionRole::Writer, &mut setup)?;
         let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(Error::Invalid("WAL is unavailable"));
@@ -210,7 +258,7 @@ impl Database {
             |_| Ok(()),
         )?;
         if !migrations.is_empty() {
-            migrate(&mut writer, migrations)?;
+            writer = migrate(writer, config.statement_capacity, migrations)?;
         }
         let mut readers = Vec::new();
         for _ in 0..config.readers {
@@ -218,7 +266,7 @@ impl Database {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            configure(&reader, config)?;
+            configure(&reader, config, ConnectionRole::Reader, &mut setup)?;
             reader.pragma_update(None, "query_only", true)?;
             readers.push(Worker::new(reader, config.statement_capacity)?);
         }

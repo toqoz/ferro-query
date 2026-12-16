@@ -1,8 +1,10 @@
-//! File-backed SQLite snapshots and conservative, commit-scoped table tracking.
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 mod database;
 mod tracking;
-pub use database::{Cancellation, Checkpoint, Config, Database, Metrics};
+pub use database::{
+    Cancellation, Checkpoint, Config, ConnectionRole, Database, Metrics, Migration,
+};
 pub use rusqlite;
 pub use tracking::{Access, Session};
 
@@ -15,6 +17,12 @@ pub enum Error {
     Undeclared {
         operation: &'static str,
         table: String,
+    },
+    ForeignKeyViolation {
+        table: String,
+        rowid: Option<i64>,
+        parent: String,
+        constraint: i64,
     },
     Cancelled,
 }
@@ -30,6 +38,21 @@ impl std::fmt::Display for Error {
             Self::Invalid(msg) => f.write_str(msg),
             Self::Undeclared { operation, table } => {
                 write!(f, "undeclared {operation} on table {table}")
+            }
+            Self::ForeignKeyViolation {
+                table,
+                rowid,
+                parent,
+                constraint,
+            } => {
+                write!(
+                    f,
+                    "migration violated foreign key {constraint} from {table} to {parent}"
+                )?;
+                if let Some(rowid) = rowid {
+                    write!(f, " at row {rowid}")?;
+                }
+                Ok(())
             }
             Self::Cancelled => f.write_str("read cancelled"),
         }
