@@ -41,6 +41,15 @@ public enum RestorationRecovery: Sendable {
 /// Each session exclusively owns its file. Revision order also protects
 /// against a superseded save task reaching the actor after a later one.
 actor Archive {
+    /// Encoding (including custom Codable code) and file replacement are
+    /// synchronous and can block. Run them on a dedicated serial queue so a
+    /// slow disk or encoder never occupies a thread of the cooperative pool.
+    private let queue = DispatchSerialQueue(label: "whit.restore.archive")
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        queue.asUnownedSerialExecutor()
+    }
+
     /// The serialized representation has the same v1 shape as Checkpoint,
     /// but structural equality does not depend on dictionary iteration order.
     private struct EncodedCheckpoint: Encodable, Equatable {
