@@ -4,6 +4,7 @@ mod cargo;
 mod doctor;
 mod output;
 mod platform;
+mod xcode;
 
 use anyhow::{Context, Result, ensure};
 use camino::Utf8PathBuf;
@@ -47,6 +48,8 @@ enum Platform {
     #[default]
     Host,
     Ios,
+    /// Build for the active Xcode iOS destination in a Run Script phase.
+    Xcode,
     Android,
 }
 
@@ -126,7 +129,10 @@ struct Ios {
     targets: Vec<String>,
 }
 
-fn build(args: Build) -> Result<()> {
+fn build(mut args: Build) -> Result<()> {
+    if args.platform == Platform::Xcode {
+        xcode::configure(&mut args, |key| std::env::var(key).ok())?;
+    }
     let project = cargo::Project::read(&args)?;
     let config = &project.settings;
     let slices = platform::plan(&args, config)?;
@@ -139,9 +145,7 @@ fn build(args: Build) -> Result<()> {
             .join(if args.release { "release" } else { "debug" })
     });
     let output = Output::new(&target)?;
-    let scratch = tempfile::tempdir()?;
-    let root =
-        camino::Utf8Path::from_path(scratch.path()).context("temporary path is not UTF-8")?;
+    let root = output.workspace();
     let mut libraries = vec![];
     for slice in &slices {
         let path = project

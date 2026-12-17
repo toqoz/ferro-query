@@ -113,6 +113,7 @@ pub fn plan(args: &Build, config: &Settings) -> Result<Vec<Slice>> {
     let mut unique = HashSet::new();
     match args.platform {
         Platform::Host => Ok(vec![Slice::Host]),
+        Platform::Xcode => unreachable!("Xcode resolves to iOS before planning"),
         Platform::Ios => {
             let mut targets = if args.target.is_empty() {
                 config.ios.targets.clone()
@@ -195,7 +196,7 @@ fn framework_name(filename: &str) -> Result<&str> {
 
 fn combine(inputs: &[&Utf8PathBuf], output: &Utf8Path) -> Result<()> {
     if inputs.len() == 1 {
-        fs::copy(inputs[0], output)?;
+        fs::rename(inputs[0], output)?;
     } else {
         run(Command::new("xcrun")
             .args(["lipo", "-create"])
@@ -222,7 +223,7 @@ pub fn package(
             let dir = out.join("jniLibs").join(abi);
             fs::create_dir_all(&dir)?;
             let dest = dir.join(filename);
-            fs::copy(path, &dest)?;
+            fs::rename(path, &dest)?;
             if args.release {
                 run(Command::new(tools.join(executable("llvm-strip")))
                     .arg("--strip-unneeded")
@@ -283,6 +284,19 @@ mod tests {
     use super::*;
     use crate::{Cli, Command as Action};
     use clap::Parser;
+
+    #[test]
+    fn single_slice_packaging_consumes_only_the_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let source = dir.join("input.a");
+        let dest = dir.join("output.a");
+        fs::write(&source, b"archive")?;
+        combine(&[&source], &dest)?;
+        assert!(!source.exists());
+        assert_eq!(fs::read(dest)?, b"archive");
+        Ok(())
+    }
 
     fn build(args: &[&str]) -> Build {
         let cli = Cli::parse_from(["whit", "build"].into_iter().chain(args.iter().copied()));
