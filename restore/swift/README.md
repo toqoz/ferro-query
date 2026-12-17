@@ -216,9 +216,12 @@ The first write after opening an older checkpoint may normalize JSON key order.
 
 The host flushes when the scene becomes inactive or enters the background.
 On iOS it requests additional background time before the flush and releases it
-on completion or expiration. An explicit-file session should call
-`await session.flush()` on deactivation and, on iOS, obtain and release its
-own `UIApplication.beginBackgroundTask` assertion when appropriate.
+on completion or expiration. The flush starts after the views have handled
+the same scene-phase change, so state that a descendant writes as the scene
+deactivates (such as a list position) is included. An explicit-file session
+should call `await session.flush()` on deactivation (after yielding once, for
+the same reason) and, on iOS, obtain and release its own
+`UIApplication.beginBackgroundTask` assertion when appropriate.
 Concurrent flushes join a write that covers their outstanding revision. If
 that write fails with an I/O error, they share one immediate retry using the
 latest snapshot, including when they joined an already running write.

@@ -91,8 +91,11 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
             await work.value
         }
         .onChange(of: phase) {
-            if phase != .active, let session = controller.session,
-               session.lifecycle == .open, session.status == .pending || session.status == .failed {
+            // Do not test the status here: descendants observe the same phase
+            // change (a list saves its position as the scene deactivates), and
+            // SwiftUI does not run their onChange before this one. flush()
+            // runs after this update and skips a session with nothing pending.
+            if phase != .active, let session = controller.session, session.lifecycle == .open {
                 // Request the assertion synchronously as the scene deactivates,
                 // before yielding to the asynchronous writer. Capture this
                 // session so a later account switch cannot redirect the flush.
@@ -101,10 +104,14 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
                 assertion.begin()
                 Task {
                     defer { assertion.end() }
+                    await Task.yield()
                     await session.flush()
                 }
                 #else
-                Task { await session.flush() }
+                Task {
+                    await Task.yield()
+                    await session.flush()
+                }
                 #endif
             }
         }
