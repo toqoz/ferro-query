@@ -1,4 +1,4 @@
-name: Compare two Android ABIs with arm64 only on PR 18
+name: Measure Android debug information levels
 on:
   push:
     branches: [bench/query-cost-18]
@@ -18,4 +18,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustc -Vv && cargo -V
+      - name: Inspect public AGP 8.12.3 API
+        continue-on-error: true
+        run: |
+          curl -fsSL https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle-api/8.12.3/gradle-api-8.12.3-sources.jar -o "$RUNNER_TEMP/api.jar"
+          unzip -q "$RUNNER_TEMP/api.jar" -d "$RUNNER_TEMP/agp-api"
+          grep -inEr '\b(abiFilters|targetAbi|supportedAbis|deviceAbi|targetDevice|injectedBuildAbi)\b' "$RUNNER_TEMP/agp-api/com/android/build/api/" | head -60
       - run: python3 tools/compare18.py
