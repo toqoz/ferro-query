@@ -135,9 +135,7 @@ fn build(args: Build) -> Result<()> {
             .join(if args.release { "release" } else { "debug" })
     });
     let output = Output::new(&target)?;
-    let scratch = tempfile::tempdir()?;
-    let root =
-        camino::Utf8Path::from_path(scratch.path()).context("temporary path is not UTF-8")?;
+    let root = output.workspace();
     let mut libraries = vec![];
     for slice in &slices {
         let path = project
