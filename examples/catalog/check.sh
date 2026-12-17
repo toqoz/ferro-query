@@ -11,6 +11,14 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 bash generate.sh "$gen/bindings"
 
+# The standalone reader and the build's validated records must agree byte for byte.
+cargo run --quiet --locked --manifest-path ../../Cargo.toml -p whit-build -- \
+    query generate "$out"/libwhit_catalog.* "$gen/models"
+cmp "$gen/models/WhitModels.swift" "$gen/bindings/swift/WhitModels.swift"
+for file in WhitModels.kt WhitCompose.kt; do
+    cmp "$gen/models/$file" "$gen/bindings/kotlin/$file"
+done
+
 case "${1:-both}" in
   swift|kotlin|both) ;;
   *) echo "Usage: bash check.sh [swift|kotlin|both]" >&2; exit 1 ;;

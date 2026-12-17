@@ -7,6 +7,7 @@ use uniffi_bindgen::{
     bindings::{GenerateOptions, TargetLanguage, generate_with_bindgen_paths},
     macro_metadata::extract_from_library,
 };
+use whit_query_bindgen::Language;
 
 // Inputs are sorted. Compare as multisets so duplicate records are visible.
 fn difference<T: Ord + std::fmt::Debug>(left: &[T], right: &[T]) -> String {
@@ -33,7 +34,7 @@ fn difference<T: Ord + std::fmt::Debug>(left: &[T], right: &[T]) -> String {
     lines.join("\n")
 }
 
-pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
+fn validate(paths: &[Utf8PathBuf]) -> Result<Vec<uniffi_meta::Metadata>> {
     let mut first: Option<Vec<_>> = None;
     for path in paths {
         let mut metadata = extract_from_library(path)
@@ -43,7 +44,9 @@ pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
             "no UniFFI metadata in {path}. Check for stripped symbols or use --no-bindings"
         );
         // Archive members and symbols can be returned in different orders.
-        metadata.sort_unstable();
+        if paths.len() > 1 {
+            metadata.sort_unstable();
+        }
         if let Some(reference) = &first {
             ensure!(
                 reference == &metadata,
@@ -55,7 +58,7 @@ pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
             first = Some(metadata);
         }
     }
-    Ok(())
+    first.context("missing native library")
 }
 
 struct Roots(HashMap<String, Utf8PathBuf>);
@@ -69,56 +72,54 @@ impl BindgenPathsLayer for Roots {
 pub fn generate(
     project: &Project,
     platform: Platform,
-    library: &Utf8Path,
+    libraries: &[Utf8PathBuf],
     out: &Utf8Path,
     query: bool,
 ) -> Result<()> {
-    let models = if query {
-        let tmp = tempfile::tempdir()?;
-        let dir = Utf8Path::from_path(tmp.path()).context("temporary path is not UTF-8")?;
-        whit_query_bindgen::generate(library, dir, project.settings.component.as_deref())?;
-        Some(tmp)
-    } else {
-        None
+    let metadata = validate(libraries)?;
+    let languages: &[Language] = match platform {
+        Platform::Ios => &[Language::Swift],
+        Platform::Android => &[Language::Kotlin],
+        _ => &[Language::Swift, Language::Kotlin],
     };
-    for (language, directory, files) in [
-        (TargetLanguage::Swift, "swift", &["WhitModels.swift"][..]),
-        (
-            TargetLanguage::Kotlin,
-            "kotlin",
-            &["WhitModels.kt", "WhitCompose.kt"][..],
-        ),
-    ] {
-        if matches!(
-            (platform, language),
-            (Platform::Ios, TargetLanguage::Kotlin) | (Platform::Android, TargetLanguage::Swift)
-        ) {
-            continue;
-        }
+    let files = if query {
+        whit_query_bindgen::render(metadata, project.settings.component.as_deref(), languages)?
+    } else {
+        Vec::new()
+    };
+    for &language in languages {
         let mut paths = BindgenPaths::default();
         paths.add_layer(Roots(project.roots.clone()));
-        let out_dir = out.join(directory);
+        let target = match language {
+            Language::Swift => TargetLanguage::Swift,
+            Language::Kotlin => TargetLanguage::Kotlin,
+        };
         generate_with_bindgen_paths(
             GenerateOptions {
-                source: library.to_owned(),
-                languages: vec![language],
-                out_dir: out_dir.clone(),
+                source: libraries[0].clone(),
+                languages: vec![target],
+                out_dir: out.join(directory(language)),
                 ..Default::default()
             },
             paths,
         )?;
-        if let Some(models) = &models {
-            for file in files {
-                let destination = out_dir.join(file);
-                ensure!(
-                    !destination.try_exists()?,
-                    "UniFFI output conflicts with {file}"
-                );
-                fs::copy(models.path().join(file), destination)?;
-            }
-        }
+    }
+    for (language, name, contents) in files {
+        let destination = out.join(directory(language)).join(name);
+        ensure!(
+            !destination.try_exists()?,
+            "UniFFI output conflicts with {name}"
+        );
+        fs::write(destination, contents)?;
     }
     Ok(())
+}
+
+fn directory(language: Language) -> &'static str {
+    match language {
+        Language::Swift => "swift",
+        Language::Kotlin => "kotlin",
+    }
 }
 
 #[cfg(test)]
