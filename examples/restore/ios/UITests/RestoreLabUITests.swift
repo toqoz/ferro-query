@@ -112,11 +112,14 @@ extension RestoreLabUITests {
                       "The app did not enter the background. \(before)")
         sleep(10)
         lab.relaunch()
+        // A query timeout below means the relaunched app stopped responding,
+        // not that the window failed to restore.
+        let after = lab.diagnostics()
         let restored = lab.app.windows.textFields.matching(
             NSPredicate(format: "identifier == 'name' AND value == %@", text)
         ).firstMatch
         let found = restored.waitForExistence(timeout: 45)
-        XCTAssertTrue(found, "Not restored. Before: \(before) After: \(lab.diagnostics())")
+        XCTAssertTrue(found, "Not restored. Before: \(before) After: \(after)")
     }
 }
 

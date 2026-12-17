@@ -47,15 +47,22 @@ private struct Launch: View {
 /// in scene storage, this scene's session, the open sessions and the owner's files.
 private struct Diagnostics: View {
     @SceneStorage("dev.whit.restore.window") private var window: String?
+    @State private var text = ""
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
-            Text(summary)
-                .font(.system(size: 6))
-                .accessibilityIdentifier("diagnostics")
-                .accessibilityLabel(summary)
-                .allowsHitTesting(false)
-        }
+        // Refresh a few times after launch only, so the label never keeps the
+        // main thread or accessibility snapshots busy.
+        Text(text)
+            .font(.system(size: 6))
+            .accessibilityIdentifier("diagnostics")
+            .accessibilityLabel(text)
+            .allowsHitTesting(false)
+            .task {
+                for _ in 0..<10 {
+                    text = summary
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            }
     }
 
     private var summary: String {
