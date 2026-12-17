@@ -27,7 +27,7 @@ def make(label, ref):
     println!("Built''')
     path.write_text(src)
     # Same external crates. Force rebuilding both local packages even when their versions match.
-    if label == "B":
+    if label == "A":
         for pkg in ["whit-build","whit-query-bindgen"]:
             run("cargo","clean","--release","-p",pkg,cwd=tree)
     run("cargo","build","--locked","--release","-p","whit-build",cwd=tree)
@@ -35,9 +35,10 @@ def make(label, ref):
     shutil.copy2(tmp/"build/release/whit", tmp/("whit"+label))
 
 def compare(name, flags):
-    dest = tmp / ("out-" + name)
+    dest = tmp / ("out-" + name + "-A")
     def once(label):
-        cmd = [tmp/("whit"+label), "build", *flags, "--locked", "--manifest-path", "examples/catalog/Cargo.toml", "--out-dir", dest]
+        dest = tmp / ("out-" + name + "-" + label)
+        cmd = [tmp/"whitB", "build", "android","--abi", ("arm64-v8a,x86_64" if label=="A" else "arm64-v8a"), "--locked", "--manifest-path", "examples/catalog/Cargo.toml", "--out-dir", dest]
         t = time.perf_counter()
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         elapsed = (time.perf_counter() - t)*1000
@@ -50,7 +51,10 @@ def compare(name, flags):
     once("A")
     expected = digest()
     once("B")
-    assert digest() == expected
+    dest = tmp / ("out-" + name + "-B")
+    for p,v in digest().items():
+        if not p.endswith(".whit-output.json"): assert expected[p]==v
+    expected = digest()
     print("MATCH",name,len(expected),flush=True)
     file = root/"examples/catalog/src/lib.rs"
     src = file.read_text()
@@ -72,13 +76,7 @@ def compare(name, flags):
 with TemporaryDirectory() as d:
     tmp = Path(d).resolve()
     os.environ["CARGO_TARGET_DIR"] = str(tmp/"build")
-    make("A",base)
     make("B",head)
     os.environ["CARGO_TARGET_DIR"] = str(tmp/"catalog")
-    if sys.platform == "darwin":
-        run("rustup","target","add","aarch64-apple-ios-sim")
-        compare("ios",["ios","--target","aarch64-apple-ios-sim"])
-    else:
-        compare("host",["host"])
-        run("rustup","target","add","aarch64-linux-android","x86_64-linux-android")
-        compare("android",["android","--abi","arm64-v8a,x86_64"])
+    run("rustup","target","add","aarch64-linux-android","x86_64-linux-android")
+    compare("abi",[])

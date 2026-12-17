@@ -1,4 +1,4 @@
-name: Compare Whit Build before and after PR 18
+name: Compare two Android ABIs with arm64 only on PR 18
 on:
   push:
     branches: [bench/query-cost-18]
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
