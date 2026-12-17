@@ -1,14 +1,33 @@
 import Foundation
 import SwiftUI
+import WhitRestore
 
 @main @MainActor
 struct CatalogApp: App {
     var body: some Scene {
-        WindowGroup { DirectoryScreen() }
+        WindowGroup {
+            RestorationHost(initial: CatalogNavigation()) { session in
+                DirectoryEntry().visitScope(session.navigation.directory, in: session)
+            }
+        }
     }
 }
 
-// Only cache public sample rows. Edited labels and search terms stay in memory.
+private struct CatalogNavigation: Codable, Equatable, Sendable {
+    var directory = VisitID()
+}
+
+@MainActor
+private struct DirectoryEntry: View {
+    @RestorableState("search") private var text = ""
+    @RestorableState("directory-position") private var position: DirectoryPosition? = nil
+
+    var body: some View {
+        DirectoryScreen(text: $text, checkpoint: $position)
+    }
+}
+
+// Only cache public sample rows here. Search and cursor live in the separate visit checkpoint.
 private enum LaunchRows {
     static let file = URL.cachesDirectory.appending(path: "demo-directory-v1.json")
     static func restore() async -> [ProductRow]? {
@@ -50,20 +69,26 @@ private final class Launch {
 private struct DirectoryScreen: View {
     @State private var model: DirectoryModel
     @State private var launch: Launch
-    @State private var text = ""
+    @Binding private var text: String
+    @Binding private var checkpoint: DirectoryPosition?
     @State private var selected: ProductRow?
 
-    init() {
+    init(text: Binding<String>, checkpoint: Binding<DirectoryPosition?>) {
         let launch = Launch()
+        let initial = text.wrappedValue
+        _text = text
+        _checkpoint = checkpoint
         _launch = State(initialValue: launch)
-        _model = State(initialValue: DirectoryModel(key: "", restore: { await LaunchRows.restore() }) { key in
+        _model = State(initialValue: DirectoryModel(key: initial, restore: {
+            initial.isEmpty ? await LaunchRows.restore() : nil
+        }) { key in
             try await launch.connect(key)
         })
     }
 
     var body: some View {
         NavigationStack {
-            InfiniteQueryList(model, id: \.id) { row in
+            InfiniteQueryList(model, id: \.id, restoring: $checkpoint) { row in
                 Button {
                     guard let details = launch.details, !model.isPlaceholderData else { return }
                     details.prefetch(row.id)

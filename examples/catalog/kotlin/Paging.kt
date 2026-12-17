@@ -70,3 +70,38 @@ fun checkForward() = runBlocking {
     }
     println("Kotlin continuation tokens passed")
 }
+
+fun checkPosition() = runBlocking {
+    withTimeout(10_000) {
+        FeedStore(0u).use { store ->
+            val queries = FeedQueries(this, store)
+            val access = PositionAccess()
+            lateinit var saved: QueryPosition
+            try {
+                val flow = queries.observePositionedFilters(MutableStateFlow(10_000u),
+                    emptyFlow(), anchor = 500u, itemKey = { it }, savedPosition = null,
+                    positionAccess = access)
+                flow.first { frame ->
+                    if (frame.revision == null || frame.isFetching) return@first false
+                    val index = frame.data!!.indexOf(520u)
+                    val token = access.capture(frame.window!!.session!!, frame.revision!!, index)!!
+                    saved = QueryPosition(token, 12, "normal")
+                    true
+                }
+                check(saved.offsetIn("normal", true) == 12)
+                check(saved.offsetIn("large", true) == 0 && saved.offsetIn("normal", false) == 0)
+            } finally { queries.stop() }
+            FeedStore(0u).use { reopened ->
+                val restored = FeedQueries(this, reopened)
+                try {
+                    val frame = restored.observePositionedFilters(MutableStateFlow(10_000u),
+                        emptyFlow(), itemKey = { it }, savedPosition = { saved }, positionAccess = null)
+                        .first { it.revision != null && !it.isFetching }
+                    check(frame.window!!.initialPosition == saved && frame.window!!.anchorExact)
+                    check(frame.data!![frame.window!!.anchorIndex!!] == 520u)
+                } finally { restored.stop() }
+            }
+        }
+    }
+    println("Kotlin position round trip passed")
+}

@@ -27,6 +27,9 @@ if not choices:
 print(max(choices)[2])
 ' "$family")
 
+# Boot before testing so the first test does not absorb the boot time.
+xcrun simctl bootstatus "$device" -b
+
 xcodegen generate
 set -- -project RestoreLab.xcodeproj -scheme RestoreLab \
     -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO

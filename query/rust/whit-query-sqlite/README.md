@@ -57,7 +57,8 @@ let db = ReactiveDb::new(database, tables);
 - Use `#[command(writes = [Books], notify = external)]` and `db.write_checked::<CreateBookCommand, _>(...)`.
 - Validation requires the declared resources to cover all observed accesses of the relevant kind. A missing write declaration aborts before commit. Reads made by a writer are separate from the write set. For physical table assertions use `Session::access().verify(...)`.
 - Checked calls work in any build. When using a nonempty map, an unmapped write triggers a session-wide refresh. Whole-table invalidation includes item observers. Changes are never narrowed based on partial update-hook reports.
-- If a different process or library writes through a separate connection, call `db.refresh_all()` after it commits. Keep separate databases and buses for separate accounts.
+- Hold one `ReactiveDb` per file at app or account lifetime scope and share it with every store and command. A second `Database::open` of the same file in the same process returns `Error::AlreadyOpen`, because a second bus would not see the first one's commits. On sign-out call `db.close()` before reopening or deleting the file. Expose it from your UniFFI object, since Kotlin and Swift release Rust handles only when the last reference goes away.
+- If a different process or library writes through a separate connection, call `db.refresh_all()` after it commits. Opening from another process, such as a widget or app extension, is allowed and is not detected. Keep separate databases and buses for separate accounts.
 
 ## Windows and tests
 

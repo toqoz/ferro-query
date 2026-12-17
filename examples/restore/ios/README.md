@@ -30,6 +30,12 @@ demo stores the selected fields as plain JSON in Application Support.
    next post should be empty. Type again, tap **Discard** and reopen
    **New post** to check that the discarded text is gone.
 
+7. Type in an editor and wait for **On disk**. Go to the Home Screen, then
+   stop the app from Xcode. Run it again: the window should restore, as it
+   would after the system terminated the app. Now swipe the app away in the
+   app switcher and launch it from the Home Screen: it should start at the
+   catalog root.
+
 The app edits temporary screen state. It never writes a product record or
 sends a post.
 To check gesture handling manually, cancel an edge swipe halfway through,
@@ -81,10 +87,13 @@ bash test-ios.sh ipad
 
 The Swift 6 host checks use real files on Linux or macOS. The two Xcode
 commands require the corresponding simulator runtimes. Each UI scenario gets
-a unique file name and relaunches the app against that same file. These tests
-exercise cold launches after a completed write. The background-flush test
-uses a five-minute debounce deadline and leaves the scene before waiting for
-the checkpoint, verifying save on deactivation. They do not simulate an OS
-memory-pressure termination or rely on system restoration of a scene.
+a unique file name and relaunches the app against that same file. Most tests
+exercise cold launches after a completed write with an explicit window ID.
+The background-flush test uses a five-minute debounce deadline and leaves the
+scene before waiting for the checkpoint, verifying save on deactivation.
+One test leaves the window ID to the scene session, sends the app to the Home
+Screen and terminates it, which is how the system ends a suspended app. UI
+tests cannot close a scene in the app switcher; `swift test` covers deleting
+the checkpoints of discarded sessions.
 The post test uses `-holdDismissal` to pause the departing editor after a
 navigation change and check its text following a redraw.

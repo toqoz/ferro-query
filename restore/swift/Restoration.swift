@@ -217,6 +217,8 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     public private(set) var lastError: (any Error)?
 
     private let archive: Archive?
+    /// The session holds its file's lease and can write next to it.
+    var ownsCheckpoint: Bool { archive != nil }
     private let debounce: Duration
     private let maximumDelay: Duration
     private let retryDelays: [Duration]

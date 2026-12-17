@@ -97,7 +97,8 @@ struct HostTests {
         await fresh.close()
         #expect(try storage.prune(now: now) == [busy])
         #expect(!FileManager.default.fileExists(atPath: storage.file(for: expired).path))
-        #expect(FileManager.default.fileExists(atPath: storage.file(for: expired).path + ".lock"))
+        // Nothing is left to protect, so the lock goes too.
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: expired).path + ".lock"))
         #expect(FileManager.default.fileExists(atPath: storage.file(for: unknown).path))
         #expect(FileManager.default.fileExists(atPath: storage.file(for: recent).path))
         #expect(try storage.removeSavedState() == [busy])
@@ -181,6 +182,195 @@ struct HostTests {
         #expect(restored.navigation == visit)
         #expect(restored.scope(for: visit)["body", default: ""] == "keep this draft")
         await restored.close(.discard)
+    }
+
+    @Test func closedScenesDiscardTheirWindowsOnly() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let closed = UUID(), live = UUID(), unbound = UUID(), busy = UUID(), future = UUID()
+        let visit = VisitID()
+        for (window, scene) in [(closed, "gone"), (live, "kept"), (unbound, nil), (future, "gone too")] {
+            let session = try await Session.open(at: storage.file(for: window), initial: visit, managed: true)
+            session.scope(for: visit)["body", default: ""] = "draft"
+            if let scene { try ManagedStorage.bind(storage.file(for: window), toScene: scene) }
+            await session.close()
+        }
+        // A discarded scene can never restore its window, even in a newer format.
+        try Data(#"{"version":99}"#.utf8).write(to: storage.file(for: future))
+        try Data("old".utf8).write(to: URL(fileURLWithPath: storage.file(for: closed).path + ".corrupt-1"))
+        let held = try await Session.open(at: storage.file(for: busy), initial: visit, managed: true)
+        held.scope(for: visit)["body", default: ""] = "draft"
+        await held.flush()
+        try ManagedStorage.bind(storage.file(for: busy), toScene: "closing")
+
+        #expect(try storage.discardClosedScenes(open: { ["kept"] }) == [busy])
+        for window in [closed, future] {
+            let path = storage.file(for: window).path
+            #expect(!FileManager.default.fileExists(atPath: path))
+            #expect(!FileManager.default.fileExists(atPath: path + ".opened"))
+            #expect(!FileManager.default.fileExists(atPath: path + ".scene"))
+            #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: closed).path + ".corrupt-1"))
+        for window in [live, unbound, busy] {
+            #expect(FileManager.default.fileExists(atPath: storage.file(for: window).path))
+        }
+        let restored = try await Session.open(at: storage.file(for: live), initial: nil, managed: true)
+        #expect(restored.navigation == visit)
+        #expect(restored.scope(for: visit)["body", default: ""] == "draft")
+        await restored.close()
+        await held.close(.discard)
+    }
+
+    @Test func discardingClosedScenesRechecksTheBindingAfterLeasing() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let window = UUID(), visit = VisitID()
+        let target = storage.file(for: window)
+        let session = try await Session.open(at: target, initial: visit, managed: true)
+        try ManagedStorage.bind(target, toScene: "old")
+        await session.close()
+
+        // An opener rebinds the window to a live scene before the lease.
+        let skipped = try storage.discardClosedScenes(open: { ["live"] }) { file in
+            do {
+                let opener = try FileLease.acquire(file)
+                defer { opener.release() }
+                try ManagedStorage.bind(file, toScene: "live")
+            }
+            return try FileLease.acquire(file)
+        }
+        #expect(skipped.isEmpty)
+        let restored = try await Session.open(at: target, initial: nil, managed: true)
+        #expect(restored.navigation == visit)
+        await restored.close(.discard)
+    }
+
+    @Test func aSceneCreatedAfterTheBindingsWereReadIsNeverDiscarded() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let closed = UUID(), created = UUID(), rebound = UUID(), visit = VisitID()
+        for (window, scene) in [(closed, "closed"), (rebound, "closed too")] {
+            let session = try await Session.open(at: storage.file(for: window), initial: visit, managed: true)
+            try ManagedStorage.bind(storage.file(for: window), toScene: scene)
+            await session.close()
+        }
+        let bindings = try storage.sceneBindings()
+        // After the bindings are read and before the open sessions are, a new
+        // scene saves a window and another reopens a window about to be
+        // discarded. An open set that lacks both new scenes must not remove them.
+        for (window, scene) in [(created, "new"), (rebound, "newer")] {
+            let session = try await Session.open(at: storage.file(for: window), initial: visit, managed: true)
+            session.scope(for: visit)["body", default: ""] = scene
+            await session.flush()
+            try ManagedStorage.bind(storage.file(for: window), toScene: scene)
+            await session.close()
+        }
+        let skipped = try storage.discardClosedScenes(bindings, open: [])
+        #expect(skipped.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: closed).path))
+        for (window, scene) in [(created, "new"), (rebound, "newer")] {
+            let restored = try await Session.open(at: storage.file(for: window), initial: nil, managed: true)
+            #expect(restored.scope(for: visit)["body", default: ""] == scene)
+            await restored.close()
+        }
+    }
+
+    @Test func ownerDeletionRemovesABackupQuarantinedAfterTheListing() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let window = UUID()
+        let target = storage.file(for: window)
+        let session = try await Session.open(at: target, initial: VisitID(), managed: true)
+        await session.close()
+        let backup = target.path + ".corrupt-late"
+        let skipped = try storage.removeSavedState { file in
+            // Another session quarantines a checkpoint and closes.
+            #expect(FileManager.default.createFile(atPath: backup, contents: Data("bad".utf8)))
+            return try FileLease.acquire(file)
+        }
+        #expect(skipped.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: backup))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    @Test func expiryAndOwnerDeletionRemoveSceneBindings() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let expired = UUID(), recent = UUID()
+        for window in [expired, recent] {
+            let session = try await Session.open(at: storage.file(for: window), initial: VisitID(), managed: true)
+            try ManagedStorage.bind(storage.file(for: window), toScene: window.uuidString)
+            await session.close()
+        }
+        let now = Date()
+        try ManagedStorage.markOpened(storage.file(for: expired), at: now.addingTimeInterval(-ManagedStorage.retention - 1))
+        #expect(try storage.prune(now: now).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: expired).path + ".scene"))
+        #expect(FileManager.default.fileExists(atPath: storage.file(for: recent).path + ".scene"))
+        #expect(try storage.removeSavedState().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: recent).path + ".scene"))
+    }
+
+    @Test func closedWindowsLeaveNoFilesSoCleanupDoesNotGrowWithHistory() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let visit = VisitID()
+        let live = UUID()
+        let held = try await Session.open(at: storage.file(for: live), initial: visit, managed: true)
+        try ManagedStorage.bind(storage.file(for: live), toScene: "live")
+        for index in 0..<40 {
+            let window = UUID()
+            let session = try await Session.open(at: storage.file(for: window), initial: visit, managed: true)
+            session.scope(for: visit)["body", default: ""] = "draft \(index)"
+            try ManagedStorage.bind(storage.file(for: window), toScene: "closed \(index)")
+            await session.close()
+            try storage.discardClosedScenes(open: { ["live"] })
+        }
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(Set(remaining.map { String($0.prefix(36)) }) == [live.uuidString])
+
+        // Later launches lease nothing and read only the live window's files.
+        var attempted = [URL]()
+        let lease: (URL) throws -> FileLease = { attempted.append($0); return try FileLease.acquire($0) }
+        #expect(try storage.discardClosedScenes(open: { ["live"] }, acquireLease: lease).isEmpty)
+        #expect(try storage.prune(acquireLease: lease).isEmpty)
+        #expect(attempted.isEmpty)
+        await held.close(.discard)
+    }
+
+    @Test func pruningRemovesLocksLeftByEarlierVersionsOnly() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let orphan = UUID(), live = UUID(), unopened = UUID()
+        // Earlier versions kept the lock after deleting a window.
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        #expect(FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".lock", contents: nil))
+        #expect(FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".corrupt-1", contents: nil))
+        let held = try await Session.open(at: storage.file(for: live), initial: VisitID(), managed: true)
+        // A checkpoint without a marker is still restorable.
+        let session = try await Session.open(at: storage.file(for: unopened), initial: VisitID(), managed: false)
+        session.scope(for: VisitID())["body", default: ""] = "x"
+        await session.close()
+
+        #expect(try storage.prune().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: orphan).path + ".lock"))
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: orphan).path + ".corrupt-1"))
+        #expect(FileManager.default.fileExists(atPath: storage.file(for: live).path + ".lock"))
+        #expect(FileManager.default.fileExists(atPath: storage.file(for: unopened).path + ".lock"))
+        await held.close(.discard)
+    }
+
+    @Test func aRemovedLockCanBeAcquiredAgain() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try FileLease.acquire(file)
+        #expect(throws: FileLease.InUse.self) { try FileLease.acquire(file) }
+        first.releaseRemovingLock()
+        #expect(!FileManager.default.fileExists(atPath: file.path + ".lock"))
+        let second = try FileLease.acquire(file)
+        #expect(FileManager.default.fileExists(atPath: file.path + ".lock"))
+        #expect(throws: FileLease.InUse.self) { try FileLease.acquire(file) }
+        second.release()
     }
 
     #if os(Linux)

@@ -60,6 +60,7 @@ struct Model<'a> {
     error: &'a Type,
     paged: bool,
     anchor: Option<&'a Type>,
+    position: bool,
 }
 
 fn models(group: &MetadataGroup) -> Result<Vec<Model<'_>>> {
@@ -130,8 +131,12 @@ fn models(group: &MetadataGroup) -> Result<Vec<Model<'_>>> {
         } else {
             None
         };
+        let position = group.items.iter().any(
+            |i| matches!(i, Metadata::Method(f) if f.self_name == name && f.name == "position_at"),
+        );
         result.push(Model {
             anchor,
+            position,
             name,
             key,
             value,
@@ -141,6 +146,24 @@ fn models(group: &MetadataGroup) -> Result<Vec<Model<'_>>> {
     }
     result.sort_by_key(|m| m.name);
     Ok(result)
+}
+
+// Keep the seekable and ordinary pager factories in the same templates.
+fn position_blocks(mut template: &str, enabled: bool) -> String {
+    let mut result = String::new();
+    while let Some((before, rest)) = template.split_once("@IF_POSITION@\n") {
+        result.push_str(before);
+        let (block, after) = rest
+            .split_once("@END_POSITION@\n")
+            .expect("position template end");
+        let (yes, no) = block
+            .split_once("@ELSE_POSITION@\n")
+            .expect("position template alternative");
+        result.push_str(if enabled { yes } else { no });
+        template = after;
+    }
+    result.push_str(template);
+    result
 }
 
 impl Model<'_> {
@@ -158,7 +181,7 @@ impl Model<'_> {
         } else {
             "payload.value"
         };
-        Ok(template
+        Ok(position_blocks(template, self.position)
             .replace(
                 "@ANCHOR@",
                 &self
@@ -359,6 +382,7 @@ mod tests {
                 error: &Type::String,
                 paged: false,
                 anchor: None,
+                position: false,
             };
             let flow = model
                 .render(Language::Kotlin, include_str!("query.kt"))
@@ -371,6 +395,39 @@ mod tests {
             assert_eq!(compose.contains("itemKey"), enabled);
             assert!(!flow.contains('@'));
             assert!(!compose.contains("@ITEM_KEY@"));
+        }
+    }
+    #[test]
+    fn position_factories_are_generated_only_for_opted_in_pagers() {
+        let anchor = Type::Optional {
+            inner_type: Box::new(Type::UInt32),
+        };
+        for position in [false, true] {
+            let model = Model {
+                name: "Feed",
+                key: &Type::String,
+                value: &Type::UInt32,
+                error: &Type::String,
+                paged: true,
+                anchor: Some(&anchor),
+                position,
+            };
+            let swift = model
+                .render(Language::Swift, include_str!("pages.swift"))
+                .unwrap();
+            let kotlin = model
+                .render(Language::Kotlin, include_str!("pages.kt"))
+                .unwrap();
+            let compose = model
+                .render(Language::Kotlin, include_str!("lazy.kt"))
+                .unwrap();
+            assert_eq!(swift.contains("store.positionAnchor"), position);
+            assert_eq!(kotlin.contains("store.positionAnchor"), position);
+            assert_eq!(compose.contains("FeedPositionSaver"), position);
+            for output in [swift, kotlin, compose] {
+                assert!(!output.contains("@IF_POSITION@"));
+                assert!(!output.contains("@END_POSITION@"));
+            }
         }
     }
 }

@@ -105,16 +105,63 @@ final class RestoreLabUITests: XCTestCase {
     }
 }
 
+extension RestoreLabUITests {
+    /// The window ID comes from the scene session, as in a shipping app. The
+    /// system keeps the session when it terminates a suspended app, so the
+    /// window restores. A user-closed session is discarded instead; UI tests
+    /// cannot close a scene in the app switcher, so that path is checked by
+    /// the Swift storage tests.
+    @MainActor
+    func testSceneSessionWindowRestoresAfterTerminationInBackground() {
+        let lab = Lab(sceneManaged: true)
+        lab.tap("open42")
+        let text = String(UUID().uuidString.prefix(6))
+        lab.edit(text)
+        let before = lab.diagnostics()
+        XCUIDevice.shared.press(.home)
+        // The system saves scene storage while the app moves to the background,
+        // at a time it does not guarantee. Under UI testing the app stays in
+        // the background without being suspended, so wait for the background
+        // state and then leave the system time to save before terminating.
+        XCTAssertTrue(lab.app.wait(for: .runningBackground, timeout: 30)
+                      || lab.app.state == .runningBackgroundSuspended,
+                      "The app did not enter the background. \(before)")
+        sleep(10)
+        lab.relaunch()
+        // A query timeout below means the relaunched app stopped responding,
+        // not that the window failed to restore.
+        let after = lab.diagnostics()
+        let restored = lab.app.windows.textFields.matching(
+            NSPredicate(format: "identifier == 'name' AND value == %@", text)
+        ).firstMatch
+        let found = restored.waitForExistence(timeout: 45)
+        XCTAssertTrue(found, "Not restored. Before: \(before) After: \(after)")
+    }
+}
+
 @MainActor
 private struct Lab {
     let app = XCUIApplication()
 
-    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false, testBackgroundFlush: Bool = false) {
-        app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString
+    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false, sceneManaged: Bool = false,
+         testBackgroundFlush: Bool = false) {
+        if sceneManaged {
+            // The scene session can outlive a previous run. A fresh owner keeps
+            // its checkpoint out of this test; relaunches reuse the same owner.
+            app.launchEnvironment["RESTORE_LAB_OWNER"] = UUID().uuidString
+            app.launchEnvironment["RESTORE_LAB_DIAGNOSTICS"] = "1"
+        } else {
+            app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString
+        }
         if holdDismissal { app.launchArguments.append("-holdDismissal") }
         if deferPostRegistration { app.launchArguments.append("-deferPostRegistration") }
         if testBackgroundFlush { app.launchArguments.append("-testBackgroundFlush") }
         app.launch()
+    }
+
+    func diagnostics() -> String {
+        let label = app.staticTexts["diagnostics"].firstMatch
+        return label.waitForExistence(timeout: 10) ? label.label : "unavailable"
     }
 
     func relaunch() {

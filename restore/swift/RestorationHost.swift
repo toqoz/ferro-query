@@ -6,6 +6,11 @@ import UIKit
 
 /// One managed restoration session per scene and owner. The owner is a stable
 /// non-secret account identifier. The scene supplies the window ID.
+///
+/// On iOS and iPadOS the checkpoint lives as long as the scene session: the
+/// system keeps the session when it terminates a suspended app, and discards it
+/// when the user closes the window in the app switcher. The host deletes the
+/// checkpoints of discarded sessions the next time a window opens.
 #if os(iOS)
 @available(iOSApplicationExtension, unavailable)
 #endif
@@ -24,6 +29,7 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
     @Environment(\.scenePhase) private var phase
     @State private var controller = HostController<Navigation>()
     @State private var attempt = 0
+    @State private var scene: String?
 
     public init(
         initial: Navigation, owner: String = "default", windowID: UUID? = nil,
@@ -52,7 +58,9 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
         self.failure = failure
     }
 
-    private struct Request: Equatable { let owner: String; let attempt: Int; let explicitID: UUID? }
+    private struct Request: Equatable {
+        let owner: String; let attempt: Int; let explicitID: UUID?; let scene: String?
+    }
 
     public var body: some View {
         Group {
@@ -65,25 +73,41 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
                 placeholder()
             }
         }
-        .task(id: Request(owner: owner, attempt: attempt, explicitID: explicitWindowID)) {
+        #if os(iOS)
+        .background { SceneSessionReader { if scene != $0 { scene = $0 } } }
+        #endif
+        .task(id: Request(owner: owner, attempt: attempt, explicitID: explicitWindowID,
+                          scene: explicitWindowID == nil ? scene : nil)) {
             guard !Task.isCancelled else { return }
+            // An explicit window ID is the app's to manage. Otherwise bind the
+            // checkpoint to this scene's session before opening it.
+            let scene = explicitWindowID == nil ? scene : nil
+            #if os(iOS)
+            guard explicitWindowID != nil || scene != nil else { return }
+            #endif
             let window = explicitWindowID ?? storedWindowID.flatMap(UUID.init(uuidString:)) ?? UUID()
             if explicitWindowID == nil { storedWindowID = window.uuidString }
             let work = controller.transition(owner: owner, disposition: disposition) {
                 let storage = try ManagedStorage.forOwner(owner)
                 // Cleanup must not prevent opening an otherwise usable window.
                 // Its explicit API is available for applications that need a report.
-                var maintenanceError: (any Error)?
-                do { try storage.prune() } catch { maintenanceError = error }
-                let session = try await Restoration.open(at: storage.file(for: window), initial: initial,
-                                                         debounce: debounce, maximumDelay: maximumDelay, managed: true)
-                session.maintenanceError = maintenanceError
+                #if os(iOS)
+                let openScenes: (@MainActor @Sendable () -> Set<String>)? = {
+                    Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+                }
+                #else
+                let openScenes: (@MainActor @Sendable () -> Set<String>)? = nil
+                #endif
+                let maintenanceError = await ManagedStorage.maintain(storage, openScenes: openScenes)
+                let session = try await Self.open(window, in: storage, initial: initial, scene: scene,
+                                                  debounce: debounce, maximumDelay: maximumDelay,
+                                                  maintenanceError: maintenanceError)
                 guard case .inUse = session.recovery, explicitWindowID == nil else { return session }
                 await session.close()
                 let replacement = UUID()
-                let next = try await Restoration.open(at: storage.file(for: replacement), initial: initial,
-                                                      debounce: debounce, maximumDelay: maximumDelay, managed: true)
-                next.maintenanceError = maintenanceError
+                let next = try await Self.open(replacement, in: storage, initial: initial, scene: scene,
+                                               debounce: debounce, maximumDelay: maximumDelay,
+                                               maintenanceError: maintenanceError)
                 if next.recovery == nil { next.recovery = .windowIdentityReplaced }
                 storedWindowID = replacement.uuidString
                 return next
@@ -117,6 +141,21 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
         }
         .onDisappear { controller.stop() }
     }
+
+    private static func open(_ window: UUID, in storage: ManagedStorage, initial: Navigation, scene: String?,
+                             debounce: Duration, maximumDelay: Duration,
+                             maintenanceError: (any Error)?) async throws -> Restoration<Navigation> {
+        let file = storage.file(for: window)
+        let session = try await Restoration.open(at: file, initial: initial, debounce: debounce,
+                                                 maximumDelay: maximumDelay, managed: true)
+        session.maintenanceError = maintenanceError
+        // Bind only while holding the lease, so cleanup cannot race the binding.
+        if let scene, session.ownsCheckpoint {
+            do { try ManagedStorage.bind(file, toScene: scene) }
+            catch { session.maintenanceError = session.maintenanceError ?? error }
+        }
+        return session
+    }
 }
 
 #if os(iOS)
@@ -144,6 +183,38 @@ private final class FlushAssertion {
         ended = true
         if identifier != .invalid { UIApplication.shared.endBackgroundTask(identifier) }
         identifier = .invalid
+    }
+}
+
+/// Reports the persistent identifier of the scene session that displays the host.
+private struct SceneSessionReader: UIViewRepresentable {
+    let found: @MainActor (String) -> Void
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.isUserInteractionEnabled = false
+        probe.found = found
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.found = found
+        probe.report()
+    }
+
+    final class Probe: UIView {
+        var found: (@MainActor (String) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        func report() {
+            guard let id = window?.windowScene?.session.persistentIdentifier, let found else { return }
+            // Never modify SwiftUI state during a view update.
+            Task { @MainActor [found] in found(id) }
+        }
     }
 }
 #endif

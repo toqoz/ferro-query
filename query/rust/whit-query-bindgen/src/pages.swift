@@ -5,6 +5,10 @@ private final class @NAME@DriverWake: @NAME@Wake, @unchecked Sendable {
     func wake() { driver?.wake() }
 }
 
+@IF_POSITION@
+public typealias @NAME@Position = QueryPosition
+@ELSE_POSITION@
+@END_POSITION@
 public typealias @NAME@Model = ObservedQuery<@KEY@, [@VALUE@], @ERROR@>
 
 @MainActor
@@ -37,14 +41,28 @@ public final class @NAME@Queries {
         let keepPrevious = keepPrevious ?? defaultKeep
         let loadingDelay = loadingDelay ?? defaultDelay
         let initialKey = key
+@IF_POSITION@
+        return @NAME@Model(key: key, placeholder: placeholder, loadingDelay: loadingDelay,
+                           openWithPosition: { [store, driver] key, saved in
+            let restored = saved.flatMap { store.positionAnchor(filter: key, token: $0.token) }
+            let initialPosition = restored != nil ? saved : nil
+            let handle = store.observeAt(filter: key, anchor: restored ?? (key == initialKey ? anchor : nil))
+            let session = handle.token()
+@ELSE_POSITION@
         return @NAME@Model(key: key, placeholder: placeholder, loadingDelay: loadingDelay) { [store, driver] key in
             let handle = store.observeAt(filter: key, anchor: key == initialKey ? anchor : nil)
+@END_POSITION@
             let subscription: Subscription<@NAME@Model.Frame> = driver.observe(token: handle.token(), read: { old in
                 guard let next = handle.snapshot(applied: old?.revision) else { return nil }
                 let cached = old?.revision == next.revision ? old : nil
                 let window = next.updated.map {
                     QueryWindow(anchorIndex: $0.anchorIndex.map(Int.init), hasBefore: $0.hasBefore,
-                                hasAfter: $0.hasAfter)
+@IF_POSITION@
+                                hasAfter: $0.hasAfter, anchorExact: $0.anchorExact,
+                                initialPosition: initialPosition, session: session)
+@ELSE_POSITION@
+                                hasAfter: $0.hasAfter, anchorExact: $0.anchorExact)
+@END_POSITION@
                 } ?? cached?.window
                 return QueryFrame(revision: next.revision, data: next.updated?.items ?? cached?.data,
                                   error: next.error, isFetching: next.loading,
@@ -55,7 +73,16 @@ public final class @NAME@Queries {
                 driver.wake()
             }, visible: driver.viewport { revision, range in
                 handle.visible(revision: revision, start: UInt32(range.lowerBound), end: UInt32(range.upperBound))
+@IF_POSITION@
+            }, positionAt: { revision, index in
+                handle.positionAt(revision: revision, index: UInt32(index))
+@ELSE_POSITION@
+@END_POSITION@
             })
+@IF_POSITION@
+        })
+@ELSE_POSITION@
         }
+@END_POSITION@
     }
 }

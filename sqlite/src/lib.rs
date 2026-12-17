@@ -45,6 +45,11 @@ pub enum Error {
         violations: Vec<ForeignKeyViolation>,
     },
     Cancelled,
+    /// This process already holds an open [`Database`] for the canonical
+    /// path. Share that instance, or close it before opening again.
+    AlreadyOpen(std::path::PathBuf),
+    /// The database was closed with [`Database::close`].
+    Closed,
 }
 impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
@@ -85,6 +90,12 @@ impl std::fmt::Display for Error {
                 Ok(())
             }
             Self::Cancelled => f.write_str("read cancelled"),
+            Self::AlreadyOpen(path) => write!(
+                f,
+                "{} is already open in this process; share or close that database",
+                path.display()
+            ),
+            Self::Closed => f.write_str("database is closed"),
         }
     }
 }

@@ -145,12 +145,18 @@ impl CatalogSession {
             anchor,
             limit: 250.try_into().unwrap(),
         });
+        let anchor_exact = anchor.is_some_and(|key| {
+            window
+                .anchor_index
+                .is_some_and(|i| window.items[i].id == key)
+        });
         DirectoryRows {
             revision: self.source_reads(),
             items: window.items,
             has_before: window.has_before,
             has_after: window.has_after,
             anchor_index: window.anchor_index.map(|i| i as u32),
+            anchor_exact,
         }
     }
     pub fn source_reads(&self) -> u64 {
