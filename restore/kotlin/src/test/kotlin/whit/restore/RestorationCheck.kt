@@ -191,15 +191,53 @@ class RestorationCheck {
         window.close()
     }
 
-    @Test fun undeclaredVisit() = runBlocking<Unit> {
+    @Test fun retiredProviderCannotResumeSavingWhileStillComposed() = runBlocking<Unit> {
         val window = Window(coroutineContext)
-        try {
-            assertThrows(IllegalArgumentException::class.java) {
-                window.render("account", listOf("live"), active = "missing")
-            }
-        } finally {
-            window.close()
-        }
+        window.render("account", listOf("root", "child"))
+        val outgoing = window.text
+        outgoing.value = "old"
+        window.render("account", listOf("root"), active = "child")
+        window.render("account", listOf("root", "child"), active = "child")
+        check(window.text === outgoing)
+        outgoing.value = "late"
+        val reopened = Window(coroutineContext, window.close())
+        reopened.render("account")
+        check(reopened.text.value.isEmpty())
+        reopened.close()
+    }
+
+    @Test fun pendingVisitPromotesWithoutRemounting() = runBlocking<Unit> {
+        val window = Window(coroutineContext)
+        window.render("account", listOf("root"), active = "child")
+        val field = window.text
+        field.value = "before"
+        window.preview.value = true
+        window.render("account", listOf("root", "child"), active = "child")
+        check(window.text === field && window.text.value == "before" && window.preview.value)
+        window.text.value = "after"
+        val restored = Window(coroutineContext, window.close())
+        restored.render("account")
+        check(restored.history == listOf("root", "child"))
+        check(restored.text.value == "after" && !restored.preview.value)
+        restored.close()
+    }
+
+    @Test fun pendingVisitIsNotSavedOrRetainedAfterDismissal() = runBlocking<Unit> {
+        val window = Window(coroutineContext)
+        window.render("account", listOf("root"), active = "child")
+        window.text.value = "abandoned"
+        window.render("account", listOf("root"))
+        window.render("account", listOf("root", "child"))
+        check(window.text.value.isEmpty())
+        window.close()
+
+        val pending = Window(coroutineContext)
+        pending.render("account", listOf("root"), active = "child")
+        pending.text.value = "not registered"
+        val restored = Window(coroutineContext, pending.close())
+        restored.render("account", listOf("root", "child"))
+        check(restored.text.value.isEmpty())
+        restored.close()
     }
 
     @Test fun invalidIdentities() = runBlocking {

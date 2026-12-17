@@ -1,13 +1,18 @@
 package whit.restore
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import java.util.logging.Logger
 
 /**
  * Isolate the entire subtree, including its saveable navigation stack, by account or session.
@@ -22,7 +27,9 @@ public fun RestorationHost(owner: String, content: @Composable () -> Unit) {
 /**
  * Keep the saved state of all live visits, including hidden tabs. Pass a distinct stable String
  * per visit to [SaveableStateHolder.SaveableStateProvider]. Derive [liveVisitIds] from the
- * committed navigation state, including off-screen entries. Only render IDs in that collection.
+ * committed navigation state, including off-screen entries. A provider entered before
+ * registration keeps its fields in memory and promotes them on registration. A retired
+ * provider never saves again; use a fresh ID for a new visit.
  *
  * For Navigation 3, its standard saveable decorator already owns individual entry lifetimes.
  * Use this helper for custom containers without a pop callback.
@@ -49,12 +56,21 @@ public fun rememberVisitStateHolder(liveVisitIds: Collection<String>): SaveableS
         object : SaveableStateHolder by holder {
             @Composable
             override fun SaveableStateProvider(key: Any, content: @Composable () -> Unit) {
-                // Only validate on entry. An outgoing visit may still be animating after a pop.
-                val id = remember(key) {
-                    require(key is String && key in live.value) { "Unknown visit ID" }
-                    key
+                require(key is String && key.isNotBlank()) { "Visit ID must be a nonblank String" }
+                val registered = key in live.value
+                holder.SaveableStateProvider(key) {
+                    val registry = checkNotNull(LocalSaveableStateRegistry.current)
+                    val gate = remember(registry) {
+                        VisitRegistry(registry, registered, key in previous && !registered)
+                    }
+                    SideEffect { gate.commit(registered) }
+                    DisposableEffect(gate) {
+                        onDispose {
+                            if (!gate.wasRegistered) holder.removeState(key)
+                        }
+                    }
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides gate, content = content)
                 }
-                holder.SaveableStateProvider(id, content)
             }
         }
     }
@@ -64,3 +80,69 @@ private val visitSaver = listSaver<MutableSet<String>, String>(
     save = { it.toList() },
     restore = { it.toMutableSet() },
 )
+
+/**
+ * The real holder still owns save/restore and hidden visits. This registry only
+ * gates providers, not their values, so promotion never remounts content.
+ */
+private class VisitRegistry(
+    private val delegate: SaveableStateRegistry,
+    private val restoreOnEntry: Boolean,
+    retiredOnEntry: Boolean,
+) : SaveableStateRegistry {
+    private enum class Phase { Pending, Active, Retired }
+    private var phase = if (retiredOnEntry) Phase.Retired else Phase.Pending
+    private var warned = false
+    private val entries = mutableListOf<Registration>()
+    val wasRegistered: Boolean get() = phase != Phase.Pending
+
+    private inner class Registration(
+        val key: String,
+        val provider: () -> Any?,
+    ) : SaveableStateRegistry.Entry {
+        var entry: SaveableStateRegistry.Entry? = null
+        override fun unregister() {
+            entry?.unregister()
+            entry = null
+            entries.remove(this)
+        }
+    }
+
+    override fun consumeRestored(key: String): Any? =
+        if (phase == Phase.Active || (phase == Phase.Pending && restoreOnEntry))
+            delegate.consumeRestored(key) else null
+
+    override fun canBeSaved(value: Any): Boolean = delegate.canBeSaved(value)
+
+    override fun registerProvider(key: String, valueProvider: () -> Any?): SaveableStateRegistry.Entry {
+        val registration = Registration(key, valueProvider)
+        entries.add(registration)
+        if (phase == Phase.Active) registration.entry = delegate.registerProvider(key, valueProvider)
+        return registration
+    }
+
+    override fun performSave(): Map<String, List<Any?>> =
+        if (phase == Phase.Active) delegate.performSave() else emptyMap()
+
+    fun commit(registered: Boolean) {
+        when {
+            phase == Phase.Pending && registered -> {
+                phase = Phase.Active
+                for (item in entries) item.entry = delegate.registerProvider(item.key, item.provider)
+            }
+            phase == Phase.Active && !registered -> {
+                phase = Phase.Retired
+                for (item in entries) {
+                    item.entry?.unregister()
+                    item.entry = null
+                }
+            }
+            phase == Phase.Pending && !warned -> {
+                warned = true
+                Logger.getLogger("WhitRestore").warning(
+                    "Rendering an unregistered visit; its fields remain in memory until registration."
+                )
+            }
+        }
+    }
+}

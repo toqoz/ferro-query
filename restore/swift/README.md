@@ -78,8 +78,9 @@ also shows duplicate pushes, sheets, a custom panel, a split view and tabs.
 - Prefer rendering IDs already in navigation. Swift shares an unregistered
   scope while a view or caller holds it, promoting that same scope (including
   edits) if the ID is registered. Until then the fields are in memory only;
-  the first write emits a warning in debug builds. Unlike Swift, the
-  [Compose holder](../kotlin) requires registration before entering a visit.
+  the first write emits a warning in debug builds. The
+  [Compose holder](../kotlin) similarly promotes pending providers after a
+  committed navigation change, logging once when the pending provider enters.
 - A hidden tab keeps its visits as long as its IDs are still in the model.
   Removing the last reference to an ID detaches its fields. Late setters
   from an outgoing view cannot recreate that entry. A departing form keeps
