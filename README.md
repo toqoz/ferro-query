@@ -19,6 +19,15 @@ whit build host --locked
 Use `whit build android` or `whit build ios` with the appropriate toolchain.
 See [Catalog's Gradle and Xcode setup](examples/catalog/mobile) for IDE builds.
 
+## Whit Restore
+
+Keep native navigation and choose which screen fields should survive
+recreation. [SwiftUI](restore/swift) saves the app's navigation and per-visit
+fields in a window checkpoint. [Compose](restore/kotlin) scopes Android
+saved state to a session and supports custom containers and Navigation 3.
+Neither library depends on Rust. Try the [iOS restoration sample](examples/restore/ios)
+or the [Android editor](examples/catalog/mobile#try-android-restoration).
+
 ## Whit Query
 
 Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
@@ -287,7 +296,8 @@ This checks migration history, runs the upgrade example, checks formatting, Clip
 ## Packages and measurements
 
 - Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. Whit Build uses `whit-query-bindgen` to generate the models.
-- Add the root Swift package to use the WhitQuery library. Build it with `swift build`.
+- Add the root Swift package and choose WhitQuery, WhitRestore or both. Run `swift test` to check restoration.
+- Run `gradle -p restore/kotlin check jar` for the standalone Compose restoration library.
 - Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
 
 Run `cargo bench -p whit-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.
