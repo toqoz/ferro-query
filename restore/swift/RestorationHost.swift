@@ -84,9 +84,11 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
                 // Cleanup must not prevent opening an otherwise usable window.
                 // Its explicit API is available for applications that need a report.
                 #if os(iOS)
-                let openScenes: Set<String>? = Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+                let openScenes: (@MainActor @Sendable () -> Set<String>)? = {
+                    Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+                }
                 #else
-                let openScenes: Set<String>? = nil
+                let openScenes: (@MainActor @Sendable () -> Set<String>)? = nil
                 #endif
                 let maintenanceError = await ManagedStorage.maintain(storage, openScenes: openScenes)
                 let session = try await Self.open(window, in: storage, initial: initial, scene: scene,

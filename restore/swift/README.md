@@ -204,9 +204,10 @@ off the main actor, skipping live locks and expiry of unrecognized formats;
 inspect `maintenanceError` for cleanup errors.
 `try Restoration<Routes>.removeSavedState(owner: accountID)` explicitly deletes
 that owner's managed checkpoints and quarantine files, returning IDs skipped
-because another session holds them. Close live sessions first. Each of these
-cleanups removes the window's lock file last, while holding it; an acquirer
-checks that the lock it obtained is still the file at that path. Locks left by
+because another session holds them. Close live sessions first. Every cleanup
+deletes a window's files only while holding its lock, deciding from what it
+reads after taking the lock, and removes the lock file last; an acquirer checks
+that the lock it obtained is still the file at that path. Locks left by
 earlier versions are removed on the next open.
 
 For custom storage, use `try await Restoration.open(at: file, initial: Routes())`.
