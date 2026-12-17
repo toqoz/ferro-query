@@ -255,3 +255,47 @@ fn filter_preview_is_local_and_debounced() {
     assert!(p.take_ready(t).is_none());
     assert_eq!(p.take_ready(t + delay).unwrap().key().filter, 3);
 }
+
+#[test]
+fn position_is_the_displayed_cursor_and_rejects_noncurrent_windows() {
+    let t = Instant::now();
+    // A cursor isn't the row's identity and the first row isn't the fetch anchor.
+    let mut p = Pager::<bool, (u32, u32), (u32, u32), ()>::new(
+        5.try_into().unwrap(),
+        0,
+        2,
+        |&(id, order)| (order, id),
+    );
+    let a = p.observe(false, None, t);
+    let job = p.take_ready(t).unwrap();
+    let result = job
+        .key()
+        .collect([], [(9, 1), (3, 2), (7, 3), (1, 4), (2, 5)]);
+    assert!(p.complete(job, Ok(result)));
+    let rev = p.snapshot(a, t).unwrap().data_revision.unwrap();
+    assert_eq!(p.position_at(a, rev, 0, t), Some((false, (1, 9))));
+    assert_eq!(p.position_at(a, rev, 2, t), Some((false, (3, 7))));
+    assert_eq!(p.position_at(a, rev, 5, t), None);
+    assert_eq!(p.position_at(a, rev.wrapping_add(1), 0, t), None);
+    p.set_filter(a, true, t);
+    assert_eq!(p.position_at(a, rev, 0, t), None);
+    p.unsubscribe(a);
+    assert_eq!(p.position_at(a, rev, 0, t), None);
+}
+
+#[test]
+fn a_missing_saved_anchor_is_distinguished_from_an_exact_match() {
+    let t = Instant::now();
+    let mut p = pager();
+    let id = p.observe((), Some(245), t);
+    let mut rows = (0..500).collect();
+    drain(&mut p, &rows, t);
+    let window = p.snapshot(id, t).unwrap().value.unwrap();
+    assert!(p.anchor_exact(id, &window));
+    rows.remove(&245);
+    p.refresh(t);
+    drain(&mut p, &rows, t);
+    let window = p.snapshot(id, t).unwrap().value.unwrap();
+    assert_eq!(window.items[p.restoration_index(id, &window).unwrap()], 246);
+    assert!(!p.anchor_exact(id, &window));
+}

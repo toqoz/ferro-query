@@ -62,6 +62,83 @@ Both adapters expose the latest value immediately. The loading indicator default
 
 See the working [SwiftUI view](../examples/catalog/swift/CatalogView.swift) and [Compose functions](../examples/catalog/compose/CatalogList.kt). The host tests do not measure pixel offsets. Stable identity lets the platform keep a visible row across replacement, subject to the native layout engine.
 
+## Persisting list positions
+
+For a bidirectional (seekable) query, opt in to positions with a nonzero
+schema version in the Rust attribute:
+
+```rust
+#[whit_query_uniffi::infinite_query(Directory, cursor = row_key, position = 1)]
+```
+
+Add `serde_json = "1"` to the application crate. The filter must have a
+lossless Serde representation and the ordered cursor must implement
+Serde Serialize and Deserialize (derive these for custom record/enum
+types). Include all filter and sort conditions in the filter type.
+Rust serializes the leading row cursor and a structural filter identity
+with the query name and version. Increase the version when cursor or
+ordering semantics change. Incompatible, malformed or mismatched
+positions are ignored; the ordinary initial anchor is used instead.
+There is no requirement for Serde on queries that do not opt in, and
+continuation-only forward pagination does not support this feature.
+
+The generator provides a per-query position name and a Compose Saver.
+The shared native value holds the Rust-validated token, a platform-local
+offset and a display-layout identifier. Use a separate field per list in
+a visit. These APIs work with arbitrary application-owned state; neither
+Query nor Restore depends on the other.
+
+SwiftUI (apply the normal visit scope and create the model with the
+restored filter before its first task runs):
+
+```swift
+@RestorableState("search") private var search = ""
+@RestorableState("directory-position") private var position: DirectoryPosition? = nil
+
+// Pass the restored search to the generated observed factory.
+// Keep that model in @State and update its key as the search changes.
+InfiniteQueryList(model, id: \.id, restoring: $position) { row in
+    Text(row.name)
+}
+```
+
+Compose (inside the visit's saveable state provider, when using Restore):
+
+```kotlin
+var search by rememberSaveable { mutableStateOf("") }
+val position = rememberSaveable(stateSaver = DirectoryPositionSaver) {
+    mutableStateOf<DirectoryPosition?>(null)
+}
+// The old window's list index is not a meaningful restore position.
+val list = remember { LazyListState() }
+val page = directory.rememberQuery(search, list, itemKey = { it.id.toLong() },
+    restoring = position)
+LazyColumn(state = list) {
+    items(page.data.orEmpty(), key = { it.id.toLong() }) { Text(it.name) }
+}
+```
+
+The adapters apply the initial cursor once per observer (including a new
+observer after a lifecycle restart). They capture a settled user scroll
+and attempt to capture a current position when a scene deactivates or an
+activity pauses. Loading, placeholder and previous-query windows cannot
+produce a checkpoint. Automatic anchor corrections do not themselves
+save a new position. An interrupted scroll or unavailable current window
+can leave the last saved position intact. Compose tracks drag/fling
+interactions, not arbitrary programmatic scrolling. If the saved anchor
+is deleted or the text-size/density layout changed, start at the resolved
+row without applying its old offset. Native layout can further clamp
+the requested offset.
+
+**Persistence is opt-in, not encrypted.** The cursor token contains the
+serialized filter and cursor. It is an identity check, not a secret hash;
+do not persist these values or the search field if they contain sensitive
+information. Use account-specific visits/owners and separate sources as
+usual. Never use a cursor token as authorization.
+
+The [mobile catalog](../examples/catalog/mobile) combines position and
+search restoration on both platforms.
+
 ## Build the JVM artifact
 
 Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p query/kotlin build` from the repository root to create the binary and sources jars under query/kotlin/build/libs. For a local consumer, `gradle -p query/kotlin publishToMavenLocal` installs dev.whit.query:whit-query:0.1.0-SNAPSHOT. The host supplies Compose runtime and foundation. The build compiles against JetBrains Compose Desktop 1.8.2 and does not bundle a UI toolkit. For Android builds that need to compile against a particular Compose BOM, include the `kotlin/src/main/kotlin` and `kotlin/src/main/compose` source directories in the Android module instead.

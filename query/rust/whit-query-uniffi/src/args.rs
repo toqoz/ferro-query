@@ -18,6 +18,7 @@ pub struct Args {
     pub limit: usize,
     pub margin: usize,
     pub paging_options: bool,
+    pub position: Option<u32>,
 }
 
 impl Parse for Args {
@@ -35,6 +36,7 @@ impl Parse for Args {
             limit: 250,
             margin: 15,
             paging_options: false,
+            position: None,
         };
         let mut keys = std::collections::HashSet::new();
         while !input.is_empty() {
@@ -49,7 +51,7 @@ impl Parse for Args {
             input.parse::<Token![=]>()?;
             args.paging_options |= matches!(
                 key.to_string().as_str(),
-                "limit" | "margin" | "forward" | "cursor"
+                "limit" | "margin" | "forward" | "cursor" | "position"
             );
             match key.to_string().as_str() {
                 "keep_previous" => args.keep_previous = Some(input.parse::<syn::LitBool>()?.value),
@@ -67,6 +69,7 @@ impl Parse for Args {
                         .into_iter()
                         .collect();
                 }
+                "position" => args.position = Some(input.parse::<syn::LitInt>()?.base10_parse()?),
                 "cursor" => args.cursor = Some(input.parse()?),
                 "forward" => args.forward = Some(input.parse::<syn::LitInt>()?.base10_parse()?),
                 "limit" => args.limit = input.parse::<syn::LitInt>()?.base10_parse()?,

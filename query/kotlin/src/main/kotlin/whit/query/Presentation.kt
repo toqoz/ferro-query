@@ -32,7 +32,7 @@ fun <T : Any> Flow<T>.presented(
 }.conflate()
 
 /** Indices are valid only for the supplied revision. End is exclusive. */
-data class Viewport(val revision: ULong, val start: Int, val end: Int)
+data class Viewport(val revision: ULong, val start: Int, val end: Int, val session: ULong? = null)
 
 data class PageSlice<T, E>(
     val revision: ULong?,
@@ -44,6 +44,9 @@ data class PageSlice<T, E>(
     val anchorIndex: Int?,
     val previous: Boolean = false,
     val readerPanicked: Boolean = false,
+    val anchorExact: Boolean = false,
+    val initialPosition: QueryPosition? = null,
+    val session: ULong? = null,
 )
 
 /** Each collection owns one handle. Terminate range delivery before closing it. */

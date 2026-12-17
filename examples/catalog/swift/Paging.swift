@@ -1,3 +1,5 @@
+import Foundation
+
 @MainActor
 func checkPaging() async throws {
     let store = FeedStore(idleLimit: 0)
@@ -79,4 +81,36 @@ func checkForward() async throws {
     task.cancel()
     await task.value
     print("Swift continuation tokens passed")
+}
+
+@MainActor
+func checkPosition() async throws {
+    let queries = FeedQueries(FeedStore(idleLimit: 0))
+    let first = queries.observed(10_000, anchor: 500)
+    let task = Task { await first.run() }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while first.revision == nil || first.isFetching {
+        precondition(ContinuousClock.now < deadline)
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    let index = first.data!.firstIndex(of: 520)!
+    let token = first.positionAt(revision: first.revision!, index: index)!
+    let position = FeedPosition(token: token, offset: 12, layout: "normal")
+    let saved = try JSONDecoder().decode(FeedPosition.self, from: JSONEncoder().encode(position))
+    precondition(saved == position && saved.offset(in: "normal", exact: true) == 12)
+    precondition(saved.offset(in: "large", exact: true) == 0 && saved.offset(in: "normal", exact: false) == 0)
+    task.cancel()
+    await task.value
+
+    let reopened = FeedQueries(FeedStore(idleLimit: 0)).observed(10_000)
+    let next = Task { await reopened.run(restoring: saved) }
+    while reopened.revision == nil || reopened.isFetching {
+        precondition(ContinuousClock.now < deadline)
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    precondition(reopened.window?.initialPosition == saved && reopened.window?.anchorExact == true)
+    precondition(reopened.data![reopened.window!.anchorIndex!] == 520)
+    next.cancel()
+    await next.value
+    print("Swift position round trip passed")
 }

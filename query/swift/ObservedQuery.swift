@@ -28,11 +28,18 @@ public struct QueryWindow: Sendable, Equatable {
     public let anchorIndex: Int?
     public let hasBefore: Bool
     public let hasAfter: Bool
+    public let anchorExact: Bool
+    public let initialPosition: QueryPosition?
+    public let session: UInt64?
 
-    public init(anchorIndex: Int?, hasBefore: Bool, hasAfter: Bool) {
+    public init(anchorIndex: Int?, hasBefore: Bool, hasAfter: Bool, anchorExact: Bool = false,
+                initialPosition: QueryPosition? = nil, session: UInt64? = nil) {
         self.anchorIndex = anchorIndex
         self.hasBefore = hasBefore
         self.hasAfter = hasAfter
+        self.anchorExact = anchorExact
+        self.initialPosition = initialPosition
+        self.session = session
     }
 }
 
@@ -94,6 +101,20 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
         model = QueryModel(key: key, loadingDelay: loadingDelay, loading: { $0.isFetching }, open: open)
     }
 
+    public init(key: Key, placeholder: Data? = nil, loadingDelay: Duration = .milliseconds(150),
+                openWithPosition: @escaping (Key, QueryPosition?) -> QuerySession<Key, Frame>) {
+        data = placeholder
+        isPlaceholderData = placeholder != nil
+        pendingKey = key
+        model = QueryModel(key: key, loadingDelay: loadingDelay, loading: { $0.isFetching },
+                           openWithPosition: openWithPosition)
+    }
+
+    public func positionAt(revision: UInt64, index: Int) -> String? {
+        guard !isPlaceholderData, !isPreviousData, !isFetching, self.revision == revision else { return nil }
+        return model?.positionAt(revision: revision, index: index)
+    }
+
     // Compare with the last applied revision, not the previous producer frame.
     // The stream can skip the only frame that crossed the FFI with new data.
     func apply(_ frame: Frame) {
@@ -109,7 +130,9 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
         if error != nil || frame.error != nil { error = frame.error }
     }
 
-    public func run() async {
+    public func run() async { await run(restoring: nil) }
+
+    public func run(restoring: QueryPosition?) async {
         generation &+= 1
         let token = generation
         let initial = key
@@ -140,7 +163,7 @@ public final class ObservedQuery<Key: Equatable, Data: Sendable, Failure: Sendab
                 return
             }
         }
-        await model?.consume { [weak self] frame in
+        await model?.consume(restoring: restoring) { [weak self] frame in
             guard let self, generation == token else { return }
             if frame.revision != nil { disk.cancel(); restore = nil }
             apply(frame)

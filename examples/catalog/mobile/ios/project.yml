@@ -1,4 +1,7 @@
 name: Catalog
+packages:
+  Whit:
+    path: ../../../..
 targets:
   Catalog:
     type: application
@@ -15,6 +18,9 @@ targets:
       - path: $(DERIVED_FILE_DIR)/whit/swift/whit_catalog.swift
         type: file
         optional: true
+    dependencies:
+      - package: Whit
+        product: WhitRestore
     preBuildScripts:
       - name: Build Whit
         path: build-whit.sh

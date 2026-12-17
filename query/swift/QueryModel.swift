@@ -8,13 +8,16 @@ public struct QuerySession<Key, Value: Sendable> {
     public let subscription: Subscription<Value>
     public let setKey: (Key) -> Void
     public let visible: (UInt64, Range<Int>) -> Void
+    public let positionAt: (UInt64, Int) -> String?
 
     public init(subscription: Subscription<Value>,
                 setKey: @escaping (Key) -> Void,
-                visible: @escaping (UInt64, Range<Int>) -> Void = { _, _ in }) {
+                visible: @escaping (UInt64, Range<Int>) -> Void = { _, _ in },
+                positionAt: @escaping (UInt64, Int) -> String? = { _, _ in nil }) {
         self.subscription = subscription
         self.setKey = setKey
         self.visible = visible
+        self.positionAt = positionAt
     }
 }
 
@@ -31,7 +34,7 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
             if oldValue != key { session?.setKey(key) }
         }
     }
-    private let open: (Key) -> QuerySession<Key, Value>
+    private let open: (Key, QueryPosition?) -> QuerySession<Key, Value>
     private let loading: (Value) -> Bool
     private let delay: Duration
     private var session: QuerySession<Key, Value>?
@@ -42,9 +45,23 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
                 loading: @escaping (Value) -> Bool,
                 open: @escaping (Key) -> QuerySession<Key, Value>) {
         self.key = key
-        self.open = open
+        self.open = { key, _ in open(key) }
         self.loading = loading
         self.delay = loadingDelay
+    }
+
+    public init(key: Key, loadingDelay: Duration = .milliseconds(150),
+                loading: @escaping (Value) -> Bool,
+                openWithPosition: @escaping (Key, QueryPosition?) -> QuerySession<Key, Value>) {
+        self.key = key
+        self.open = openWithPosition
+        self.loading = loading
+        self.delay = loadingDelay
+    }
+
+    public func positionAt(revision: UInt64, index: Int) -> String? {
+        guard index >= 0, index <= Int(UInt32.max) else { return nil }
+        return session?.positionAt(revision, index)
     }
 
     private func setLoading(_ active: Bool) {
@@ -70,11 +87,11 @@ public final class QueryModel<Key: Equatable, Value: Sendable> {
         await consume { [weak self] value in self?.value = value }
     }
 
-    func consume(_ receive: (Value) -> Void) async {
+    func consume(restoring: QueryPosition? = nil, _ receive: (Value) -> Void) async {
         session?.subscription.cancel()
         setLoading(false)
         value = nil
-        let current = open(key)
+        let current = open(key, restoring)
         session = current
         defer {
             current.subscription.cancel()

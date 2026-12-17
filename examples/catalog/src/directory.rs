@@ -16,7 +16,7 @@ fn key(row: &ProductRow) -> u32 {
     row.id
 }
 
-#[whit_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, limit = 250, margin = 15)]
+#[whit_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, position = 1, limit = 250, margin = 15)]
 fn directory(req: Request<String, u32>) -> Result<Window<ProductRow>, WriteFailure> {
     Ok(Inventory::demo().read(req))
 }

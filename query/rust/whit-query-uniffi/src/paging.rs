@@ -35,6 +35,48 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let (filter, key) = (parts[0], parts[1]);
     let name = args.name;
     let limit = args.limit;
+    if args.position.is_some() && (args.forward.is_some() || args.position == Some(0)) {
+        return Err(Error::new(
+            name.span(),
+            "position requires a seekable pager and a nonzero schema version",
+        ));
+    }
+    let exact = if args.forward.is_some() {
+        quote!(false)
+    } else {
+        quote!(
+            s.value
+                .as_deref()
+                .is_some_and(|w| inner.anchor_exact(self.id, w))
+        )
+    };
+    // Opt-in serde format: no persistence requirements for existing query types.
+    let (position_store, position_handle) = if let Some(version) = args.position {
+        let schema = quote!(concat!(module_path!(), "::", stringify!(#name)));
+        (
+            quote! {
+                pub fn position_anchor(&self, filter: #filter, token: String) -> Option<#key> {
+                    let (version, query, saved_filter, cursor): (u32, String, ::serde_json::Value, #key) =
+                        ::serde_json::from_str(&token).ok()?;
+                    if version != #version || query != #schema
+                        || saved_filter != ::serde_json::to_value(&filter).ok()? {
+                        return None;
+                    }
+                    Some(cursor)
+                }
+            },
+            quote! {
+                pub fn position_at(&self, revision: u64, index: u32) -> Option<String> {
+                    let (filter, cursor) = self.inner.lock().unwrap()
+                        .position_at(self.id, revision, index as usize, ::std::time::Instant::now())?;
+                    let filter = ::serde_json::to_value(&filter).ok()?;
+                    ::serde_json::to_string(&(#version as u32, #schema, filter, cursor)).ok()
+                }
+            },
+        )
+    } else {
+        (quote!(), quote!())
+    };
     let margin = args.margin;
     let (row, pager, mode) = if let Some(retain) = args.forward {
         if args.cursor.is_some()
@@ -128,6 +170,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             pub has_before: bool,
             pub has_after: bool,
             pub anchor_index: Option<u32>,
+            pub anchor_exact: bool,
         }
 
         #[derive(::uniffi::Record)]
@@ -169,6 +212,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
         #[::uniffi::export]
         impl #store {
+            #position_store
             pub fn observe_at(
                 &self,
                 filter: #filter,
@@ -252,6 +296,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
         #[::uniffi::export]
         impl #name {
+            #position_handle
             pub fn token(&self) -> u64 {
                 self.id.token()
             }
@@ -272,11 +317,12 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 ) == ::whit_query::paging::Viewport::Shifted
             }
             pub fn snapshot(&self, applied: Option<u64>) -> Option<#snapshot> {
-                let (s,anchor_index) = {
+                let (s,anchor_index,anchor_exact) = {
                     let inner=self.inner.lock().unwrap();
                     let s=inner.snapshot(self.id,::std::time::Instant::now())?;
                     let index=s.value.as_deref().and_then(|w|inner.restoration_index(self.id,w));
-                    (s,index)
+                    let exact = #exact;
+                    (s,index,exact)
                 };
                 let updated = match s.payload(applied) {
                     ::whit_query::Payload::Updated(w) => Some(#rows {
@@ -285,6 +331,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                         has_before: w.has_before,
                         has_after: w.has_after,
                         anchor_index: anchor_index.map(|i| i as u32),
+                        anchor_exact,
                     }),
                     _ => None,
                 };

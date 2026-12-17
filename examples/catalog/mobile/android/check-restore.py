@@ -118,3 +118,26 @@ if __name__ == "__main__":
     tap(button("New post"))
     post_field()
     print("Restored only the active post and started fresh after send and discard")
+
+
+    tap(button("Discard"))
+    button("Sync +10")
+    # Move well beyond the original window anchor, then kill the background
+    # process. The old LazyList index alone does not identify this row.
+    initial = wait_for("initial visible product", lambda node:
+                       re.fullmatch(r"Product \d+", node.get("text", "")) is not None)
+    bounds = list(map(int, re.findall(r"\d+", initial.get("bounds"))))
+    x = (bounds[0] + bounds[2]) // 2
+    width, height = map(int, re.findall(r"\d+", shell("wm", "size").splitlines()[-1]))
+    for _ in range(3):
+        shell("input", "swipe", min(x, width // 2), height * 4 // 5,
+              min(x, width // 2), height // 3, 450)
+    time.sleep(1)
+    moved = wait_for("scrolled product", lambda node:
+                     re.fullmatch(r"Product \d+", node.get("text", "")) is not None)
+    saved = moved.get("text")
+    assert int(saved.split()[-1]) > 100500, saved
+    restart_in_background()
+    button("Sync +10")
+    wait_for("restored leading product", lambda node: node.get("text") == saved)
+    print("Restored the scrolled directory from its Rust cursor")

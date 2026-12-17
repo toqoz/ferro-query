@@ -330,6 +330,41 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
                 .min(last)
         }))
     }
+    /// Capture the cursor of a displayed row, not the midpoint fetch anchor.
+    /// Only a settled, current window may be persisted. In particular an old
+    /// range delivered after a filter switch cannot be associated with the new filter.
+    pub fn position_at(
+        &self,
+        id: Observer,
+        revision: u64,
+        index: usize,
+        now: Instant,
+    ) -> Option<(F, K)> {
+        let snapshot = self.snapshot(id, now)?;
+        if snapshot.previous
+            || snapshot.data_revision != Some(revision)
+            || snapshot.phase != crate::Phase::Idle
+            || snapshot.error.is_some()
+            || snapshot.reader_panicked
+        {
+            return None;
+        }
+        let row = snapshot.value.as_ref()?.items.get(index)?;
+        Some((self.positions.get(&id)?.filter.clone(), (self.cursor)(row)))
+    }
+
+    /// A deleted anchor may resolve to its successor (or the last row).
+    /// Do not apply the old row's pixel offset to that replacement.
+    pub fn anchor_exact(&self, id: Observer, window: &Window<T>) -> bool {
+        self.positions
+            .get(&id)
+            .and_then(|p| p.anchor.as_ref())
+            .is_some_and(|anchor| {
+                self.restoration_index(id, window)
+                    .is_some_and(|i| (self.cursor)(&window.items[i]) == *anchor)
+            })
+    }
+
     pub fn snapshot(
         &self,
         id: Observer,
