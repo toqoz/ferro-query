@@ -56,14 +56,14 @@ checkpoint containing navigation and fields. Removing a visit detaches its
 fields from storage immediately. The departing view retains its original
 scope through its exit animation. An actor serializes
 atomic file replacement and rejects older revisions. Text edits are coalesced
-for 150 ms. The app requests a flush when the scene becomes inactive. Abrupt
+for 150 ms. The host requests a flush when the scene becomes inactive. Abrupt
 termination can lose edits that have not reached disk.
 
 If recovery is necessary, a banner indicates that the previous window could
 not be restored or that saving is unavailable. A session with saving disabled
 still lets you use the catalog. A failure to start a session offers **Retry**.
 
-This is a single-window, single-account fixture with a small local catalog.
+This is a single-account fixture with a small local catalog.
 The app waits for its checkpoint before displaying any editable content.
 The sample does not cover account changes, external links, schema
 migration, sensitive fields or live server conflicts. Only presentations

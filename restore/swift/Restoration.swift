@@ -32,6 +32,10 @@ public enum RestorationRecovery: Sendable {
     case unsupportedVersion(Int)
     /// Reading or moving the checkpoint failed. The session stays in memory.
     case unavailable(any Error)
+    /// Another session owns this checkpoint. This session stays in memory.
+    case inUse
+    /// A managed window had to choose a new identity because its file was owned.
+    case windowIdentityReplaced
 }
 
 /// Each session exclusively owns its file. Revision order also protects
@@ -39,8 +43,13 @@ public enum RestorationRecovery: Sendable {
 actor Archive {
     private let file: URL
     private var latest: UInt64 = 0
+    private let lease: FileLease?
+    private var closed = false
 
-    init(file: URL) { self.file = file }
+    init(file: URL, lease: FileLease? = nil) {
+        self.file = lease?.file ?? file
+        self.lease = lease
+    }
 
     func load() throws -> Checkpoint? {
         let data: Data
@@ -55,17 +64,34 @@ actor Archive {
     func quarantine() throws -> URL {
         try Task.checkCancellation()
         let backup = file.deletingLastPathComponent()
-            .appendingPathComponent("whit-corrupt-\(UUID().uuidString)")
+            .appendingPathComponent(file.lastPathComponent + ".corrupt-" + UUID().uuidString)
         try FileManager.default.moveItem(at: file, to: backup)
         return backup
     }
 
     func save(_ value: Checkpoint, revision: UInt64) throws {
-        guard revision >= latest else { return }
+        guard !closed, revision >= latest else { return }
         latest = revision
+        try write(value)
+    }
+
+    private func write(_ value: Checkpoint) throws {
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(value).write(to: file, options: .atomic)
+    }
+
+    /// No queued write can reach the checkpoint after ownership is released.
+    func finish(_ value: Checkpoint?, discard: Bool) throws {
+        guard !closed else { return }
+        closed = true
+        defer { lease?.release() }
+        if discard {
+            do { try FileManager.default.removeItem(at: file) }
+            catch CocoaError.fileNoSuchFile {}
+        } else if let value {
+            try write(value)
+        }
     }
 }
 
@@ -80,13 +106,19 @@ private final class WeakScope {
 @MainActor @Observable
 public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     public enum Status { case pending, saved, failed, disabled }
+    public enum Lifecycle { case open, closing, closed }
+    public enum CloseDisposition: Sendable { case save, discard }
+
+    public private(set) var lifecycle = Lifecycle.open
 
     /// One-time startup diagnostic. A successful save does not clear it.
-    public let recovery: RestorationRecovery?
+    public internal(set) var recovery: RestorationRecovery?
+    /// A managed storage cleanup error does not prevent opening the requested window.
+    public internal(set) var maintenanceError: (any Error)?
 
     public var navigation: Navigation {
         didSet {
-            guard oldValue != navigation else { return }
+            guard lifecycle == .open, oldValue != navigation else { return }
             revision += 1
             pending?.cancel()
             do {
@@ -112,6 +144,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     @ObservationIgnored private var revision: UInt64 = 0
     @ObservationIgnored private var encoded: Data?
     @ObservationIgnored private var pending: Task<Void, Never>?
+    @ObservationIgnored private var closing: Task<Void, Never>?
 
     /// Open with the initial state when restoration fails. Check recovery and
     /// status before indicating that edits will be saved. Cancellation and
@@ -119,7 +152,31 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     public static func open(
         at file: URL, initial: Navigation, debounce: Duration = .milliseconds(150)
     ) async throws -> Restoration {
-        let archive = Archive(file: file)
+        try await open(at: file, initial: initial, debounce: debounce, managed: false)
+    }
+
+    static func open(at file: URL, initial: Navigation, debounce: Duration = .milliseconds(150),
+                     managed: Bool) async throws -> Restoration {
+        try Task.checkCancellation()
+        let lease: FileLease
+        do {
+            lease = try FileLease.acquire(file)
+        } catch is FileLease.InUse {
+            return try Restoration(archive: nil, navigation: initial, debounce: debounce,
+                                   fields: [:], recovery: .inUse)
+        } catch {
+            return try Restoration(archive: nil, navigation: initial, debounce: debounce,
+                                   fields: [:], recovery: .unavailable(error))
+        }
+        if managed {
+            do { try ManagedStorage.markOpened(lease.file) }
+            catch {
+                lease.release()
+                return try Restoration(archive: nil, navigation: initial, debounce: debounce,
+                                       fields: [:], recovery: .unavailable(error))
+            }
+        }
+        let archive = Archive(file: file, lease: lease)
         let recovery: RestorationRecovery?
         do {
             try Task.checkCancellation()
@@ -148,12 +205,12 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
                                debounce: debounce, fields: [:], recovery: recovery)
     }
 
-    private init(archive: Archive, navigation: Navigation, debounce: Duration,
+    private init(archive: Archive?, navigation: Navigation, debounce: Duration,
                  fields: [VisitID: [String: Field]], recovery: RestorationRecovery?) throws {
         self.recovery = recovery
         switch recovery {
-        case .unavailable, .unsupportedVersion: self.archive = nil
-        case .quarantined, nil: self.archive = archive
+        case .unavailable, .unsupportedVersion, .inUse: self.archive = nil
+        case .quarantined, .windowIdentityReplaced, nil: self.archive = archive
         }
         self.navigation = navigation
         self.debounce = debounce
@@ -207,6 +264,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     }
 
     private func schedule() {
+        guard lifecycle == .open else { return }
         revision += 1
         pending?.cancel()
         status = .pending
@@ -219,8 +277,41 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
 
     /// Request an immediate save on scene deactivation or retry a failed write.
     public func flush() async {
+        guard lifecycle == .open else { return }
         pending?.cancel()
         if status == .pending || status == .failed { await save() }
+    }
+
+    /// The first close wins. Concurrent callers wait for the same completion.
+    /// Discard removes the last checkpoint as well as unsaved edits.
+    public func close(_ disposition: CloseDisposition = .save) async {
+        if let closing { await closing.value; return }
+        guard lifecycle == .open else { return }
+        lifecycle = .closing
+        revision += 1
+        pending?.cancel()
+        pending = nil
+        var value: Checkpoint?
+        var preparationError: (any Error)?
+        if disposition == .save, archive != nil {
+            do { value = try snapshot(encoded ?? reconcile()) }
+            catch { preparationError = error }
+        }
+        for scope in scopes.values { scope.detach() }
+        for scope in pendingScopes.values { scope.value?.detach() }
+        let task = Task {
+            if let archive {
+                do {
+                    try await archive.finish(value, discard: disposition == .discard)
+                    if let preparationError { failed(preparationError) }
+                    else { status = .saved; lastError = nil }
+                } catch { failed(error) }
+            }
+            lifecycle = .closed
+        }
+        closing = task
+        await task.value
+        closing = nil
     }
 
     private func snapshot(_ data: Data) -> Checkpoint {
@@ -237,15 +328,15 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     }
 
     private func persist(_ value: Checkpoint, revision current: UInt64) async {
-        guard let archive else { return }
+        guard lifecycle == .open, let archive else { return }
         do {
             try await archive.save(value, revision: current)
-            if revision == current {
+            if lifecycle == .open, revision == current {
                 lastError = nil
                 status = .saved
             }
         } catch {
-            if revision == current { failed(error) }
+            if lifecycle == .open, revision == current { failed(error) }
         }
     }
 
