@@ -26,6 +26,38 @@ private final class EncodeProbe: @unchecked Sendable {
     enum Failure: Error { case blocked, encoding }
 }
 
+// Control actual replacement attempts, not encoding calls (an immediate
+// retry deliberately reuses the bytes from the first attempt).
+private final class WriteProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private let failCount: Int
+    let first = DispatchSemaphore(value: 0)
+    let second = DispatchSemaphore(value: 0)
+
+    init(failCount: Int) { self.failCount = failCount }
+
+    var count: Int { lock.withLock { calls } }
+
+    func replace(_ bytes: Data, _ file: URL) throws {
+        let attempt = lock.withLock {
+            calls += 1
+            return calls
+        }
+        let gate = attempt == 1 ? first : attempt == 2 ? second : nil
+        if let gate, gate.wait(timeout: .now() + 10) != .success {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if attempt <= failCount { throw CocoaError(.fileWriteUnknown) }
+        try Archive.replaceFile(bytes, file)
+    }
+
+    func release() {
+        first.signal()
+        second.signal()
+    }
+}
+
 private struct CountedValue: Codable, Sendable {
     let number: Int
     let probe: EncodeProbe?
@@ -169,6 +201,177 @@ struct CheckpointPolicyTests {
         let saved = try #require(try await Archive(file: file).load())
         #expect(saved.fields[visit]?["count"]?.read(CountedValue.self)?.number == 100)
         await session.close(.discard)
+    }
+
+    @Test func concurrentFlushesJoinOneImmediateRetryOfAnAutomaticWrite() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let visit = VisitID()
+        let probe = WriteProbe(failCount: 1)
+        let session = try await Session.open(at: file, initial: visit, debounce: .zero,
+                                             maximumDelay: .zero, managed: false,
+                                             retryDelays: [.seconds(60)], replace: probe.replace)
+        defer { probe.release() }
+        let scope = session.scope(for: visit)
+        scope["body", default: ""] = "first"
+        try await waitUntil { probe.count == 1 }
+
+        var entered = 0
+        var finished = 0
+        func flush() -> Task<Void, Never> {
+            Task { @MainActor in
+                entered += 1
+                await session.flush()
+                finished += 1
+            }
+        }
+        let joiners = (0..<8).map { _ in flush() }
+        try await waitUntil { entered == 8 }
+        scope["body", default: ""] = "latest"
+        let newest = flush()
+        try await waitUntil { entered == 9 }
+        probe.first.signal()
+
+        // The ordinary retry delay is 60 seconds, so the second attempt
+        // must be the immediate flush retry, not the background timer.
+        try await waitUntil { probe.count == 2 || finished != 0 }
+        #expect(probe.count == 2)
+        #expect(finished == 0)
+        probe.second.signal()
+        for joiner in joiners { await joiner.value }
+        await newest.value
+        #expect(probe.count == 2)
+        #expect(session.status == .saved)
+        #expect(session.lastError == nil)
+        let saved = try #require(try await Archive(file: file).load())
+        #expect(saved.fields[visit]?["body"]?.read(String.self) == "latest")
+        await session.close(.discard)
+    }
+
+    @Test func failedImmediateRetryDoesNotMultiplyAcrossConcurrentFlushes() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let visit = VisitID()
+        let probe = WriteProbe(failCount: .max)
+        let session = try await Session.open(at: file, initial: visit, debounce: .seconds(60),
+                                             managed: false, retryDelays: [.seconds(60)],
+                                             replace: probe.replace)
+        defer { probe.release() }
+        session.scope(for: visit)["body", default: ""] = "draft"
+        let first = Task { await session.flush() }
+        try await waitUntil { probe.count == 1 }
+        var entered = 0
+        var finished = 0
+        let joiners = (0..<8).map { _ in
+            Task { @MainActor in
+                entered += 1
+                await session.flush()
+                finished += 1
+            }
+        }
+        try await waitUntil { entered == 8 }
+        probe.first.signal()
+        try await waitUntil { probe.count == 2 || finished != 0 }
+        #expect(probe.count == 2)
+        #expect(finished == 0)
+        // Even a flush that starts during the retry must join it, not
+        // grant that retry a new immediate attempt of its own.
+        let late = Task { @MainActor in
+            entered += 1
+            await session.flush()
+            finished += 1
+        }
+        try await waitUntil { entered == 9 }
+        probe.second.signal()
+
+        await first.value
+        for joiner in joiners { await joiner.value }
+        await late.value
+        #expect(probe.count == 2)
+        #expect(session.status == .failed)
+        #expect(session.lastError != nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        await session.close(.discard)
+    }
+
+    @Test func immediateRetryDoesNotConsumeAutomaticRetryBudget() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let visit = VisitID()
+        let probe = WriteProbe(failCount: .max)
+        // Use short equivalents of the three production backoff intervals.
+        let session = try await Session.open(at: file, initial: visit, debounce: .seconds(60),
+                                             managed: false,
+                                             retryDelays: [.milliseconds(20), .milliseconds(40), .milliseconds(80)],
+                                             replace: probe.replace)
+        defer { probe.release() }
+        probe.release()
+        session.scope(for: visit)["body", default: ""] = "draft"
+        await session.flush()
+        // One original attempt, one immediate retry, three automatic retries.
+        try await waitUntil { probe.count >= 5 && session.status == .failed }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(probe.count == 5)
+        #expect(session.lastError != nil)
+        await session.close(.discard)
+    }
+
+    @Test func discardBeforeFailedWriteCompletesSuppressesImmediateRetry() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let visit = VisitID()
+        let probe = WriteProbe(failCount: 1)
+        let session = try await Session.open(at: file, initial: visit, debounce: .seconds(60),
+                                             managed: false, retryDelays: [.seconds(60)],
+                                             replace: probe.replace)
+        defer { probe.release() }
+        session.scope(for: visit)["body", default: ""] = "draft"
+        let flush = Task { await session.flush() }
+        try await waitUntil { probe.count == 1 }
+        let close = Task { await session.close(.discard) }
+        try await waitUntil { session.lifecycle == .closing }
+        probe.first.signal()
+        await flush.value
+        await close.value
+        #expect(probe.count == 1)
+        #expect(session.lifecycle == .closed)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func automaticFailureWithoutFlushKeepsItsBackoff() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let visit = VisitID()
+        let probe = WriteProbe(failCount: 1)
+        let session = try await Session.open(at: file, initial: visit, debounce: .zero,
+                                             maximumDelay: .zero, managed: false,
+                                             retryDelays: [.seconds(60)], replace: probe.replace)
+        defer { probe.release() }
+        session.scope(for: visit)["body", default: ""] = "draft"
+        try await waitUntil { probe.count == 1 }
+        probe.first.signal()
+        try await waitUntil { session.status == .failed || probe.count > 1 }
+        #expect(session.status == .failed)
+        #expect(probe.count == 1)
+        await session.close(.discard)
+    }
+
+    @Test func discardDuringImmediateRetryCannotRecreateCheckpoint() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let visit = VisitID()
+        let probe = WriteProbe(failCount: 1)
+        let session = try await Session.open(at: file, initial: visit, debounce: .seconds(60),
+                                             managed: false, retryDelays: [.seconds(60)],
+                                             replace: probe.replace)
+        defer { probe.release() }
+        session.scope(for: visit)["body", default: ""] = "draft"
+        let flush = Task { await session.flush() }
+        try await waitUntil { probe.count == 1 }
+        probe.first.signal()
+        try await waitUntil { probe.count == 2 }
+        let close = Task { await session.close(.discard) }
+        try await waitUntil { session.lifecycle == .closing }
+        probe.second.signal()
+        await flush.value
+        await close.value
+        #expect(probe.count == 2)
+        #expect(session.lifecycle == .closed)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
     @Test func writeFailureRetriesLatestSnapshotAndReusesEncodedFields() async throws {

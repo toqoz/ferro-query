@@ -60,16 +60,26 @@ actor Archive {
         let underlying: any Error
     }
 
+    typealias Replace = @Sendable (Data, URL) throws -> Void
+
     private let file: URL
+    private let replace: Replace
     private var lastSaved: EncodedCheckpoint?
     private var edits: [VisitID: [String: EncodedEdit]] = [:]
     private var latest: UInt64 = 0
     private let lease: FileLease?
     private var closed = false
 
-    init(file: URL, lease: FileLease? = nil) {
+    init(file: URL, lease: FileLease? = nil, replace: @escaping Replace = Archive.replaceFile) {
         self.file = lease?.file ?? file
         self.lease = lease
+        self.replace = replace
+    }
+
+    static func replaceFile(_ bytes: Data, _ file: URL) throws {
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: file, options: .atomic)
     }
 
     func load() throws -> Checkpoint? {
@@ -133,9 +143,7 @@ actor Archive {
         guard encoded != lastSaved else { return }
         let bytes = try JSONEncoder().encode(encoded)
         do {
-            try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try bytes.write(to: file, options: .atomic)
+            try replace(bytes, file)
         } catch {
             throw WriteError(underlying: error)
         }
@@ -213,8 +221,10 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     @ObservationIgnored private var deadline: ContinuousClock.Instant?
     @ObservationIgnored private var timerDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var timer: Task<Void, Never>?
-    @ObservationIgnored private var writing: Task<Void, Never>?
-    @ObservationIgnored private var writingRevision: UInt64 = 0
+    // A write returns the latest revision attempted, including its shared
+    // immediate flush retry if one was necessary.
+    @ObservationIgnored private var writing: Task<UInt64, Never>?
+    @ObservationIgnored private var flushRequested = false
     @ObservationIgnored private var retryIndex = 0
     @ObservationIgnored private var retryNotBefore: ContinuousClock.Instant?
     @ObservationIgnored private var closing: Task<Void, Never>?
@@ -234,7 +244,8 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
 
     static func open(at file: URL, initial: Navigation, debounce: Duration = .seconds(1),
                      maximumDelay: Duration = .seconds(5), managed: Bool,
-                     retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]) async throws -> Restoration {
+                     retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+                     replace: @escaping Archive.Replace = Archive.replaceFile) async throws -> Restoration {
         try Task.checkCancellation()
         let lease: FileLease
         do {
@@ -254,7 +265,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
                                        maximumDelay: maximumDelay, retryDelays: retryDelays, fields: [:], recovery: .unavailable(error))
             }
         }
-        let archive = Archive(file: file, lease: lease)
+        let archive = Archive(file: file, lease: lease, replace: replace)
         let recovery: RestorationRecovery?
         do {
             try Task.checkCancellation()
@@ -404,7 +415,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
         }
     }
 
-    private func startSave() {
+    private func startSave(allowsImmediateRetry: Bool = true) {
         guard lifecycle == .open, writing == nil, let archive else { return }
         cancelTimer()
         deadline = nil
@@ -420,23 +431,38 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
             return
         }
         status = .pending
-        writingRevision = current
+        flushRequested = false
         writing = Task { [weak self] in
+            let error: (any Error)?
             do {
                 try await archive.save(checkpoint, revision: current)
-                self?.completed(revision: current, error: nil)
-            } catch {
-                self?.completed(revision: current, error: error)
+                error = nil
+            } catch let failure {
+                error = failure
             }
+            return await self?.completed(revision: current, error: error,
+                                         allowsImmediateRetry: allowsImmediateRetry) ?? current
         }
     }
 
-    private func completed(revision current: UInt64, error: (any Error)?) {
+    private func completed(revision current: UInt64, error: (any Error)?,
+                           allowsImmediateRetry: Bool) async -> UInt64 {
+        let retryImmediately = flushRequested && allowsImmediateRetry
         writing = nil
-        guard lifecycle == .open else { return }
+        flushRequested = false
+        guard lifecycle == .open else { return current }
         if let error {
             let io = error as? Archive.WriteError
             if revision == current { failed(io?.underlying ?? error) }
+            if io != nil, retryImmediately {
+                // The in-flight task owns the retry, not its individual
+                // waiters. Submit the latest snapshot before yielding, and
+                // return its coverage to every caller waiting on this task.
+                // Leave the ordinary backoff budget for failures after this.
+                let attempted = revision
+                startSave(allowsImmediateRetry: false)
+                return await writing?.value ?? attempted
+            }
             if let io, (revision == current || deadline != nil) {
                 // Keep the last successful checkpoint intact. Each retry takes
                 // the newest snapshot, not a previously failed revision.
@@ -462,25 +488,25 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
             }
         }
         armTimer()
+        return current
     }
 
     /// Request an immediate save on scene deactivation or retry a failed write.
-    /// Concurrent callers join a write covering their requested revision.
+    /// Concurrent callers share one immediate retry after an I/O failure.
     public func flush() async {
         guard lifecycle == .open, archive != nil else { return }
         let target = revision
         while lifecycle == .open {
             if let writing {
-                let coversTarget = writingRevision >= target
-                await writing.value
-                if coversTarget { return }
+                flushRequested = true
+                if await writing.value >= target { return }
                 continue
             }
             guard status == .pending || status == .failed else { return }
             retryIndex = 0
             startSave()
-            await writing?.value
-            return
+            // A synchronous snapshot/encoding failure creates no write task.
+            guard writing != nil else { return }
         }
     }
 
