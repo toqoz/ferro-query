@@ -296,8 +296,9 @@ struct HostTests {
         let storage = ManagedStorage(directory: directory)
         let orphan = UUID(), live = UUID(), unopened = UUID()
         // Earlier versions kept the lock after deleting a window.
-        FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".lock", contents: nil)
-        FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".corrupt-1", contents: nil)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        #expect(FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".lock", contents: nil))
+        #expect(FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".corrupt-1", contents: nil))
         let held = try await Session.open(at: storage.file(for: live), initial: VisitID(), managed: true)
         // A checkpoint without a marker is still restorable.
         let session = try await Session.open(at: storage.file(for: unopened), initial: VisitID(), managed: false)

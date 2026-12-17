@@ -26,7 +26,9 @@ final class FileLease: @unchecked Sendable {
             // Managed cleanup can unlink a lock while holding it. A process
             // that opened the old inode before the unlink must not treat its
             // lock as valid, so check that the path still names the same file.
-            while true {
+            // Each retry follows another holder's unlink; a bounded number of
+            // them keeps the registry lock from being held indefinitely.
+            for _ in 0..<16 {
                 let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
                 guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -41,13 +43,21 @@ final class FileLease: @unchecked Sendable {
                     _ = close(fd)
                     throw POSIXError(code)
                 }
-                guard lstat(path, &named) == 0, named.st_dev == held.st_dev, named.st_ino == held.st_ino else {
+                guard lstat(path, &named) == 0 else {
+                    let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                    _ = close(fd)
+                    // Only a concurrent unlink is worth another attempt.
+                    if code == .ENOENT { continue }
+                    throw POSIXError(code)
+                }
+                guard named.st_dev == held.st_dev, named.st_ino == held.st_ino else {
                     _ = close(fd)
                     continue
                 }
                 registry.paths.insert(path)
                 return FileLease(file: file, descriptor: fd)
             }
+            throw InUse()
         }
     }
 
