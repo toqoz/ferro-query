@@ -1,8 +1,14 @@
 #if canImport(SwiftUI) && canImport(CryptoKit)
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// One managed restoration session per scene and owner. The owner is a stable
 /// non-secret account identifier. The scene supplies the window ID.
+#if os(iOS)
+@available(iOSApplicationExtension, unavailable)
+#endif
 @MainActor
 public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Content: View, Placeholder: View, Failure: View>: View {
     private let initial: Navigation
@@ -12,6 +18,8 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
     private let placeholder: () -> Placeholder
     private let failure: (any Error, @escaping () -> Void) -> Failure
     private let explicitWindowID: UUID?
+    private let debounce: Duration
+    private let maximumDelay: Duration
     @SceneStorage("dev.whit.restore.window") private var storedWindowID: String?
     @Environment(\.scenePhase) private var phase
     @State private var controller = HostController<Navigation>()
@@ -20,6 +28,7 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
     public init(
         initial: Navigation, owner: String = "default", windowID: UUID? = nil,
         onOwnerChange: Restoration<Navigation>.CloseDisposition = .save,
+        debounce: Duration = .seconds(1), maximumDelay: Duration = .seconds(5),
         @ViewBuilder placeholder: @escaping () -> Placeholder = { ProgressView() },
         @ViewBuilder failure: @escaping (any Error, @escaping () -> Void) -> Failure = { _, retry in
             ContentUnavailableView {
@@ -36,6 +45,8 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
         self.owner = owner
         self.explicitWindowID = windowID
         self.disposition = onOwnerChange
+        self.debounce = debounce
+        self.maximumDelay = maximumDelay
         self.content = content
         self.placeholder = placeholder
         self.failure = failure
@@ -64,12 +75,14 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
                 // Its explicit API is available for applications that need a report.
                 var maintenanceError: (any Error)?
                 do { try storage.prune() } catch { maintenanceError = error }
-                let session = try await Restoration.open(at: storage.file(for: window), initial: initial, managed: true)
+                let session = try await Restoration.open(at: storage.file(for: window), initial: initial,
+                                                         debounce: debounce, maximumDelay: maximumDelay, managed: true)
                 session.maintenanceError = maintenanceError
                 guard case .inUse = session.recovery, explicitWindowID == nil else { return session }
                 await session.close()
                 let replacement = UUID()
-                let next = try await Restoration.open(at: storage.file(for: replacement), initial: initial, managed: true)
+                let next = try await Restoration.open(at: storage.file(for: replacement), initial: initial,
+                                                      debounce: debounce, maximumDelay: maximumDelay, managed: true)
                 next.maintenanceError = maintenanceError
                 if next.recovery == nil { next.recovery = .windowIdentityReplaced }
                 storedWindowID = replacement.uuidString
@@ -78,11 +91,55 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
             await work.value
         }
         .onChange(of: phase) {
-            if phase != .active { Task { await controller.session?.flush() } }
+            if phase != .active, let session = controller.session,
+               session.lifecycle == .open, session.status == .pending || session.status == .failed {
+                // Request the assertion synchronously as the scene deactivates,
+                // before yielding to the asynchronous writer. Capture this
+                // session so a later account switch cannot redirect the flush.
+                #if os(iOS)
+                let assertion = FlushAssertion()
+                assertion.begin()
+                Task {
+                    defer { assertion.end() }
+                    await session.flush()
+                }
+                #else
+                Task { await session.flush() }
+                #endif
+            }
         }
         .onDisappear { controller.stop() }
     }
 }
+
+#if os(iOS)
+/// A best-effort assertion, not a guarantee of execution time. Expiration
+/// releases it immediately even if an atomic checkpoint is still in progress.
+@available(iOSApplicationExtension, unavailable)
+@MainActor
+private final class FlushAssertion {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+    private var ended = false
+
+    func begin() {
+        let id = UIApplication.shared.beginBackgroundTask(withName: "Whit Restore checkpoint") { [weak self] in
+            self?.end()
+        }
+        if ended {
+            if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
+        } else {
+            identifier = id
+        }
+    }
+
+    func end() {
+        guard !ended else { return }
+        ended = true
+        if identifier != .invalid { UIApplication.shared.endBackgroundTask(identifier) }
+        identifier = .invalid
+    }
+}
+#endif
 
 extension Restoration {
     /// Explicitly delete the owner's managed checkpoints and quarantine files.

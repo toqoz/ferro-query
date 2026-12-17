@@ -14,9 +14,12 @@ private let products = [42, 43, 44, 45]
 
 private struct Launch: View {
     var body: some View {
+        let testFlush = ProcessInfo.processInfo.arguments.contains("-testBackgroundFlush")
         RestorationHost(
             initial: Catalog(),
-            windowID: ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"].flatMap(UUID.init(uuidString:))
+            windowID: ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"].flatMap(UUID.init(uuidString:)),
+            debounce: testFlush ? .seconds(300) : .seconds(1),
+            maximumDelay: testFlush ? .seconds(300) : .seconds(5)
         ) { session in
             CatalogView(session: session)
                 .environment(session)
