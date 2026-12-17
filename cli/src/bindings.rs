@@ -81,12 +81,13 @@ pub fn generate(
         Platform::Android => &[Language::Kotlin],
         _ => &[Language::Swift, Language::Kotlin],
     };
+    let single_plain = !query && libraries.len() == 1;
     let files = if query {
         let metadata = validate(libraries)?;
         whit_query_bindgen::render(metadata, project.settings.component.as_deref(), languages)?
     } else {
         // UniFFI rejects empty metadata itself. Only compare across slices here.
-        if libraries.len() != 1 {
+        if !single_plain {
             validate(libraries)?;
         }
         Vec::new()
@@ -98,7 +99,7 @@ pub fn generate(
             Language::Swift => TargetLanguage::Swift,
             Language::Kotlin => TargetLanguage::Kotlin,
         };
-        generate_with_bindgen_paths(
+        if let Err(error) = generate_with_bindgen_paths(
             GenerateOptions {
                 source: libraries[0].clone(),
                 languages: vec![target],
@@ -106,7 +107,13 @@ pub fn generate(
                 ..Default::default()
             },
             paths,
-        )?;
+        ) {
+            // Preserve Whit's actionable diagnostic on invalid libraries only.
+            if single_plain {
+                validate(libraries)?;
+            }
+            return Err(error);
+        }
     }
     for (language, name, contents) in files {
         let destination = out.join(directory(language)).join(name);
