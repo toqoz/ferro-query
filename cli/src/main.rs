@@ -3,6 +3,7 @@ mod bindings;
 mod cargo;
 mod output;
 mod platform;
+mod xcode;
 
 use anyhow::{Context, Result, ensure};
 use camino::Utf8PathBuf;
@@ -43,6 +44,8 @@ enum Query {
 enum Platform {
     Host,
     Ios,
+    /// Build for the active Xcode iOS destination in a Run Script phase.
+    Xcode,
     Android,
 }
 
@@ -122,7 +125,10 @@ struct Ios {
     targets: Vec<String>,
 }
 
-fn build(args: Build) -> Result<()> {
+fn build(mut args: Build) -> Result<()> {
+    if args.platform == Platform::Xcode {
+        xcode::configure(&mut args, |key| std::env::var(key).ok())?;
+    }
     let project = cargo::Project::read(&args)?;
     let config = &project.settings;
     let slices = platform::plan(&args, config)?;
