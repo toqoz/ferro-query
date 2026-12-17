@@ -111,6 +111,14 @@ The ID checks prevent a delayed callback from clearing a newer post.
 The [Catalog sample](../../examples/catalog/mobile#try-android-restoration)
 simulates sending and immediately opens the next blank editor.
 
+## Field identity
+
+Use Compose's positional `rememberSaveable` and its standard savers. Give
+distinct visits separate IDs, not shared field keys. Whit delegates encoding,
+restoration and saver validation to Compose; multiple save providers under one
+registry key are allowed by the native registry, so Whit does not treat that as
+a type or duplicate-key error.
+
 ## Limits and checks
 
 The host's saved instance state handles configuration changes and
