@@ -133,6 +133,15 @@ if __name__ == "__main__":
 
     tap(button("Discard"))
     button("Sync +10")
+    # The post dialog can leave the IME up. A swipe over a gesture keyboard
+    # types into the search field instead of scrolling the list.
+    for _ in range(10):
+        if "mInputShown=true" not in shell("dumpsys", "input_method"):
+            break
+        shell("input", "keyevent", "KEYCODE_BACK")
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("The keyboard stayed visible before scrolling")
     # Move well beyond the original window anchor, then kill the background
     # process. The old LazyList index alone does not identify this row.
     initial = wait_for("initial visible product", lambda node:
