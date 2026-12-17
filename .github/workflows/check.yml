@@ -1,95 +1,21 @@
-name: Check
-
-on: [push, pull_request]
-
+name: Compare Whit Build before and after PR 18
+on:
+  push:
+    branches: [bench/query-cost-18]
 permissions:
   contents: read
-
 jobs:
-  rust:
+  compare:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, msrv]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
           fetch-depth: 0
-      - name: Install Rust
-        env:
-          TOOLCHAIN: ${{ matrix.toolchain }}
-        run: |
-          if [[ "$TOOLCHAIN" == msrv ]]; then
-            TOOLCHAIN=$(python3 - <<'PYTHON'
-          import tomllib
-          with open("Cargo.toml", "rb") as f:
-              msrv = tomllib.load(f)["workspace"]["package"]["rust-version"]
-          with open("examples/catalog/Cargo.toml", "rb") as f:
-              assert tomllib.load(f)["package"]["rust-version"] == msrv, "Catalog MSRV must match Whit"
-          print(msrv)
-          PYTHON
-            )
-          fi
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --component rustfmt
-          # Propagate the toolchain to builds in temporary fixture directories too.
-          export RUSTUP_TOOLCHAIN="$TOOLCHAIN"
-          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
-          rustc --version
-          cargo --version
-      - name: Check previously recorded migrations
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          steps=sqlite/examples/upgrade/migrations
-          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
-            previous=$(git ls-tree "$BASE" -- "$steps/mod.rs")
-            if [[ -n "$previous" ]]; then
-              python3 tools/migrations.py "$steps" --base "$BASE"
-            else
-              # The layout change must preserve the previous index byte for byte.
-              # check.sh also verifies the corresponding migration file hashes.
-              old_steps=crates/whit-sqlite/examples/upgrade/migrations
-              if [[ -n "$(git ls-tree "$BASE" -- "$old_steps/mod.rs")" ]]; then
-                git show "$BASE:$old_steps/mod.rs" | cmp - "$steps/mod.rs"
-              fi
-            fi
-          fi
-      - run: bash check.sh
-  kotlin:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
           persist-credentials: false
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.14.3"
-      - run: gradle -p query/kotlin build generatePomFileForJvmPublication
-      - run: gradle -p restore/kotlin check jar
-      - name: Verify adapter licenses
-        run: |
-          for jar in query/kotlin/build/libs/*.jar restore/kotlin/build/libs/*.jar; do
-            for license in LICENSE-MIT LICENSE-APACHE; do
-              unzip -p "$jar" "META-INF/$license" | cmp - "$license"
-            done
-          done
-          pom=query/kotlin/build/publications/jvm/pom-default.xml
-          grep -F '<name>MIT</name>' "$pom"
-          grep -F '<name>Apache-2.0</name>' "$pom"
-  swift:
-    runs-on: macos-15-intel
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: swift test
-      - run: CHECK_RUNS=3 bash examples/catalog/check.sh swift
+      - run: rustc -Vv && cargo -V
+      - run: python3 tools/compare18.py
