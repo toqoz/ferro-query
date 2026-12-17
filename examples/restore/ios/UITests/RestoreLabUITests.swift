@@ -104,11 +104,13 @@ extension RestoreLabUITests {
         let before = lab.diagnostics()
         XCUIDevice.shared.press(.home)
         // The system saves scene storage while the app moves to the background,
-        // at a time it does not guarantee. A fixed sleep was not always enough
-        // on the iPhone simulator; wait until the app is suspended instead,
-        // which is when the system would terminate it.
-        XCTAssertTrue(lab.app.wait(for: .runningBackgroundSuspended, timeout: 60),
-                      "The app was not suspended. \(before)")
+        // at a time it does not guarantee. Under UI testing the app stays in
+        // the background without being suspended, so wait for the background
+        // state and then leave the system time to save before terminating.
+        XCTAssertTrue(lab.app.wait(for: .runningBackground, timeout: 30)
+                      || lab.app.state == .runningBackgroundSuspended,
+                      "The app did not enter the background. \(before)")
+        sleep(10)
         lab.relaunch()
         let restored = lab.app.windows.textFields.matching(
             NSPredicate(format: "identifier == 'name' AND value == %@", text)
