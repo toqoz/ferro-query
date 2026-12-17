@@ -53,9 +53,9 @@ Place one host at the outermost root of each window (outside tabs, navigation
 destinations and conditional content). Keep it mounted for the lifetime of the
 window: removing it closes the session, and showing it again opens a new session.
 It waits for the checkpoint before presenting content and flushes on scene
-deactivation. On iOS and iPadOS a window's checkpoint lives as long as its
-scene session, like Android saved instance state (see
-[Window lifetime](#window-lifetime)).
+deactivation. On iOS the host is for applications, not app extensions. On iOS
+and iPadOS a window's checkpoint lives as long as its scene session, like
+Android saved instance state (see [Window lifetime](#window-lifetime)).
 
 ```swift
 WindowGroup {
@@ -243,10 +243,38 @@ the initial navigation still throw.
 ### Saving changes
 
 Navigation changes request an immediate checkpoint. Field edits coalesce for
-150 ms by default. A writer actor encodes fields and atomically replaces the
-file containing both navigation and fields. Request `await session.flush()`
-when the scene becomes inactive. Check `status` and `lastError` and retry
-failed saves with `flush()`. Abrupt termination can lose uncommitted edits.
+one second by default, with a five-second maximum wait from the first edit
+not yet submitted to the writer. Configure `debounce:` and `maximumDelay:`
+on the host or when opening an explicit file. The session keeps at most one
+write in flight; edits arriving during a write form the next batch. These timings bound the
+requested save time while the app is running, not the completion time of I/O.
+
+The writer reuses encoded bytes for unchanged field edits and skips replacing
+the file if the encoded navigation and fields match the last successful
+checkpoint. Navigation and fields still share one atomically replaced file;
+no format migration is needed. Custom encoders should be deterministic.
+The first write after opening an older checkpoint may normalize JSON key order.
+
+The host flushes when the scene becomes inactive or enters the background.
+On iOS it requests additional background time before the flush and releases it
+on completion or expiration. The flush starts after the views have handled
+the same scene-phase change, so state that a descendant writes as the scene
+deactivates (such as a list position) is included. An explicit-file session
+should call `await session.flush()` on deactivation (after yielding once, for
+the same reason) and, on iOS, obtain and release its own
+`UIApplication.beginBackgroundTask` assertion when appropriate.
+Concurrent flushes join a write that covers their outstanding revision. If
+that write fails with an I/O error, they share one immediate retry using the
+latest snapshot, including when they joined an already running write.
+
+Write I/O failures preserve the last good checkpoint and automatically retry
+with the latest snapshot after 1, 2 and 4 seconds. A flush's immediate
+retry does not consume this automatic retry budget. After those attempts,
+a new change or explicit flush can try again. Encoding errors wait for a
+change or a manual retry; saving-disabled sessions never retry. While retrying,
+inspect `status` and `lastError`. The timer is canceled when the session closes.
+Abrupt termination, suspension, slow I/O or a save failure can lose uncommitted
+edits; even the five-second deadline is not a durability guarantee.
 
 ### Closing a session
 

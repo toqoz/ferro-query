@@ -11,6 +11,9 @@ import UIKit
 /// system keeps the session when it terminates a suspended app, and discards it
 /// when the user closes the window in the app switcher. The host deletes the
 /// checkpoints of discarded sessions the next time a window opens.
+#if os(iOS)
+@available(iOSApplicationExtension, unavailable)
+#endif
 @MainActor
 public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Content: View, Placeholder: View, Failure: View>: View {
     private let initial: Navigation
@@ -20,6 +23,8 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
     private let placeholder: () -> Placeholder
     private let failure: (any Error, @escaping () -> Void) -> Failure
     private let explicitWindowID: UUID?
+    private let debounce: Duration
+    private let maximumDelay: Duration
     @SceneStorage("dev.whit.restore.window") private var storedWindowID: String?
     @Environment(\.scenePhase) private var phase
     @State private var controller = HostController<Navigation>()
@@ -29,6 +34,7 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
     public init(
         initial: Navigation, owner: String = "default", windowID: UUID? = nil,
         onOwnerChange: Restoration<Navigation>.CloseDisposition = .save,
+        debounce: Duration = .seconds(1), maximumDelay: Duration = .seconds(5),
         @ViewBuilder placeholder: @escaping () -> Placeholder = { ProgressView() },
         @ViewBuilder failure: @escaping (any Error, @escaping () -> Void) -> Failure = { _, retry in
             ContentUnavailableView {
@@ -45,6 +51,8 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
         self.owner = owner
         self.explicitWindowID = windowID
         self.disposition = onOwnerChange
+        self.debounce = debounce
+        self.maximumDelay = maximumDelay
         self.content = content
         self.placeholder = placeholder
         self.failure = failure
@@ -92,11 +100,13 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
                 #endif
                 let maintenanceError = await ManagedStorage.maintain(storage, openScenes: openScenes)
                 let session = try await Self.open(window, in: storage, initial: initial, scene: scene,
+                                                  debounce: debounce, maximumDelay: maximumDelay,
                                                   maintenanceError: maintenanceError)
                 guard case .inUse = session.recovery, explicitWindowID == nil else { return session }
                 await session.close()
                 let replacement = UUID()
                 let next = try await Self.open(replacement, in: storage, initial: initial, scene: scene,
+                                               debounce: debounce, maximumDelay: maximumDelay,
                                                maintenanceError: maintenanceError)
                 if next.recovery == nil { next.recovery = .windowIdentityReplaced }
                 storedWindowID = replacement.uuidString
@@ -105,15 +115,39 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
             await work.value
         }
         .onChange(of: phase) {
-            if phase != .active { Task { await controller.session?.flush() } }
+            // Do not test the status here: descendants observe the same phase
+            // change (a list saves its position as the scene deactivates), and
+            // SwiftUI does not run their onChange before this one. flush()
+            // runs after this update and skips a session with nothing pending.
+            if phase != .active, let session = controller.session, session.lifecycle == .open {
+                // Request the assertion synchronously as the scene deactivates,
+                // before yielding to the asynchronous writer. Capture this
+                // session so a later account switch cannot redirect the flush.
+                #if os(iOS)
+                let assertion = FlushAssertion()
+                assertion.begin()
+                Task {
+                    defer { assertion.end() }
+                    await Task.yield()
+                    await session.flush()
+                }
+                #else
+                Task {
+                    await Task.yield()
+                    await session.flush()
+                }
+                #endif
+            }
         }
         .onDisappear { controller.stop() }
     }
 
     private static func open(_ window: UUID, in storage: ManagedStorage, initial: Navigation, scene: String?,
+                             debounce: Duration, maximumDelay: Duration,
                              maintenanceError: (any Error)?) async throws -> Restoration<Navigation> {
         let file = storage.file(for: window)
-        let session = try await Restoration.open(at: file, initial: initial, managed: true)
+        let session = try await Restoration.open(at: file, initial: initial, debounce: debounce,
+                                                 maximumDelay: maximumDelay, managed: true)
         session.maintenanceError = maintenanceError
         // Bind only while holding the lease, so cleanup cannot race the binding.
         if let scene, session.ownsCheckpoint {
@@ -125,6 +159,33 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
 }
 
 #if os(iOS)
+/// A best-effort assertion, not a guarantee of execution time. Expiration
+/// releases it immediately even if an atomic checkpoint is still in progress.
+@available(iOSApplicationExtension, unavailable)
+@MainActor
+private final class FlushAssertion {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+    private var ended = false
+
+    func begin() {
+        let id = UIApplication.shared.beginBackgroundTask(withName: "Whit Restore checkpoint") { [weak self] in
+            self?.end()
+        }
+        if ended {
+            if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
+        } else {
+            identifier = id
+        }
+    }
+
+    func end() {
+        guard !ended else { return }
+        ended = true
+        if identifier != .invalid { UIApplication.shared.endBackgroundTask(identifier) }
+        identifier = .invalid
+    }
+}
+
 /// Reports the persistent identifier of the scene session that displays the host.
 private struct SceneSessionReader: UIViewRepresentable {
     let found: @MainActor (String) -> Void

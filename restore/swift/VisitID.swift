@@ -39,6 +39,7 @@ struct EncodedNavigation {
 
     init(_ navigation: some Encodable) throws {
         let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
         let visits = Visits()
         encoder.userInfo[.visits] = visits
         data = try encoder.encode(navigation)

@@ -76,6 +76,22 @@ final class RestoreLabUITests: XCTestCase {
     }
 
     @MainActor
+    func testBackgroundFlushWithoutWaitingForDebounce() {
+        // The app uses a five-minute field-debounce deadline for this test,
+        // so only the lifecycle flush should save the recent edit.
+        let lab = Lab(testBackgroundFlush: true)
+        lab.tap("open42")
+        lab.waitForSave()
+        lab.edit("123", waitForSave: false)
+        lab.waitForPendingSave()
+        XCUIDevice.shared.press(.home)
+        lab.app.activate()
+        lab.waitForSave()
+        lab.relaunch()
+        lab.expect("123")
+    }
+
+    @MainActor
     func testPostEditedBeforeRegistrationKeepsItsDraftThroughRelaunch() {
         let lab = Lab(deferPostRegistration: true)
         lab.tap("newPost")
@@ -127,7 +143,8 @@ extension RestoreLabUITests {
 private struct Lab {
     let app = XCUIApplication()
 
-    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false, sceneManaged: Bool = false) {
+    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false, sceneManaged: Bool = false,
+         testBackgroundFlush: Bool = false) {
         if sceneManaged {
             // The scene session can outlive a previous run. A fresh owner keeps
             // its checkpoint out of this test; relaunches reuse the same owner.
@@ -138,6 +155,7 @@ private struct Lab {
         }
         if holdDismissal { app.launchArguments.append("-holdDismissal") }
         if deferPostRegistration { app.launchArguments.append("-deferPostRegistration") }
+        if testBackgroundFlush { app.launchArguments.append("-testBackgroundFlush") }
         app.launch()
     }
 
@@ -176,6 +194,10 @@ private struct Lab {
 
     func waitForSave() {
         _ = ready(app.windows.staticTexts["saved"].firstMatch)
+    }
+
+    func waitForPendingSave() {
+        _ = ready(app.windows.staticTexts["Saving…"].firstMatch)
     }
 
     func expect(_ text: String, in id: String = "name") {

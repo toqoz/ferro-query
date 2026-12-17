@@ -22,10 +22,13 @@ private struct Launch: View {
     }
 
     private var host: some View {
-        RestorationHost(
+        let testFlush = ProcessInfo.processInfo.arguments.contains("-testBackgroundFlush")
+        return RestorationHost(
             initial: Catalog(),
             owner: ProcessInfo.processInfo.environment["RESTORE_LAB_OWNER"] ?? "default",
-            windowID: ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"].flatMap(UUID.init(uuidString:))
+            windowID: ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"].flatMap(UUID.init(uuidString:)),
+            debounce: testFlush ? .seconds(300) : .seconds(1),
+            maximumDelay: testFlush ? .seconds(300) : .seconds(5)
         ) { session in
             CatalogView(session: session)
                 .environment(session)

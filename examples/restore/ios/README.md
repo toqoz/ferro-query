@@ -62,8 +62,10 @@ checkpoint containing navigation and fields. Removing a visit detaches its
 fields from storage immediately. The departing view retains its original
 scope through its exit animation. An actor serializes
 atomic file replacement and rejects older revisions. Text edits are coalesced
-for 150 ms. The host requests a flush when the scene becomes inactive. Abrupt
-termination can lose edits that have not reached disk.
+for one second, with a five-second save deadline during continuous edits.
+Unchanged checkpoints do not replace the file. The host flushes on scene
+deactivation, requesting additional iOS background execution time if needed.
+Abrupt termination can lose edits that have not reached disk.
 
 If recovery is necessary, a banner indicates that the previous window could
 not be restored or that saving is unavailable. A session with saving disabled
@@ -87,6 +89,8 @@ The Swift 6 host checks use real files on Linux or macOS. The two Xcode
 commands require the corresponding simulator runtimes. Each UI scenario gets
 a unique file name and relaunches the app against that same file. Most tests
 exercise cold launches after a completed write with an explicit window ID.
+The background-flush test uses a five-minute debounce deadline and leaves the
+scene before waiting for the checkpoint, verifying save on deactivation.
 One test leaves the window ID to the scene session, sends the app to the Home
 Screen and terminates it, which is how the system ends a suspended app. UI
 tests cannot close a scene in the app switcher; `swift test` covers deleting

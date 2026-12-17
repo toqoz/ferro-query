@@ -5,7 +5,20 @@ import Observation
 /// writer takes a checkpoint, keeping JSON encoding off the typing path.
 enum Field: Codable, Sendable {
     case bytes(Data)
-    case edited(any Codable & Sendable)
+    // An edit is immutable. Its identity lets the writer reuse encoded bytes
+    // without comparing or re-encoding an arbitrary Codable value.
+    final class Edit: Sendable {
+        let value: any Codable & Sendable
+        init(_ value: any Codable & Sendable) { self.value = value }
+
+        func encode() throws -> Data {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return try encoder.encode(value)
+        }
+    }
+
+    case edited(Edit)
 
     init(from decoder: Decoder) throws {
         self = .bytes(try decoder.singleValueContainer().decode(Data.self))
@@ -15,7 +28,7 @@ enum Field: Codable, Sendable {
         let data: Data
         switch self {
         case .bytes(let bytes): data = bytes
-        case .edited(let value): data = try JSONEncoder().encode(value)
+        case .edited(let edit): data = try edit.encode()
         }
         var container = encoder.singleValueContainer()
         try container.encode(data)
@@ -24,7 +37,7 @@ enum Field: Codable, Sendable {
     func read<Value: Decodable>(_ type: Value.Type) -> Value? {
         switch self {
         case .bytes(let data): try? JSONDecoder().decode(Value.self, from: data)
-        case .edited(let value): value as? Value
+        case .edited(let edit): edit.value as? Value
         }
     }
 }
@@ -117,7 +130,7 @@ public final class VisitScope: Observable {
             #if DEBUG
             diagnose(key: key, slot: slot, type: Value.self, decodeFailed: false)
             #endif
-            slot.value = .edited(newValue)
+            slot.value = .edited(Field.Edit(newValue))
             changed?()
         }
     }
