@@ -776,6 +776,7 @@ dependencies = [
 name = "whit-catalog"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "uniffi",
  "whit-query",
  "whit-query-uniffi",
@@ -784,6 +785,9 @@ dependencies = [
 [[package]]
 name = "whit-query"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "whit-query-uniffi"

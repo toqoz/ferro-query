@@ -1,4 +1,6 @@
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.snapshots.SnapshotStateObserver
 import androidx.lifecycle.*
@@ -42,8 +44,21 @@ private fun checkGranularity() {
     }
 }
 
+private fun checkPositionSaver() {
+    val original = FeedPosition("example-token", 12, "1:1")
+    val scope = SaverScope { it is String || it is Int || it is ArrayList<*> }
+    val registry = SaveableStateRegistry(null, scope::canBeSaved)
+    val encoded = with(FeedPositionSaver) { scope.save(original) }!!
+    registry.registerProvider("feed") { encoded }
+    val restored = SaveableStateRegistry(registry.performSave(), scope::canBeSaved)
+    check(FeedPositionSaver.restore(restored.consumeRestored("feed")!!) == original)
+    check(restored.consumeRestored("feed") == null)
+    println("Compose position Saver passed")
+}
+
 fun main() {
     checkGranularity()
+    checkPositionSaver()
     runBlocking(Dispatchers.Main + BroadcastFrameClock()) {
         withTimeout(10_000) {
             val owner = Owner()

@@ -8,6 +8,7 @@ fun main() {
     checkWorkers()
     checkStartup()
     checkPaging()
+    checkPosition()
     checkForward()
     checkDirectory()
     checkManualModel()

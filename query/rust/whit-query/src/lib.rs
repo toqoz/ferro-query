@@ -10,6 +10,13 @@ pub mod paging;
 pub mod scheduler;
 pub mod window;
 
+/// Support for generated code. Not a public API.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(feature = "position")]
+    pub use serde_json;
+}
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::Hash,

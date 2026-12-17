@@ -20,6 +20,9 @@ data class WindowInfo(
     val anchorIndex: Int?,
     val hasBefore: Boolean,
     val hasAfter: Boolean,
+    val anchorExact: Boolean = false,
+    val initialPosition: QueryPosition? = null,
+    val session: ULong? = null,
 )
 
 /** Match across moves, never by list index. Rows and keys must be immutable. */

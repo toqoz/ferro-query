@@ -108,8 +108,11 @@ private val editSaver = listSaver<MutableState<Edit?>, String>(
 
 @Composable
 private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile, resume: Boolean) {
-    var text by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf("") }
+    var text by if (resume) rememberSaveable { mutableStateOf("") } else remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(text) }
+    val position = if (resume) {
+        rememberSaveable(stateSaver = DirectoryPositionSaver) { mutableStateOf<DirectoryPosition?>(null) }
+    } else remember { mutableStateOf<DirectoryPosition?>(null) }
     var selected by if (resume) {
         rememberSaveable(saver = editSaver) { mutableStateOf<Edit?>(null) }
     } else {
@@ -119,7 +122,8 @@ private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile, resume: Boolean
     // Keep visits alive while the Rust session connects. A new post has no
     // product ID. Its identity is created on opening and saved with the task.
     val editors = rememberVisitStateHolder(listOfNotNull(selected?.visit, postVisit))
-    val list = rememberLazyListState()
+    // A persisted index depends on the previous window. Restore its cursor instead.
+    val list = if (resume) remember { LazyListState() } else rememberLazyListState()
     var cached by remember(file) { mutableStateOf<List<ProductRow>?>(null) }
     LaunchedEffect(file, catalog) {
         if (catalog == null) cached = withContext(Dispatchers.IO) { restore(file) }
@@ -144,7 +148,8 @@ private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile, resume: Boolean
     val direct = catalog.manual
     val rows = if (direct == null) {
         catalog.queries.rememberQuery(filter, list, { it.id.toLong() },
-            anchor = 100500u, debounceMs = 0u, placeholder = cached)
+            anchor = 100500u, debounceMs = 0u, placeholder = cached.takeIf { filter.isEmpty() },
+            restoring = position.takeIf { resume })
     } else {
         val ranges = remember(filter) { MutableSharedFlow<Viewport>(replay = 1) }
         val flow = remember(filter) { direct.observe(filter, ranges) }
