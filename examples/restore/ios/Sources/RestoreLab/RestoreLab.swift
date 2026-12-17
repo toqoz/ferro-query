@@ -13,58 +13,23 @@ struct RestoreLab: App {
 private let products = [42, 43, 44, 45]
 
 private struct Launch: View {
-    @Environment(\.scenePhase) private var phase
-    @State private var session: Session?
-    @State private var failed = false
-    @State private var attempt = 0
-
     var body: some View {
-        Group {
-            if let session {
-                CatalogView(session: session)
-                    .environment(session)
-                    .safeAreaInset(edge: .top) {
-                        if session.recovery != nil {
-                            Text(session.status == .disabled
-                                ? "Saving unavailable for this window"
-                                : "The previous window could not be restored")
-                                .font(.footnote)
-                                .padding(8)
-                        }
-                    }
-            } else if failed {
-                ContentUnavailableView {
-                    Label("Could not open this window", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text("The catalog could not start a restoration session.")
-                } actions: {
-                    Button("Retry") {
-                        failed = false
-                        attempt += 1
+        RestorationHost(
+            initial: Catalog(),
+            windowID: ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"].flatMap(UUID.init(uuidString:))
+        ) { session in
+            CatalogView(session: session)
+                .environment(session)
+                .onAppear { session.navigation.validate(against: Set(products)) }
+                .safeAreaInset(edge: .top) {
+                    if session.recovery != nil {
+                        Text(session.status == .disabled
+                            ? "Saving unavailable for this window"
+                            : "The previous window could not be restored")
+                            .font(.footnote)
+                            .padding(8)
                     }
                 }
-            } else {
-                ProgressView()
-            }
-        }
-        .task(id: attempt) {
-            guard session == nil else { return }
-            // This demo has one window. UI tests use a fresh slot per scenario.
-            let slot = ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"]
-                .flatMap(UUID.init(uuidString:))?.uuidString ?? "catalog"
-            let file = URL.applicationSupportDirectory.appending(path: "\(slot).json")
-            do {
-                let restored = try await Session.open(at: file, initial: Catalog())
-                restored.navigation.validate(against: Set(products))
-                session = restored
-            } catch is CancellationError {
-                return
-            } catch {
-                failed = true
-            }
-        }
-        .onChange(of: phase) {
-            if phase != .active { Task { await session?.flush() } }
         }
     }
 }

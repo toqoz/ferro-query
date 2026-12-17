@@ -44,6 +44,7 @@ struct RestorationTests {
         await session.flush()
         #expect(session.status == .saved)
 
+        await session.close()
         let restored = try await Session.open(at: file, initial: Navigation())
         #expect(session.navigation == restored.navigation)
         #expect(restored.scope(for: first.id)["name", default: ""] == "first")
@@ -81,6 +82,7 @@ struct RestorationTests {
         field["value", default: fallback] = nil
         #expect(field["value", default: fallback] == nil)
         await session.flush()
+        await session.close()
         let resumed = try await Session.open(at: file, initial: Navigation())
         #expect(resumed.scope(for: visit.id)["value", default: fallback] == nil)
     }
@@ -115,6 +117,7 @@ struct RestorationTests {
         }
         #expect(session.status == .pending)
         await session.flush()
+        await session.close()
         let second = try await Session.open(at: file, initial: Navigation())
         #expect(second.navigation.path == [visit])
         #expect(second.scope(for: visit.id)["body", default: ""] == "after registration")
@@ -135,6 +138,7 @@ struct RestorationTests {
         session.navigation.path.append(visit)
         #expect(session.scope(for: visit.id)["body", default: ""].isEmpty)
         await session.flush()
+        await session.close()
         let restored = try await Session.open(at: file, initial: Navigation())
         #expect(restored.scope(for: visit.id)["body", default: ""].isEmpty)
     }
@@ -186,6 +190,7 @@ struct RestorationTests {
         await session.flush()
         old["text", default: ""] = "after reopening"
         #expect(session.status == .saved)
+        await session.close()
         let reopened = try await Session.open(at: file, initial: Navigation())
         #expect(reopened.scope(for: second.id)["text", default: ""].isEmpty)
     }
@@ -217,6 +222,7 @@ struct RestorationTests {
         session.navigation = Navigation(selection: visit, browsing: true)
         #expect(session.scope(for: visit.id) === field)
         await session.flush()
+        await session.close()
         let restored = try await Session.open(at: file, initial: Navigation())
         #expect(restored.scope(for: visit.id)["name", default: ""] == "retained")
     }
@@ -232,9 +238,11 @@ struct RestorationTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(session.status == .saved)
+        await session.close()
         let next = try await Session.open(at: file, initial: Navigation())
         next.navigation.browsing = true
         await next.flush()
+        await next.close()
         let last = try await Session.open(at: file, initial: Navigation())
         #expect(last.scope(for: visit.id)["name", default: ""] == "auto")
     }
@@ -294,9 +302,11 @@ struct RestorationTests {
             session.scope(for: visit.id)["body", default: ""] = "new edit"
             await session.flush()
             #expect(session.status == .saved)
+            await session.close()
             let reopened = try await Session.open(at: file, initial: Navigation())
             #expect(reopened.recovery == nil)
             #expect(reopened.scope(for: visit.id)["body", default: ""] == "new edit")
+            await reopened.close()
             for (path, expected) in backups {
                 #expect(try Data(contentsOf: path) == expected)
             }
@@ -358,6 +368,7 @@ struct RestorationTests {
         session.scope(for: first)["body", default: ""] = "unsent"
         await session.flush()
 
+        await session.close()
         let resumed = try await Composer.open(at: file, initial: nil)
         #expect(resumed.navigation == first)
         let outgoing = resumed.scope(for: first)
@@ -371,6 +382,7 @@ struct RestorationTests {
         outgoing["body", default: ""] = "late"
         await resumed.flush()
 
+        await resumed.close()
         let reopened = try await Composer.open(at: file, initial: nil)
         #expect(reopened.navigation == next)
         #expect(reopened.scope(for: next)["body", default: ""] == "second")
@@ -379,6 +391,7 @@ struct RestorationTests {
         await reopened.flush()
         let saved = try await Archive(file: file).load()
         #expect(saved?.fields.isEmpty == true)
+        await reopened.close()
         let afterDiscard = try await Composer.open(at: file, initial: first)
         #expect(afterDiscard.navigation == nil)
     }

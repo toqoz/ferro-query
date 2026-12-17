@@ -49,10 +49,24 @@ struct Editor: View {
 }
 ```
 
-Open the session with `try await Restoration.open(at: file, initial: Routes())`
-before presenting the editable UI. The [iOS example](../../examples/restore/ios)
-shows the launch task, scene deactivation, duplicate pushes, sheets, a custom
-panel, a split view and independent tabs.
+Place one host at the outermost root of each window (outside tabs, navigation
+destinations and conditional content). Keep it mounted for the lifetime of the
+window: removing it closes the session, and showing it again opens a new session.
+It waits for the checkpoint before presenting content and flushes on scene
+deactivation.
+
+```swift
+WindowGroup {
+    RestorationHost(initial: Routes()) { session in
+        Catalog(session: session)
+    }
+}
+```
+
+Pass a stable account identifier as `owner:` when the app has accounts.
+Provide `placeholder:` and `failure:` (error and retry action) for custom
+loading and startup-failure views. The [iOS example](../../examples/restore/ios)
+also shows duplicate pushes, sheets, a custom panel, a split view and tabs.
 
 ## Lifetime
 
@@ -106,7 +120,29 @@ See [the sample](../../examples/restore/ios/Sources/RestoreLab/RestoreLab.swift)
 
 ## Storage
 
-Give each account and window a separate file and one live session per file.
+The host manages per-owner/per-window files in a dedicated Application Support
+directory excluded from backups. Owner identifiers are SHA-256 hashed, not used
+as raw filenames. Each scene retains a UUID in scene storage. A collision on an
+automatically assigned window ID opens a new UUID and reports
+`.windowIdentityReplaced`. An explicit `windowID:` never switches silently.
+On owner change, the host waits for the previous session to close before opening
+the next one; the default keeps the last checkpoint for a later sign-in. Set
+`onOwnerChange: .discard` to delete the previous window's checkpoint.
+
+Managed checkpoints are eligible for cleanup 90 days after the last open, not
+the last edit. The host checks expiry on open, skipping live locks and
+unrecognized formats; inspect `maintenanceError` for cleanup errors.
+`try Restoration<Routes>.removeSavedState(owner: accountID)` explicitly deletes
+that owner's managed checkpoints and quarantine files, returning IDs skipped
+because another session holds them. Close live sessions first. Lock files are
+left in place even after deletion.
+
+For custom storage, use `try await Restoration.open(at: file, initial: Routes())`.
+Give each account and window a separate file. Explicit files are not subject
+to managed expiry. A process-local lease and an exclusive nonblocking file lock
+on a separate, stable `.lock` sibling protect the checkpoint through atomic
+replacement. All participants must use the same locking convention.
+
 These checkpoints and their backups are unencrypted. Exclude sensitive
 values and use application storage for durable documents.
 
@@ -121,6 +157,8 @@ for the startup diagnostic. It stays available after subsequent saves.
 | `.quarantined(file:cause:)` | A decoding error in the current format or navigation moves the bytes to a unique sibling file. | Enabled |
 | `.unsupportedVersion` | The file stays in place, even if its other keys have changed. | Disabled |
 | `.unavailable` | A read, move or other restoration error prevents safe replacement. | Disabled |
+| `.inUse` | Another session holds the file. | Disabled |
+| `.windowIdentityReplaced` | The managed host opened a fresh window after an identity collision. | Enabled |
 
 When `status == .disabled`, navigation and editing work in memory. No write,
 including `flush()`, can overwrite the file in that session. Open a new session
@@ -136,6 +174,22 @@ Navigation changes request an immediate checkpoint. Field edits coalesce for
 file containing both navigation and fields. Request `await session.flush()`
 when the scene becomes inactive. Check `status` and `lastError` and retry
 failed saves with `flush()`. Abrupt termination can lose uncommitted edits.
+
+### Closing a session
+
+| Lifecycle | Persistence |
+| --- | --- |
+| `.open` | Accepts navigation and field changes, debounce and flush. |
+| `.closing` | Stops accepting writes, cancels debounce and either commits a final snapshot or removes the checkpoint. Existing views may still read and edit detached fields in memory. |
+| `.closed` | No queued write can recreate a discarded checkpoint or overwrite the next owner's data. The lock has been released. |
+
+Call `await session.close(.save)` to commit the final snapshot, or
+`await session.close(.discard)` to remove the current checkpoint. Quarantined
+files remain until explicit owner deletion or managed expiry. The first close
+wins; concurrent callers await it. A saving-disabled session never deletes or
+overwrites the file, even on discard. Closing reports failures in `lastError`
+and `status`. After close, inspect `lifecycle` rather than treating a successful
+last save as permission to make new writes.
 
 Run `swift test` from the repository root. On Linux toolchains that require
 LLD for Observation, use `swift test -Xswiftc -use-ld=lld`.
