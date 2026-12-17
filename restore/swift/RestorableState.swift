@@ -3,8 +3,8 @@ import SwiftUI
 
 extension View {
     /// Install this visit's storage for the form and its descendants.
-    @MainActor public func restorationScope<Navigation>(
-        _ id: RestorationID, in session: Restoration<Navigation>
+    @MainActor public func visitScope<Navigation>(
+        _ id: VisitID, in session: Restoration<Navigation>
     ) -> some View {
         ScopedContent(self, scope: session.scope(for: id))
             .id(ScopeIdentity(session: ObjectIdentifier(session), visit: id))
@@ -13,16 +13,16 @@ extension View {
 
 private struct ScopeIdentity: Hashable {
     let session: ObjectIdentifier
-    let visit: RestorationID
+    let visit: VisitID
 }
 
 /// The visit leaves the checkpoint immediately on dismissal. Keep its original
 /// scope alive for as long as SwiftUI is still rendering the departing form.
 private struct ScopedContent<Content: View>: View {
     let content: Content
-    @State private var scope: RestorationScope
+    @State private var scope: VisitScope
 
-    init(_ content: Content, scope: RestorationScope) {
+    init(_ content: Content, scope: VisitScope) {
         self.content = content
         _scope = State(initialValue: scope)
     }
@@ -36,7 +36,7 @@ private struct ScopedContent<Content: View>: View {
 /// field and an inexpensive initial value for a fresh visit.
 @propertyWrapper @MainActor
 public struct RestorableState<Value: Codable & Sendable>: DynamicProperty {
-    @Environment(RestorationScope.self) private var scope
+    @Environment(VisitScope.self) private var scope
     private let initial: Value
     private let key: String
 

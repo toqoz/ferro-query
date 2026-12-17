@@ -5,7 +5,7 @@ import Testing
 
 private struct Visit: Codable, Hashable, Sendable {
     let product: Int
-    var id = RestorationID()
+    var id = VisitID()
 }
 
 private struct Navigation: Codable, Equatable, Sendable {
@@ -56,14 +56,14 @@ struct RestorationTests {
 
     @Test func fieldsAreObservedIndividually() async {
         await confirmation("Editing another field leaves the name alone", expectedCount: 0) { changes in
-            let fields = RestorationScope()
+            let fields = VisitScope()
             _ = withObservationTracking {
                 fields["name", default: ""]
             } onChange: { changes() }
             fields["preview", default: false] = true
         }
         await confirmation("Editing the name notifies its reader") { changes in
-            let fields = RestorationScope()
+            let fields = VisitScope()
             _ = withObservationTracking {
                 fields["name", default: ""]
             } onChange: { changes() }
@@ -124,7 +124,7 @@ struct RestorationTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = try await Session.open(at: file, initial: Navigation())
         let visit = Visit(product: 42)
-        weak var abandoned: RestorationScope?
+        weak var abandoned: VisitScope?
         do {
             let scope = session.scope(for: visit.id)
             abandoned = scope
@@ -141,14 +141,14 @@ struct RestorationTests {
 
     @Test func pendingDiagnosticRunsOnlyOnTheFirstWriteAndNotAfterRegistration() {
         var warnings = 0
-        let pending = RestorationScope(onFirstPendingWrite: { warnings += 1 })
+        let pending = VisitScope(onFirstPendingWrite: { warnings += 1 })
         _ = pending["body", default: ""]
         #expect(warnings == 0)
         pending["body", default: ""] = "one"
         pending["body", default: ""] = "two"
         #expect(warnings == 1)
 
-        let registered = RestorationScope(onFirstPendingWrite: { warnings += 1 })
+        let registered = VisitScope(onFirstPendingWrite: { warnings += 1 })
         // Even a session with saving disabled has registered the visit.
         registered.attach(onChange: nil)
         registered["body", default: ""] = "active"
@@ -194,7 +194,7 @@ struct RestorationTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let visit = Visit(product: 42)
         let session = try await Session.open(at: file, initial: Navigation(path: [visit]))
-        weak var retired: RestorationScope?
+        weak var retired: VisitScope?
         do {
             let scope = session.scope(for: visit.id)
             retired = scope
@@ -352,8 +352,8 @@ struct RestorationTests {
 
     @Test func aNewPostReplacesTheVisitEvenWithoutAnIntermediateDismissal() async throws {
         defer { try? FileManager.default.removeItem(at: dir) }
-        typealias Composer = Restoration<RestorationID?>
-        let first = RestorationID()
+        typealias Composer = Restoration<VisitID?>
+        let first = VisitID()
         let session = try await Composer.open(at: file, initial: first)
         session.scope(for: first)["body", default: ""] = "unsent"
         await session.flush()
@@ -362,7 +362,7 @@ struct RestorationTests {
         #expect(resumed.navigation == first)
         let outgoing = resumed.scope(for: first)
         #expect(outgoing["body", default: ""] == "unsent")
-        let next = RestorationID()
+        let next = VisitID()
         resumed.navigation = next
         #expect(outgoing["body", default: ""] == "unsent")
         let active = resumed.scope(for: next)

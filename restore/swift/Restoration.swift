@@ -4,9 +4,9 @@ import Observation
 struct Checkpoint: Codable, Sendable {
     let version: Int
     let navigation: Data
-    let fields: [RestorationID: [String: Field]]
+    let fields: [VisitID: [String: Field]]
 
-    init(navigation: Data, fields: [RestorationID: [String: Field]]) {
+    init(navigation: Data, fields: [VisitID: [String: Field]]) {
         version = 1
         self.navigation = navigation
         self.fields = fields
@@ -20,7 +20,7 @@ struct Checkpoint: Codable, Sendable {
         // A newer format can replace every other key in the envelope.
         guard version == 1 else { throw UnsupportedVersion(version: version) }
         navigation = try container.decode(Data.self, forKey: .navigation)
-        fields = try container.decode([RestorationID: [String: Field]].self, forKey: .fields)
+        fields = try container.decode([VisitID: [String: Field]].self, forKey: .fields)
     }
 }
 
@@ -71,8 +71,8 @@ actor Archive {
 
 @MainActor
 private final class WeakScope {
-    weak var value: RestorationScope?
-    init(_ value: RestorationScope) { self.value = value }
+    weak var value: VisitScope?
+    init(_ value: VisitScope) { self.value = value }
 }
 
 /// One window's app-defined navigation model and temporary per-visit fields.
@@ -107,8 +107,8 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
 
     private let archive: Archive?
     private let debounce: Duration
-    @ObservationIgnored private var scopes: [RestorationID: RestorationScope] = [:]
-    @ObservationIgnored private var pendingScopes: [RestorationID: WeakScope] = [:]
+    @ObservationIgnored private var scopes: [VisitID: VisitScope] = [:]
+    @ObservationIgnored private var pendingScopes: [VisitID: WeakScope] = [:]
     @ObservationIgnored private var revision: UInt64 = 0
     @ObservationIgnored private var encoded: Data?
     @ObservationIgnored private var pending: Task<Void, Never>?
@@ -149,7 +149,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     }
 
     private init(archive: Archive, navigation: Navigation, debounce: Duration,
-                 fields: [RestorationID: [String: Field]], recovery: RestorationRecovery?) throws {
+                 fields: [VisitID: [String: Field]], recovery: RestorationRecovery?) throws {
         self.recovery = recovery
         switch recovery {
         case .unavailable, .unsupportedVersion: self.archive = nil
@@ -164,16 +164,16 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     /// Return the active scope, or transient storage shared by holders of an
     /// unregistered ID. Registration promotes a live transient scope in place.
     /// A removed scope is never registered again.
-    public func scope(for id: RestorationID) -> RestorationScope {
+    public func scope(for id: VisitID) -> VisitScope {
         if let scope = scopes[id] { return scope }
         if let scope = pendingScopes[id]?.value { return scope }
         prunePendingScopes()
         #if DEBUG
-        let scope = RestorationScope(onFirstPendingWrite: {
+        let scope = VisitScope(onFirstPendingWrite: {
             print("WhitRestore warning: editing an unregistered visit. Fields remain in memory until registration.")
         })
         #else
-        let scope = RestorationScope()
+        let scope = VisitScope()
         #endif
         pendingScopes[id] = WeakScope(scope)
         return scope
@@ -184,7 +184,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     }
 
     @discardableResult
-    private func reconcile(restoring restored: [RestorationID: [String: Field]] = [:]) throws -> Data {
+    private func reconcile(restoring restored: [VisitID: [String: Field]] = [:]) throws -> Data {
         let payload = try EncodedNavigation(navigation)
         encoded = payload.data
         for id in Set(scopes.keys).subtracting(payload.owners) {
@@ -194,7 +194,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
             // Promote the object already used by the view, including its slots
             // and any edits made before the ID entered navigation.
             let scope = pendingScopes.removeValue(forKey: id)?.value
-                ?? RestorationScope(restored[id] ?? [:])
+                ?? VisitScope(restored[id] ?? [:])
             if archive != nil {
                 scope.attach { [weak self] in self?.schedule() }
             } else {

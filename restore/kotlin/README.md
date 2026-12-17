@@ -5,6 +5,8 @@ Compose fields and navigation library. Requires a Compose host with a
 `SaveableStateRegistry`. There is no Rust, Whit Query or Navigation 3 runtime
 dependency.
 
+`RestorationHost` isolates the session; Compose and the OS handle saving its state.
+
 ## Navigation 3
 
 Place the session boundary **outside** both the back stack and the display.
@@ -13,14 +15,14 @@ ID before composing the scope. Change it on logout, even when the next user
 signs in to the same account.
 
 ```kotlin
-import whit.restore.RestorationScope
+import whit.restore.RestorationHost
 
 @Serializable
 data class Edit(val productId: Long, val visitId: String) : NavKey
 
 @Composable
 fun Catalog(sessionId: String) {
-    RestorationScope(sessionId) {
+    RestorationHost(sessionId) {
         val stack = rememberNavBackStack(Home)
         NavDisplay(
             backStack = stack,
@@ -56,9 +58,9 @@ deleted products after its data source has loaded.
 ## Custom tabs and overlays
 
 ```kotlin
-import whit.restore.rememberRestorationHolder
+import whit.restore.rememberVisitStateHolder
 
-val holder = rememberRestorationHolder(tabs.map { it.visitId })
+val holder = rememberVisitStateHolder(tabs.map { it.visitId })
 holder.SaveableStateProvider(selected.visitId) {
     Editor(selected.productId)
 }
@@ -84,7 +86,7 @@ posts that replace one another in the same composition.
 
 ```kotlin
 var post by rememberSaveable { mutableStateOf<String?>(null) }
-val holder = rememberRestorationHolder(listOfNotNull(post))
+val holder = rememberVisitStateHolder(listOfNotNull(post))
 Button(onClick = { post = UUID.randomUUID().toString() }) { Text("New post") }
 post?.let { visit ->
     holder.SaveableStateProvider(visit) {

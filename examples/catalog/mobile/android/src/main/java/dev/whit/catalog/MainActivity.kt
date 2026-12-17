@@ -13,8 +13,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
-import whit.restore.RestorationScope
-import whit.restore.rememberRestorationHolder
+import whit.restore.RestorationHost
+import whit.restore.rememberVisitStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import whit.query.*
@@ -41,7 +41,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val file = remember { AtomicFile(File(cacheDir, "demo-directory-v1")) }
                 val resume = intent.getBooleanExtra("restore", false)
-                RestorationScope(if (resume) "catalog-demo" else "catalog-transient") {
+                RestorationHost(if (resume) "catalog-demo" else "catalog-transient") {
                     DirectoryScreen(catalog, file, resume)
                 }
             }
@@ -118,7 +118,7 @@ private fun DirectoryScreen(catalog: Catalog?, file: AtomicFile, resume: Boolean
     var postVisit by rememberSaveable { mutableStateOf<String?>(null) }
     // Keep visits alive while the Rust session connects. A new post has no
     // product ID. Its identity is created on opening and saved with the task.
-    val editors = rememberRestorationHolder(listOfNotNull(selected?.visit, postVisit))
+    val editors = rememberVisitStateHolder(listOfNotNull(selected?.visit, postVisit))
     val list = rememberLazyListState()
     var cached by remember(file) { mutableStateOf<List<ProductRow>?>(null) }
     LaunchedEffect(file, catalog) {

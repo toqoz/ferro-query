@@ -49,7 +49,7 @@ private class Window(context: CoroutineContext, saved: RegistryState? = null) {
     ) {
         composition.setContent {
             CompositionLocalProvider(LocalSaveableStateRegistry provides parent) {
-                RestorationScope(owner) {
+                RestorationHost(owner) {
                     // The host saves its own navigation state, inside the account boundary.
                     val stack = rememberSaveable { mutableStateOf(arrayListOf("home")) }
                     val current = visits ?: stack.value
@@ -64,7 +64,7 @@ private class Window(context: CoroutineContext, saved: RegistryState? = null) {
                         ) { key -> NavEntry(key, contentKey = key) { Editor() } }
                         entries.last().Content()
                     } else {
-                        val holder = rememberRestorationHolder(current)
+                        val holder = rememberVisitStateHolder(current)
                         holder.SaveableStateProvider(active ?: current.last()) { Editor() }
                     }
                 }

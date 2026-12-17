@@ -15,8 +15,8 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
  * Use a stable, non-secret identifier. Wait until the identity is known before entering this scope.
  */
 @Composable
-public fun RestorationScope(owner: String, content: @Composable () -> Unit) {
-    rememberRestorationHolder(listOf(owner)).SaveableStateProvider(owner, content)
+public fun RestorationHost(owner: String, content: @Composable () -> Unit) {
+    rememberVisitStateHolder(listOf(owner)).SaveableStateProvider(owner, content)
 }
 
 /**
@@ -28,7 +28,7 @@ public fun RestorationScope(owner: String, content: @Composable () -> Unit) {
  * Use this helper for custom containers without a pop callback.
  */
 @Composable
-public fun rememberRestorationHolder(liveVisitIds: Collection<String>): SaveableStateHolder {
+public fun rememberVisitStateHolder(liveVisitIds: Collection<String>): SaveableStateHolder {
     val holder = rememberSaveableStateHolder()
     val current = liveVisitIds.toSet()
     require(current.size == liveVisitIds.size) { "Each live visit must have its own ID" }

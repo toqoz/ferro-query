@@ -2,11 +2,11 @@ import WhitRestore
 
 /// Identity belongs to the presentation, even for two visits to the same product.
 struct Visit: Identifiable, Hashable, Codable, Sendable {
-    let id: RestorationID
+    let id: VisitID
     let product: Int
 
     init(_ product: Int) {
-        self.id = RestorationID()
+        self.id = VisitID()
         self.product = product
     }
 }
@@ -20,7 +20,7 @@ struct Catalog: Codable, Equatable, Sendable {
     var panel: Visit?
     var selection: Visit?
     // A new post has no server ID. Each press of New post creates a visit.
-    var post: RestorationID?
+    var post: VisitID?
 
     mutating func select(_ product: Int?) {
         if selection?.product != product { selection = product.map(Visit.init) }

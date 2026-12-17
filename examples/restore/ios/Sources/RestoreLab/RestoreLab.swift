@@ -71,8 +71,8 @@ private struct Launch: View {
 
 private struct CatalogView: View {
     @Bindable var session: Session
-    @State private var departingPost: RestorationID?
-    @State private var pendingPost: RestorationID?
+    @State private var departingPost: VisitID?
+    @State private var pendingPost: VisitID?
 
     var body: some View {
         let post = session.navigation.post ?? pendingPost ?? departingPost
@@ -91,7 +91,7 @@ private struct CatalogView: View {
                     .toolbar {
                         ToolbarItem(placement: .primaryAction) {
                             Button("New post") {
-                                let id = RestorationID()
+                                let id = VisitID()
                                 if ProcessInfo.processInfo.arguments.contains("-deferPostRegistration") {
                                     // UI test: present the editor before a delayed registration.
                                     pendingPost = id
@@ -140,7 +140,7 @@ private struct CatalogView: View {
                         }
                         withAnimation { session.navigation.post = nil }
                     }
-                    .restorationScope(post, in: session)
+                    .visitScope(post, in: session)
                     .disabled(departingPost != nil)
                     if pendingPost == post {
                         Button("Register post") {
@@ -169,13 +169,13 @@ private struct CatalogView: View {
 }
 
 private struct PostForm: View {
-    let visit: RestorationID
+    let visit: VisitID
     let discard: () -> Void
     @Environment(Session.self) private var session
     @RestorableState("body") private var text = ""
     @FocusState private var editing: Bool
 
-    init(visit: RestorationID, discard: @escaping () -> Void) {
+    init(visit: VisitID, discard: @escaping () -> Void) {
         self.visit = visit
         self.discard = discard
     }
@@ -206,7 +206,7 @@ private struct PostForm: View {
                     // Simulated success. A real app waits for the send to
                     // succeed and checks that this is still the active visit.
                     guard session.navigation.post == visit else { return }
-                    session.navigation.post = RestorationID()
+                    session.navigation.post = VisitID()
                 }
                 .accessibilityIdentifier("sendAndNew")
                 .disabled(text.isEmpty || session.navigation.post != visit)
@@ -270,7 +270,7 @@ private struct Editor: View {
                 SaveIndicator()
             }
             NameForm()
-                .restorationScope(visit.id, in: session)
+                .visitScope(visit.id, in: session)
             switch surface {
             case .stack:
                 Button("Open again") { session.navigation.path.append(Visit(visit.product)) }

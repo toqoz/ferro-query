@@ -37,7 +37,7 @@ private final class Slot {
 
 /// A single visit's opted-in fields. Observers register on individual slots.
 @MainActor
-public final class RestorationScope: Observable {
+public final class VisitScope: Observable {
     private var slots: [String: Slot]
     private var changed: (() -> Void)?
     private var onFirstPendingWrite: (() -> Void)?

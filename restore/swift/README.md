@@ -15,7 +15,7 @@ import SwiftUI
 import WhitRestore
 
 struct Visit: Identifiable, Hashable, Codable, Sendable {
-    var id = RestorationID()
+    var id = VisitID()
     let product: Int
 }
 
@@ -30,7 +30,7 @@ struct Catalog: View {
         NavigationStack(path: $session.navigation.path) {
             Button("Open") { session.navigation.path.append(Visit(product: 42)) }
                 .navigationDestination(for: Visit.self) { visit in
-                    Editor().restorationScope(visit.id, in: session)
+                    Editor().visitScope(visit.id, in: session)
                 }
         }
     }
@@ -57,7 +57,7 @@ panel, a split view and independent tabs.
 ## Lifetime
 
 - The binding is the app's navigation state. When it changes, the session
-  encodes that small value on the main actor. Each `RestorationID` encountered
+  encodes that small value on the main actor. Each `VisitID` encountered
   during encoding registers itself. Use normal Codable synthesis or encode
   your IDs directly into the supplied encoder. Keep IDs stable during view
   updates. Include all navigation changes in equality.
@@ -84,18 +84,18 @@ panel, a split view and independent tabs.
 
 ## Reusing a composer
 
-Store an optional `RestorationID` in the navigation model for an unfinished
+Store an optional `VisitID` in the navigation model for an unfinished
 post. Create the ID when the user starts a post. Restore that same ID when
 reopening the task. A fixed route name or a missing server ID cannot identify
 which draft belongs to a particular visit.
 
 ```swift
 // Start a new post, or replace a sent post without closing the view.
-session.navigation.post = RestorationID()
+session.navigation.post = VisitID()
 
 // In the view, keep all temporary form state inside this boundary.
 if let id = session.navigation.post {
-    PostForm().restorationScope(id, in: session)
+    PostForm().visitScope(id, in: session)
 }
 ```
 

@@ -40,7 +40,7 @@ then complete it. Only the completed pop should discard the top entry.
 - [Catalog.swift](Sources/RestoreLab/Catalog.swift) describes the app's own
   navigation values. Each new presentation gets a UUID. The product ID locates
   data, and the UUID distinguishes two visits to the same product.
-- Every `RestorationID` encoded in the navigation value keeps its fields,
+- Every `VisitID` encoded in the navigation value keeps its fields,
   even when the corresponding tab is hidden. A data source must distinguish a
   pending load from an authoritative deletion.
 - The new-post form has no document ID. Its optional `post` visit ID in
