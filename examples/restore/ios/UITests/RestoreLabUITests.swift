@@ -103,8 +103,12 @@ extension RestoreLabUITests {
         lab.edit(text)
         let before = lab.diagnostics()
         XCUIDevice.shared.press(.home)
-        // Give UIKit time to archive the suspended scene's session.
-        sleep(3)
+        // The system saves scene storage while the app moves to the background,
+        // at a time it does not guarantee. A fixed sleep was not always enough
+        // on the iPhone simulator; wait until the app is suspended instead,
+        // which is when the system would terminate it.
+        XCTAssertTrue(lab.app.wait(for: .runningBackgroundSuspended, timeout: 60),
+                      "The app was not suspended. \(before)")
         lab.relaunch()
         let restored = lab.app.windows.textFields.matching(
             NSPredicate(format: "identifier == 'name' AND value == %@", text)
