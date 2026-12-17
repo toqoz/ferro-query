@@ -27,7 +27,9 @@ jobs:
       fail-fast: false
       matrix:
         device: [iphone, ipad]
-    runs-on: macos-15-intel
+    # Apple silicon: the iOS 26 simulator on the Intel image took 20-55 s per
+    # launch and intermittently timed out UI queries.
+    runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 40
