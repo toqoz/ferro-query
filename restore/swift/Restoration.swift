@@ -138,6 +138,8 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
     public private(set) var lastError: (any Error)?
 
     private let archive: Archive?
+    /// The session holds its file's lease and can write next to it.
+    var ownsCheckpoint: Bool { archive != nil }
     private let debounce: Duration
     @ObservationIgnored private var scopes: [VisitID: VisitScope] = [:]
     @ObservationIgnored private var pendingScopes: [VisitID: WeakScope] = [:]
