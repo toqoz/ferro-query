@@ -47,7 +47,23 @@ jobs:
         with:
           gradle-version: "8.14.3"
       - run: rustup target add aarch64-linux-android x86_64-linux-android
-      - run: gradle -p examples/catalog/mobile/android :assembleDebug :core:assembleRelease
+      - name: Check Studio ABI selection and release isolation
+        working-directory: examples/catalog/mobile/android
+        run: |
+          gradle -Pandroid.injected.build.abi=x86_64 :assembleDebug :core:buildWhitRelease
+          generated=core/build/generated/whit
+          test -f "$generated/debug/jniLibs/x86_64/libwhit_catalog.so"
+          test ! -e "$generated/debug/jniLibs/arm64-v8a"
+          for abi in arm64-v8a x86_64; do
+            test -f "$generated/release/jniLibs/$abi/libwhit_catalog.so"
+          done
+          apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
+          unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libwhit_catalog.so'
+          gradle -Pandroid.injected.build.abi=arm64-v8a,armeabi-v7a :core:buildWhitDebug
+          test -f "$generated/debug/jniLibs/arm64-v8a/libwhit_catalog.so"
+          test ! -e "$generated/debug/jniLibs/x86_64"
+      - name: Restore the full ABI list without cleaning
+        run: gradle -p examples/catalog/mobile/android :assembleDebug :core:assembleRelease
       - name: Verify both native libraries and the generated client
         working-directory: examples/catalog/mobile/android
         run: |

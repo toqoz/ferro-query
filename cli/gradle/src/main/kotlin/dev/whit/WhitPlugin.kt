@@ -28,6 +28,8 @@ class WhitPlugin : Plugin<Project> {
     override fun apply(project: Project) {
         val options = project.extensions.create("whit", WhitExtension::class.java)
         val providers = project.providers
+        // AGP's IDE_BUILD_TARGET_ABI is a comma-separated device preference list.
+        val deviceAbis = providers.gradleProperty("android.injected.build.abi")
         options.manifestPath.convention(project.layout.projectDirectory.file("Cargo.toml"))
         options.abis.convention(providers.gradleProperty("whitAbis"))
         options.locked.convention(false)
@@ -61,7 +63,10 @@ class WhitPlugin : Plugin<Project> {
                     args("build", "android", "--manifest-path", manifest,
                         "--out-dir", output.get().asFile, "--min-sdk", variant.minSdk.apiLevel)
                     if (options.locked.get()) args("--locked")
-                    options.abis.orNull?.let { args("--abi", it) }
+                    options.abis.orNull?.let { configured ->
+                        val requested = if (variant.buildType == "debug") deviceAbis.orNull else null
+                        args("--abi", selectAbis(configured, requested))
+                    }
                     if (variant.buildType == "release") args("--release")
                     argumentProviders.add(CommandLineArgumentProvider { listOf("--ndk", ndkPath.get()) })
                 }
@@ -71,4 +76,13 @@ class WhitPlugin : Plugin<Project> {
             }
         }
     }
+}
+
+// Never add a target or guess the manifest's defaults. Keep all matching
+// architectures when Studio supplies several, in the project's original order.
+private fun selectAbis(configured: String, requested: String?): String {
+    if (requested.isNullOrBlank()) return configured
+    val targets = requested.split(',').map { it.trim() }
+    val matches = configured.split(',').filter { it in targets }
+    return if (matches.isEmpty()) configured else matches.joinToString(",")
 }
