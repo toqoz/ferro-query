@@ -113,6 +113,7 @@ pub fn plan(args: &Build, config: &Settings) -> Result<Vec<Slice>> {
     let mut unique = HashSet::new();
     match args.platform {
         Platform::Host => Ok(vec![Slice::Host]),
+        Platform::Xcode => unreachable!("Xcode resolves to iOS before planning"),
         Platform::Ios => {
             let mut targets = if args.target.is_empty() {
                 config.ios.targets.clone()
