@@ -1,6 +1,7 @@
 //! Build each native slice first. Only publish bindings after all interfaces agree.
 mod bindings;
 mod cargo;
+mod doctor;
 mod output;
 mod platform;
 
@@ -21,6 +22,8 @@ struct Cli {
 enum Command {
     /// Build native libraries and generate matching bindings.
     Build(Build),
+    /// Check the component and toolchain without compiling or publishing.
+    Doctor(doctor::Options),
     /// Generate Whit Query models independently of the native build.
     #[command(subcommand)]
     Query(Query),
@@ -39,14 +42,15 @@ enum Query {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Platform {
+    #[default]
     Host,
     Ios,
     Android,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct Build {
     platform: Platform,
     /// Cargo manifest of the component or its workspace.
@@ -159,6 +163,7 @@ fn build(args: Build) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build(args) => build(args),
+        Command::Doctor(args) => doctor::check(args),
         Command::Query(Query::Generate {
             library,
             out_dir,

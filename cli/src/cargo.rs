@@ -13,7 +13,7 @@ pub(crate) struct Project {
     pub settings: Settings,
     pub target_dir: Utf8PathBuf,
     pub roots: HashMap<String, Utf8PathBuf>,
-    manifest: Utf8PathBuf,
+    pub(crate) manifest: Utf8PathBuf,
     id: PackageId,
 }
 

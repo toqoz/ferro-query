@@ -8,8 +8,33 @@ use uniffi_bindgen::{
     macro_metadata::extract_from_library,
 };
 
+// Inputs are sorted. Compare as multisets so duplicate records are visible.
+fn difference<T: Ord + std::fmt::Debug>(left: &[T], right: &[T]) -> String {
+    let mut lines = Vec::new();
+    let mut left = left.iter().peekable();
+    let mut right = right.iter().peekable();
+    while left.peek().is_some() || right.peek().is_some() {
+        let (sign, item) = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                left.next();
+                right.next();
+                continue;
+            }
+            (Some(a), Some(b)) if a < b => ("-", left.next()),
+            (Some(_), None) => ("-", left.next()),
+            _ => ("+", right.next()),
+        };
+        if lines.len() == 8 {
+            lines.push("... more differences omitted".into());
+            break;
+        }
+        lines.push(format!("{sign} {:?}", item.unwrap()));
+    }
+    lines.join("\n")
+}
+
 pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
-    let mut first = None;
+    let mut first: Option<Vec<_>> = None;
     for path in paths {
         let mut metadata = extract_from_library(path)
             .with_context(|| format!("reading UniFFI metadata from {path}"))?;
@@ -22,8 +47,9 @@ pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
         if let Some(reference) = &first {
             ensure!(
                 reference == &metadata,
-                "UniFFI interfaces differ between {} and {path}. Build each target separately or align the exported API",
-                paths[0]
+                "UniFFI interfaces differ between {} and {path}. Build each target separately or align the exported API\n{}",
+                paths[0],
+                difference(reference, &metadata)
             );
         } else {
             first = Some(metadata);
@@ -93,4 +119,16 @@ pub fn generate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_only_changed_records_with_multiplicity() {
+        assert_eq!(difference(&[1, 1, 3], &[1, 2, 3]), "- 1\n+ 2");
+        assert!(difference(&[0; 9], &[]).ends_with("more differences omitted"));
+        assert!(difference(&[1, 2], &[1, 2]).is_empty());
+    }
 }
