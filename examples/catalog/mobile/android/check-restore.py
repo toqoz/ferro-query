@@ -82,6 +82,21 @@ def post_field(expected=""):
     return field
 
 
+def type_post(digits):
+    # After "Send & new" the dialog is recreated for the next post. Typing
+    # before the new field owns focus and the IME can place keys out of order,
+    # so wait for focus and enter one key at a time.
+    tap(post_field())
+    wait_for("focused post body", lambda node: node.get("class") == "android.widget.EditText"
+             and "Search" not in node.get("text", "") and node.get("focused") == "true")
+    for n in range(1, len(digits) + 1):
+        shell("input", "text", digits[n - 1])
+        wait_for("typed " + digits[:n], lambda node: node.get("class") == "android.widget.EditText"
+                 and "Search" not in node.get("text", "")
+                 and re.sub(r"\D", "", node.get("text", "")) == digits[:n])
+    post_field(digits)
+
+
 if __name__ == "__main__":
     launch()
     open_product()
@@ -102,16 +117,12 @@ if __name__ == "__main__":
     shell("input", "keyevent", "KEYCODE_BACK")
     button("Sync +10")
     tap(button("New post"))
-    tap(post_field())
-    shell("input", "text", "123")
-    post_field("123")
+    type_post("123")
     restart_in_background()
     post_field("123")
     hide_keyboard()
     tap(button("Send & new"))
-    tap(post_field())
-    shell("input", "text", "456")
-    post_field("456")
+    type_post("456")
     hide_keyboard()
     tap(button("Discard"))
     button("Sync +10")

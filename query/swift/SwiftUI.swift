@@ -44,6 +44,8 @@ public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable
     @State private var interacting = false
     @State private var idle = true
     @State private var visibleIDs: [ID] = []
+    // Row heights depend on the width (rotation, Split View, Stage Manager).
+    @State private var width = 0
 
     public init(_ model: QueryModel<Key, PageSlice<Row, Failure>>,
                 id: KeyPath<Row, ID>, @ViewBuilder content: @escaping (Row) -> Content) {
@@ -90,7 +92,7 @@ public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable
         reportRange(revision, first..<(last + 1))
     }
 
-    private var layout: String { String(describing: typeSize) }
+    private var layout: String { "\(typeSize)/\(width)" }
 
     private func savePosition(_ page: ListPage<Row>) {
         guard let checkpoint, tracking.userMoved, pending == nil,
@@ -151,6 +153,7 @@ public struct InfiniteQueryList<Key: Equatable, Row: Sendable, Failure: Sendable
             .scrollTargetLayout()
         }
         .scrollPosition($position, anchor: .top)
+        .onGeometryChange(for: Int.self) { Int($0.size.width.rounded()) } action: { width = $0 }
         .onScrollPhaseChange { _, phase in
             idle = phase == .idle
             interacting = phase != .idle && phase != .animating

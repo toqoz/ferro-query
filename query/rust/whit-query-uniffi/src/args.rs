@@ -19,6 +19,7 @@ pub struct Args {
     pub margin: usize,
     pub paging_options: bool,
     pub position: Option<u32>,
+    pub position_name: Option<syn::LitStr>,
 }
 
 impl Parse for Args {
@@ -37,6 +38,7 @@ impl Parse for Args {
             margin: 15,
             paging_options: false,
             position: None,
+            position_name: None,
         };
         let mut keys = std::collections::HashSet::new();
         while !input.is_empty() {
@@ -51,7 +53,7 @@ impl Parse for Args {
             input.parse::<Token![=]>()?;
             args.paging_options |= matches!(
                 key.to_string().as_str(),
-                "limit" | "margin" | "forward" | "cursor" | "position"
+                "limit" | "margin" | "forward" | "cursor" | "position" | "position_name"
             );
             match key.to_string().as_str() {
                 "keep_previous" => args.keep_previous = Some(input.parse::<syn::LitBool>()?.value),
@@ -70,11 +72,26 @@ impl Parse for Args {
                         .collect();
                 }
                 "position" => args.position = Some(input.parse::<syn::LitInt>()?.base10_parse()?),
+                "position_name" => args.position_name = Some(input.parse()?),
                 "cursor" => args.cursor = Some(input.parse()?),
                 "forward" => args.forward = Some(input.parse::<syn::LitInt>()?.base10_parse()?),
                 "limit" => args.limit = input.parse::<syn::LitInt>()?.base10_parse()?,
                 "margin" => args.margin = input.parse::<syn::LitInt>()?.base10_parse()?,
                 _ => return Err(syn::Error::new(key.span(), "unsupported query option")),
+            }
+        }
+        if let Some(name) = &args.position_name {
+            if args.position.is_none() {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "position_name requires position",
+                ));
+            }
+            if name.value().is_empty() {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "position_name must not be empty",
+                ));
             }
         }
         if args.item.is_some() && args.reads.len() != 1 {

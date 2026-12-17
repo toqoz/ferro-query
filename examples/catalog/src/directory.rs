@@ -16,7 +16,7 @@ fn key(row: &ProductRow) -> u32 {
     row.id
 }
 
-#[whit_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, position = 1, limit = 250, margin = 15)]
+#[whit_query_uniffi::infinite_query(Directory, keep_previous = true, debounce_ms = 80, reads = [Products], cursor = key, position = 1, position_name = "catalog.directory", limit = 250, margin = 15)]
 fn directory(req: Request<String, u32>) -> Result<Window<ProductRow>, WriteFailure> {
     Ok(Inventory::demo().read(req))
 }
@@ -50,4 +50,21 @@ pub fn prepend(products: &Inventory, count: u32) -> Result<(), WriteFailure> {
     data.rows
         .splice(..0, (start..end).map(|id| (id, format!("New {id}"))));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_position_name_replaces_the_module_path() {
+        let store = DirectoryStore::new(0);
+        let observer = store.observe(String::new());
+        assert!(store.run_one());
+        let revision = observer.snapshot(None).unwrap().revision.unwrap();
+        let token = observer.position_at(revision, 3).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&token).unwrap();
+        assert_eq!(saved[1], "catalog.directory");
+        assert!(store.position_anchor(String::new(), token).is_some());
+    }
 }

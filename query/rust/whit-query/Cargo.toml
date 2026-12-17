@@ -9,6 +9,13 @@ repository = "https://github.com/toqoz/whit"
 license.workspace = true
 publish = false
 
+[features]
+# Persisted list positions (`position = N` in `infinite_query`).
+position = ["dep:serde_json"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+
 [[bench]]
 name = "window"
 harness = false

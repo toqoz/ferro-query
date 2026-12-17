@@ -71,13 +71,25 @@ schema version in the Rust attribute:
 #[whit_query_uniffi::infinite_query(Directory, cursor = row_key, position = 1)]
 ```
 
-Add `serde_json = "1"` to the application crate. The filter must have a
+Enable the `position` feature of `whit-query` in the application crate
+(`whit-query = { version = "…", features = ["position"] }`); the generated
+code uses its bundled `serde_json`, so the application does not need its
+own dependency. The filter must have a
 lossless Serde representation and the ordered cursor must implement
 Serde Serialize and Deserialize (derive these for custom record/enum
 types). Include all filter and sort conditions in the filter type.
 Rust serializes the leading row cursor and a structural filter identity
 with the query name and version. Increase the version when cursor or
-ordering semantics change. Incompatible, malformed or mismatched
+ordering semantics change. By default the query name is the Rust path
+(`module_path!()` and the query type), so moving the query to another
+module discards saved positions and the list opens at its initial anchor.
+Give a stable name to keep positions across such refactors:
+
+```rust
+#[whit_query_uniffi::infinite_query(Directory, cursor = row_key, position = 1,
+    position_name = "catalog.directory")]
+```
+ Incompatible, malformed or mismatched
 positions are ignored; the ordinary initial anchor is used instead.
 There is no requirement for Serde on queries that do not opt in, and
 continuation-only forward pagination does not support this feature.
@@ -126,7 +138,8 @@ produce a checkpoint. Automatic anchor corrections do not themselves
 save a new position. An interrupted scroll or unavailable current window
 can leave the last saved position intact. Compose tracks drag/fling
 interactions, not arbitrary programmatic scrolling. If the saved anchor
-is deleted or the text-size/density layout changed, start at the resolved
+is deleted or the layout changed (text size and density; on SwiftUI
+also the list width, e.g. rotation or Split View), start at the resolved
 row without applying its old offset. Native layout can further clamp
 the requested offset.
 

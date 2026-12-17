@@ -12,9 +12,11 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-whit-query = { path = "../../query/rust/whit-query" }
+whit-query = { path = "../../query/rust/whit-query", features = ["position"] }
 whit-query-uniffi = { path = "../../query/rust/whit-query-uniffi" }
 uniffi = "0.33"
+
+[dev-dependencies]
 serde_json = "1"
 
 [features]

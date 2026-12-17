@@ -43,6 +43,8 @@ mod tests {
         assert!(store.run_one());
         let revision = observer.snapshot(None).unwrap().revision.unwrap();
         let token = observer.position_at(revision, 20).unwrap();
+        // Without position_name, the query name follows the Rust path.
+        assert!(token.contains("whit_catalog::feed::Feed"), "{token}");
         let reopened = FeedStore::new(0);
         assert_eq!(reopened.position_anchor(10_000, token.clone()), Some(20));
         assert_eq!(reopened.position_anchor(9_999, token.clone()), None);

@@ -52,14 +52,19 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     };
     // Opt-in serde format: no persistence requirements for existing query types.
     let (position_store, position_handle) = if let Some(version) = args.position {
-        let schema = quote!(concat!(module_path!(), "::", stringify!(#name)));
+        // An explicit name keeps saved positions valid when the query moves
+        // between modules; the default follows the Rust path.
+        let schema = match &args.position_name {
+            Some(explicit) => quote!(#explicit),
+            None => quote!(concat!(module_path!(), "::", stringify!(#name))),
+        };
         (
             quote! {
                 pub fn position_anchor(&self, filter: #filter, token: String) -> Option<#key> {
-                    let (version, query, saved_filter, cursor): (u32, String, ::serde_json::Value, #key) =
-                        ::serde_json::from_str(&token).ok()?;
+                    let (version, query, saved_filter, cursor): (u32, String, ::whit_query::__private::serde_json::Value, #key) =
+                        ::whit_query::__private::serde_json::from_str(&token).ok()?;
                     if version != #version || query != #schema
-                        || saved_filter != ::serde_json::to_value(&filter).ok()? {
+                        || saved_filter != ::whit_query::__private::serde_json::to_value(&filter).ok()? {
                         return None;
                     }
                     Some(cursor)
@@ -69,8 +74,8 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 pub fn position_at(&self, revision: u64, index: u32) -> Option<String> {
                     let (filter, cursor) = self.inner.lock().unwrap()
                         .position_at(self.id, revision, index as usize, ::std::time::Instant::now())?;
-                    let filter = ::serde_json::to_value(&filter).ok()?;
-                    ::serde_json::to_string(&(#version as u32, #schema, filter, cursor)).ok()
+                    let filter = ::whit_query::__private::serde_json::to_value(&filter).ok()?;
+                    ::whit_query::__private::serde_json::to_string(&(#version as u32, #schema, filter, cursor)).ok()
                 }
             },
         )
