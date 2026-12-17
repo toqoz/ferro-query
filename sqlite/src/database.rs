@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -72,8 +72,13 @@ impl Drop for Progress<'_> {
 }
 
 struct Pool {
-    idle: Mutex<Vec<Worker>>,
+    idle: Mutex<Idle>,
     ready: Condvar,
+}
+struct Idle {
+    workers: Vec<Worker>,
+    leased: usize,
+    closed: bool,
 }
 struct Lease<'a> {
     pool: &'a Pool,
@@ -81,22 +86,31 @@ struct Lease<'a> {
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        self.pool
-            .idle
-            .lock()
-            .unwrap()
-            .push(self.worker.take().unwrap());
-        self.pool.ready.notify_one();
+        let worker = self.worker.take().unwrap();
+        let mut idle = self.pool.idle.lock().unwrap();
+        idle.leased -= 1;
+        if idle.closed {
+            // `Database::close` waits until every leased reader is closed.
+            drop(worker);
+            self.pool.ready.notify_all();
+        } else {
+            idle.workers.push(worker);
+            self.pool.ready.notify_one();
+        }
     }
 }
 impl Pool {
     fn take(&self, stop: Option<&Cancellation>) -> Result<Lease<'_>> {
         let mut idle = self.idle.lock().unwrap();
         loop {
+            if idle.closed {
+                return Err(Error::Closed);
+            }
             if stop.is_some_and(Cancellation::cancelled) {
                 return Err(Error::Cancelled);
             }
-            if let Some(worker) = idle.pop() {
+            if let Some(worker) = idle.workers.pop() {
+                idle.leased += 1;
                 return Ok(Lease {
                     pool: self,
                     worker: Some(worker),
@@ -112,6 +126,55 @@ impl Pool {
             };
         }
     }
+
+    /// Reject new leases, close idle readers and wait for leased ones.
+    fn close(&self) {
+        let mut idle = self.idle.lock().unwrap();
+        idle.closed = true;
+        idle.workers.clear();
+        self.ready.notify_all();
+        while idle.leased > 0 {
+            idle = self.ready.wait(idle).unwrap();
+        }
+    }
+}
+
+/// Canonical paths of the files open in this process.
+static OPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Removes its path from [`OPEN`] when dropped.
+struct Registration(PathBuf);
+impl Registration {
+    fn acquire(path: &Path) -> Result<Self> {
+        let key = canonical(path);
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if open.contains(&key) {
+            return Err(Error::AlreadyOpen(key));
+        }
+        open.push(key.clone());
+        Ok(Self(key))
+    }
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|p| p != &self.0);
+    }
+}
+
+/// Resolve symlinks and relative components so two spellings of one file
+/// compare equal. The file itself may not exist yet.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return path;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+            .map(|dir| dir.join(name))
+            .unwrap_or(absolute),
+        _ => absolute,
+    }
 }
 
 thread_local! { static ACTIVE:RefCell<HashSet<u64>>=RefCell::default(); }
@@ -124,14 +187,18 @@ impl Drop for Active {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 type Handler = Box<dyn Fn(&Access) + Send + Sync>;
-/// One file per instance. Commit handlers run after releasing the writer.
+/// One instance per file in a process. Opening a file that is already open
+/// returns [`Error::AlreadyOpen`] until [`Database::close`] or drop.
+/// Commit handlers run after releasing the writer.
 pub struct Database {
     id: u64,
-    writer: Mutex<Worker>,
+    writer: Mutex<Option<Worker>>,
     pool: Pool,
     config: Config,
     metrics: Mutex<Metrics>,
     handlers: Vec<Handler>,
+    // Dropped last, after every connection above has closed.
+    registration: Mutex<Option<Registration>>,
 }
 
 /// Identifies the connection passed to the setup hook in [`Database::open_with`].
@@ -279,6 +346,8 @@ impl Database {
                 "expected a file, nonzero readers and cache, and a valid timeout",
             ));
         }
+        // Held from before the first connection opens. Errors below release it.
+        let registration = Registration::acquire(path)?;
         let mut writer = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -310,14 +379,19 @@ impl Database {
         }
         Ok(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            writer: Mutex::new(Worker::new(writer, config.statement_capacity)?),
+            writer: Mutex::new(Some(Worker::new(writer, config.statement_capacity)?)),
             config,
             metrics: Mutex::default(),
             handlers: Vec::new(),
             pool: Pool {
-                idle: Mutex::new(readers),
+                idle: Mutex::new(Idle {
+                    workers: readers,
+                    leased: 0,
+                    closed: false,
+                }),
                 ready: Condvar::new(),
             },
+            registration: Mutex::new(Some(registration)),
         })
     }
 
@@ -398,7 +472,8 @@ impl Database {
     pub fn write<T>(&self, f: impl FnOnce(&mut Session<'_>) -> Result<T>) -> Result<T> {
         let (value, access) = {
             let _active = self.enter()?;
-            let worker = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let worker = guard.as_ref().ok_or(Error::Closed)?;
             let tx = Transaction::new_unchecked(&worker.conn, TransactionBehavior::Immediate)?;
             let mut session = worker.session();
             let before = worker.conn.total_changes();
@@ -422,7 +497,8 @@ impl Database {
 
     pub fn checkpoint(&self) -> Result<Checkpoint> {
         let _active = self.enter()?;
-        let worker = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = guard.as_ref().ok_or(Error::Closed)?;
         Ok(worker
             .conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
@@ -432,5 +508,25 @@ impl Database {
                     written_frames: r.get(2)?,
                 })
             })?)
+    }
+
+    /// Close every connection and allow the file to be opened again in this
+    /// process. Waits for reads and the write already in progress on other
+    /// threads. Later calls return [`Error::Closed`]. Closing twice is a no-op.
+    /// Dropping the database has the same effect, but bindings with garbage
+    /// collected handles should close explicitly before reopening.
+    pub fn close(&self) -> Result<()> {
+        let _active = self.enter()?;
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.take().is_none() {
+            return Ok(());
+        }
+        drop(writer);
+        self.pool.close();
+        self.registration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Ok(())
     }
 }
