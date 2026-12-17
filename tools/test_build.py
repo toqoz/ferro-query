@@ -86,6 +86,10 @@ pub fn another() {}
         build(directory, platform, *extra, failure="UniFFI interfaces differ")
     else:
         build(directory, platform, "--query", failure="expected one Whit component")
+    # With one slice and no Query, the native generator validates the library.
+    source.write_text("pub fn count() -> u32 { 42 }\n")
+    single = ["--abi", "arm64-v8a"] if platform == "android" else []
+    build(directory, platform, "--no-query", *single, failure="Check for stripped symbols or use --no-bindings")
     assert snapshot == {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
 
 

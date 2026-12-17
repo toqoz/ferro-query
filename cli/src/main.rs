@@ -154,9 +154,8 @@ fn build(mut args: Build) -> Result<()> {
         libraries.push(path);
     }
     if !args.no_bindings {
-        bindings::validate(&libraries)?;
         let query = (config.query || args.query) && !args.no_query;
-        bindings::generate(&project, args.platform, &libraries[0], output.dir(), query)?;
+        bindings::generate(&project, args.platform, &libraries, output.dir(), query)?;
     }
     platform::package(&args, &slices, &libraries, output.dir(), root)?;
     output.publish()?;

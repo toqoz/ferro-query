@@ -897,6 +897,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uniffi_bindgen",
+ "uniffi_meta",
  "whit-query-bindgen",
 ]
 
