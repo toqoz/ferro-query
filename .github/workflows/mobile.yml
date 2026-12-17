@@ -57,7 +57,10 @@ jobs:
           for abi in arm64-v8a x86_64; do
             test -f "$generated/release/jniLibs/$abi/libwhit_catalog.so"
           done
-          apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
+          # Studio builds can place the APK in intermediates. This is the only app build so far.
+          apk=$(find build -type f -name '*.apk' -print -quit)
+          test -n "$apk"
+          echo "Studio APK: $apk"
           unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libwhit_catalog.so'
           gradle -Pandroid.injected.build.abi=arm64-v8a,armeabi-v7a :core:buildWhitDebug
           test -f "$generated/debug/jniLibs/arm64-v8a/libwhit_catalog.so"
