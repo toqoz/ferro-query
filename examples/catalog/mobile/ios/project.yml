@@ -7,7 +7,7 @@ targets:
     sources:
       - CatalogApp.swift
       - ../../swift/ManualDirectory.swift
-      - ../../../../adapters/swift
+      - ../../../../query/swift
       # Real compile inputs even on the first build, before the files exist.
       - path: $(DERIVED_FILE_DIR)/whit/swift/WhitModels.swift
         type: file

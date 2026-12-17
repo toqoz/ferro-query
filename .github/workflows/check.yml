@@ -43,11 +43,18 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          steps=crates/whit-sqlite/examples/upgrade/migrations
+          steps=sqlite/examples/upgrade/migrations
           if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
             previous=$(git ls-tree "$BASE" -- "$steps/mod.rs")
             if [[ -n "$previous" ]]; then
               python3 tools/migrations.py "$steps" --base "$BASE"
+            else
+              # The layout change must preserve the previous index byte for byte.
+              # check.sh also verifies the corresponding migration file hashes.
+              old_steps=crates/whit-sqlite/examples/upgrade/migrations
+              if [[ -n "$(git ls-tree "$BASE" -- "$old_steps/mod.rs")" ]]; then
+                git show "$BASE:$old_steps/mod.rs" | cmp - "$steps/mod.rs"
+              fi
             fi
           fi
       - run: bash check.sh
@@ -65,16 +72,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.14.3"
-      - run: gradle -p adapters build generatePomFileForJvmPublication
+      - run: gradle -p query/kotlin build generatePomFileForJvmPublication
       - run: gradle -p restore/kotlin check jar
       - name: Verify adapter licenses
         run: |
-          for jar in adapters/build/libs/*.jar restore/kotlin/build/libs/*.jar; do
+          for jar in query/kotlin/build/libs/*.jar restore/kotlin/build/libs/*.jar; do
             for license in LICENSE-MIT LICENSE-APACHE; do
               unzip -p "$jar" "META-INF/$license" | cmp - "$license"
             done
           done
-          pom=adapters/build/publications/jvm/pom-default.xml
+          pom=query/kotlin/build/publications/jvm/pom-default.xml
           grep -F '<name>MIT</name>' "$pom"
           grep -F '<name>Apache-2.0</name>' "$pom"
   swift:

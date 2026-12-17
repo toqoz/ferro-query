@@ -2,9 +2,9 @@ target/
 
 /.build/
 /.swiftpm/
-/adapters/.gradle/
-/adapters/.kotlin/
-/adapters/build/
+/query/kotlin/.gradle/
+/query/kotlin/.kotlin/
+/query/kotlin/build/
 /examples/catalog/mobile/generated/
 /examples/catalog/mobile/ios/*.xcodeproj/
 /examples/catalog/mobile/android/.gradle/

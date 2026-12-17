@@ -21,7 +21,7 @@ if [[ "${1:-both}" != kotlin ]]; then
     if [[ "${WHIT_OBSERVATION:-}" == 1 ]]; then
         swift_flags+=(-D WHIT_OBSERVATION)
     fi
-    swiftc "${swift_flags[@]}" "$gen/bindings/swift/whit_catalog.swift" "$gen/bindings/swift/WhitModels.swift" swift/*.swift ../../adapters/swift/*.swift \
+    swiftc "${swift_flags[@]}" "$gen/bindings/swift/whit_catalog.swift" "$gen/bindings/swift/WhitModels.swift" swift/*.swift ../../query/swift/*.swift \
         -Xcc "-fmodule-map-file=$gen/bindings/swift/whit_catalogFFI.modulemap" \
         -L "$out" -lwhit_catalog -Xlinker -rpath -Xlinker "$out" -o "$gen/check"
     for ((i=0; i<runs; i++)); do "$gen/check"; done
@@ -32,9 +32,9 @@ if [[ "${1:-both}" != swift ]]; then
     extra=(-jvm-target 17)
     if [[ -n "${COMPOSE_PLUGIN:-}" ]]; then
         : "${COMPOSE_CLASSPATH:?Set COMPOSE_CLASSPATH to the Compose JVM jars}"
-        extra+=("-Xplugin=$COMPOSE_PLUGIN" "$gen/bindings/kotlin/WhitCompose.kt" compose/*.kt ../../adapters/compose/*.kt)
+        extra+=("-Xplugin=$COMPOSE_PLUGIN" "$gen/bindings/kotlin/WhitCompose.kt" compose/*.kt ../../query/kotlin/src/main/compose/whit/query/*.kt)
     fi
-    kotlinc "${extra[@]}" "$gen/bindings/kotlin/uniffi/whit_catalog/whit_catalog.kt" "$gen/bindings/kotlin/WhitModels.kt" kotlin/*.kt ../../adapters/kotlin/*.kt \
+    kotlinc "${extra[@]}" "$gen/bindings/kotlin/uniffi/whit_catalog/whit_catalog.kt" "$gen/bindings/kotlin/WhitModels.kt" kotlin/*.kt ../../query/kotlin/src/main/kotlin/whit/query/*.kt \
         -classpath "$JNA_JAR:${COROUTINES_JAR:?Set COROUTINES_JAR to kotlinx-coroutines-core-jvm}:${COMPOSE_CLASSPATH:-}" -include-runtime -d "$gen/check.jar"
     for ((i=0; i<runs; i++)); do
         java -Djna.library.path="$out" -cp "$gen/check.jar:$JNA_JAR:$COROUTINES_JAR:${COMPOSE_CLASSPATH:-}" MainKt

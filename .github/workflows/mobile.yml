@@ -3,8 +3,10 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/whit-build/**'
-      - 'crates/whit-query-bindgen/**'
+      - 'cli/**'
+      - 'query/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'examples/catalog/mobile/**'
       - 'examples/catalog/src/**'
       - 'examples/catalog/Cargo.*'
@@ -13,8 +15,10 @@ on:
       - '.github/workflows/mobile.yml'
   pull_request:
     paths:
-      - 'crates/whit-build/**'
-      - 'crates/whit-query-bindgen/**'
+      - 'cli/**'
+      - 'query/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'examples/catalog/mobile/**'
       - 'examples/catalog/src/**'
       - 'examples/catalog/Cargo.*'

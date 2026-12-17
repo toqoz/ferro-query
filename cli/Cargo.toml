@@ -1,0 +1,24 @@
+[package]
+name = "whit-build"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+description = "Build Rust components and matching Swift and Kotlin bindings for native apps"
+repository = "https://github.com/toqoz/whit"
+publish = false
+
+[[bin]]
+name = "whit"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+camino = "1"
+cargo_metadata = "0.23"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+uniffi_bindgen = { version = "0.33", default-features = false }
+whit-query-bindgen = { path = "../query/rust/whit-query-bindgen", version = "0.1.0" }

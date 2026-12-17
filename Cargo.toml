@@ -1,11 +1,11 @@
 [workspace]
 members = [
-    "crates/whit-build",
-    "crates/whit-query",
-    "crates/whit-query-uniffi",
-    "crates/whit-query-bindgen",
-    "crates/whit-sqlite",
-    "crates/whit-query-sqlite",
+    "cli",
+    "query/rust/whit-query",
+    "query/rust/whit-query-uniffi",
+    "query/rust/whit-query-bindgen",
+    "sqlite",
+    "query/rust/whit-query-sqlite",
 ]
 resolver = "3"
 

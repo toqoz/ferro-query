@@ -1,0 +1,18 @@
+[package]
+name = "whit-query-sqlite"
+version = "0.1.0"
+description = "Connect SQLite transactions and table dependencies to Whit Query"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository = "https://github.com/toqoz/whit"
+
+[dependencies]
+whit-query = { version = "0.1.0", path = "../whit-query" }
+whit-sqlite = { version = "0.1.0", path = "../../../sqlite" }
+
+[dev-dependencies]
+tempfile = "3"
+whit-query-uniffi = { path = "../whit-query-uniffi" }
+uniffi = "0.33"
