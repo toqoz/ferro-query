@@ -106,6 +106,83 @@ struct HostTests {
         await held.close(.discard)
     }
 
+    @Test func pruningDoesNotContendWithRecentWindows() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let now = Date()
+        let firstWindow = UUID(), secondWindow = UUID(), expiredWindow = UUID()
+        let noMarkerWindow = UUID(), badMarkerWindow = UUID()
+        let visit = VisitID()
+        let first = try await Session.open(at: storage.file(for: firstWindow), initial: visit, managed: true)
+        first.scope(for: visit)["body", default: ""] = "first draft"
+        await first.close()
+        let checkpoint = try Data(contentsOf: storage.file(for: firstWindow))
+        try checkpoint.write(to: storage.file(for: noMarkerWindow))
+        try checkpoint.write(to: storage.file(for: badMarkerWindow))
+        try Data("bad date".utf8).write(to: storage.file(for: badMarkerWindow).appendingPathExtension("opened"))
+
+        let second = try await Session.open(at: storage.file(for: secondWindow), initial: VisitID(), managed: true)
+        let expired = try await Session.open(at: storage.file(for: expiredWindow), initial: VisitID(), managed: true)
+        try ManagedStorage.markOpened(storage.file(for: expiredWindow),
+                                      at: now.addingTimeInterval(-ManagedStorage.retention - 1))
+        await expired.close()
+
+        // Pruning must not even attempt to lease recent windows (including a
+        // currently owned one), since that could collide with a concurrent open.
+        var attempted = [URL]()
+        let skipped = try storage.prune(now: now) { file in
+            attempted.append(file)
+            return try FileLease.acquire(file)
+        }
+        #expect(attempted == [storage.file(for: expiredWindow)])
+        #expect(skipped.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: expiredWindow).path))
+        for window in [noMarkerWindow, badMarkerWindow] {
+            #expect(try Data(contentsOf: storage.file(for: window)) == checkpoint)
+            #expect(!FileManager.default.fileExists(atPath: storage.file(for: window).path + ".lock"))
+        }
+
+        let restored = try await Session.open(at: storage.file(for: firstWindow), initial: nil, managed: true)
+        #expect(restored.recovery == nil)
+        #expect(restored.navigation == visit)
+        #expect(restored.scope(for: visit)["body", default: ""] == "first draft")
+        await restored.close()
+        // Explicit owner deletion still attempts leases for recent windows.
+        #expect(try storage.removeSavedState() == [secondWindow])
+        await second.close(.discard)
+    }
+
+    @Test func pruningRechecksLastOpenAfterAcquiringLease() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let now = Date(), window = UUID(), visit = VisitID()
+        let target = storage.file(for: window)
+        let session = try await Session.open(at: target, initial: visit, managed: true)
+        session.scope(for: visit)["body", default: ""] = "keep this draft"
+        await session.close()
+        try ManagedStorage.markOpened(target, at: now.addingTimeInterval(-ManagedStorage.retention - 1))
+
+        // Another opener can renew the marker after candidate selection and
+        // release its lease before the pruner acquires it.
+        var attempts = 0
+        let skipped = try storage.prune(now: now) { file in
+            attempts += 1
+            do {
+                let opener = try FileLease.acquire(file)
+                defer { opener.release() }
+                try ManagedStorage.markOpened(file, at: now)
+            }
+            return try FileLease.acquire(file)
+        }
+        #expect(attempts == 1)
+        #expect(skipped.isEmpty)
+        let restored = try await Session.open(at: target, initial: nil, managed: true)
+        #expect(restored.recovery == nil)
+        #expect(restored.navigation == visit)
+        #expect(restored.scope(for: visit)["body", default: ""] == "keep this draft")
+        await restored.close(.discard)
+    }
+
     #if os(Linux)
     @Test func lockSurvivesAtomicReplacementAndIsVisibleToOtherProcesses() async throws {
         defer { try? FileManager.default.removeItem(at: directory) }
