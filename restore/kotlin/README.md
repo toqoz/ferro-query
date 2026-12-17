@@ -68,11 +68,15 @@ holder.SaveableStateProvider(selected.visitId) {
 
 Keep the holder above the changing content. Supply all live IDs, including
 hidden tabs, and use those exact strings as provider keys. Use an immutable
-list or observable Compose state. Blank, duplicate and undeclared visit IDs
-are rejected. Unlike [Swift](../swift), a new provider must already have a
-registered ID when entering composition. Keep IDs during a pending back
-gesture. Once a committed update drops an ID, the holder discards that
-visit's saved state. An outgoing visit can finish its animation. Persist the
+list or observable Compose state. Blank or duplicate live IDs and non-string or blank provider keys are rejected.
+Prefer rendering IDs already in navigation. As in [Swift](../swift), a
+provider rendered before registration keeps its fields in memory until a
+committed navigation change registers the visit. It is then promoted without
+remounting the editor. Compose logs a warning once per pending provider, since
+it cannot observe arbitrary changes to a saveable field. Keep IDs during a
+pending back gesture. Once a committed update drops an ID, the holder discards that
+visit's saved state. An outgoing visit can finish its animation but cannot
+resume saving even if its ID is re-added; use a fresh ID for a new presentation. Persist the
 tab list and selection using the host's navigation mechanism. While data is
 loading, keep the restored IDs until the app has enough information to
 validate them.
