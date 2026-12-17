@@ -29,8 +29,9 @@ Keep native navigation and choose which screen fields should survive
 recreation. [SwiftUI](restore/swift) saves the app's navigation and per-visit
 fields in a window checkpoint. [Compose](restore/kotlin) scopes Android
 saved state to a session and supports custom containers and Navigation 3.
-Neither library depends on Rust. Try the [iOS restoration sample](examples/restore/ios)
-or the [Android editor](examples/catalog/mobile#try-android-restoration).
+On both platforms a window restores after the system ends the app and starts
+over after the user closes it. Neither library depends on Rust. Try the
+[iOS restoration sample](examples/restore/ios) or the [Android editor](examples/catalog/mobile#try-android-restoration).
 
 ## Whit Query
 

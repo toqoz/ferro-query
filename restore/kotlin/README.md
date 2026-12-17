@@ -123,8 +123,10 @@ a type or duplicate-key error.
 
 The host's saved instance state handles configuration changes and
 system-initiated process death when the OS restores the task. Removing the
-task or force-stopping the app can drop the state. Store only small,
-non-sensitive fields and identifiers. Use durable storage for documents and
+task or force-stopping the app can drop the state. The
+[Swift host](../swift#window-lifetime) follows the same rule through the scene
+session: the system ending the app restores, the user closing it starts over.
+Store only small, non-sensitive fields and identifiers. Use durable storage for documents and
 anything that must survive task removal.
 
 From the repository root run `gradle -p restore/kotlin check jar` with Java 17

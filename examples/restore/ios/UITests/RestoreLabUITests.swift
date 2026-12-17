@@ -89,12 +89,32 @@ final class RestoreLabUITests: XCTestCase {
     }
 }
 
+extension RestoreLabUITests {
+    /// The window ID comes from the scene session, as in a shipping app. The
+    /// system keeps the session when it terminates a suspended app, so the
+    /// window restores. A user-closed session is discarded instead; UI tests
+    /// cannot close a scene in the app switcher, so that path is checked by
+    /// the Swift storage tests.
+    @MainActor
+    func testSceneSessionWindowRestoresAfterTerminationInBackground() {
+        let lab = Lab(sceneManaged: true)
+        lab.tap("open42")
+        let text = String(UUID().uuidString.prefix(6))
+        lab.edit(text)
+        XCUIDevice.shared.press(.home)
+        // Give UIKit time to archive the suspended scene's session.
+        sleep(3)
+        lab.relaunch()
+        lab.expect(text)
+    }
+}
+
 @MainActor
 private struct Lab {
     let app = XCUIApplication()
 
-    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false) {
-        app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString
+    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false, sceneManaged: Bool = false) {
+        if !sceneManaged { app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString }
         if holdDismissal { app.launchArguments.append("-holdDismissal") }
         if deferPostRegistration { app.launchArguments.append("-deferPostRegistration") }
         app.launch()
