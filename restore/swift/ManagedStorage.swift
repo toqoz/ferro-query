@@ -40,11 +40,11 @@ struct ManagedStorage: Sendable {
     }
 
     @discardableResult
-    func prune(now: Date = Date()) throws -> [UUID] {
-        try clean(expiredBefore: now.addingTimeInterval(-Self.retention))
+    func prune(now: Date = Date(), acquireLease: (URL) throws -> FileLease = FileLease.acquire) throws -> [UUID] {
+        try clean(expiredBefore: now.addingTimeInterval(-Self.retention), acquireLease: acquireLease)
     }
 
-    private func clean(expiredBefore cutoff: Date?) throws -> [UUID] {
+    private func clean(expiredBefore cutoff: Date?, acquireLease: (URL) throws -> FileLease = FileLease.acquire) throws -> [UUID] {
         let files: [URL]
         do {
             files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -59,15 +59,18 @@ struct ManagedStorage: Sendable {
         var busy = [UUID]()
         for window in windows.sorted(by: { $0.uuidString < $1.uuidString }) {
             let target = file(for: window)
+            // Filter before acquiring a lease: pruning must not contend with
+            // another window that is opening a nonexpired checkpoint.
+            if let cutoff, !Self.isExpired(target, before: cutoff) { continue }
             let lease: FileLease
-            do { lease = try FileLease.acquire(target) }
+            do { lease = try acquireLease(target) }
             catch is FileLease.InUse { busy.append(window); continue }
             defer { lease.release() }
             if let cutoff {
-                // No marker, unreadable marker or future format: preserve it.
-                guard let data = try? Data(contentsOf: Self.marker(target)),
-                      let opened = try? JSONDecoder().decode(Date.self, from: data),
-                      opened <= cutoff else { continue }
+                // An opener may have renewed the marker between the unlocked
+                // read and lease acquisition. Verify it again before deleting.
+                guard Self.isExpired(target, before: cutoff) else { continue }
+                // Preserve checkpoints in an unknown future format.
                 do {
                     let data = try Data(contentsOf: target)
                     guard let envelope = try? JSONDecoder().decode(Version.self, from: data),
@@ -86,6 +89,13 @@ struct ManagedStorage: Sendable {
             }
         }
         return busy
+    }
+
+    private static func isExpired(_ file: URL, before cutoff: Date) -> Bool {
+        // Missing or unreadable markers are not evidence of expiry.
+        guard let data = try? Data(contentsOf: marker(file)),
+              let opened = try? JSONDecoder().decode(Date.self, from: data) else { return false }
+        return opened <= cutoff
     }
 
     private struct Version: Decodable { let version: Int }
