@@ -168,6 +168,13 @@ impl ReactiveDb {
         self.db.checkpoint()
     }
 
+    /// Close the database so this process can open the file again, for
+    /// example after signing out. Call it explicitly from bindings whose
+    /// handles are released by a garbage collector. See [`Database::close`].
+    pub fn close(&self) -> Result<()> {
+        self.db.close()
+    }
+
     /// Call after an external writer has committed, including another process.
     pub fn refresh_all(&self) {
         let mut batch = Changes::default();
