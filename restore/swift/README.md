@@ -91,11 +91,42 @@ also shows duplicate pushes, sheets, a custom panel, a split view and tabs.
 - The scope modifier supplies storage to the view and its descendants.
   Choose one stable key per field. Use small `Codable & Sendable` value
   types and replace the value when it changes. Missing fields or fields
-  that no longer decode use the declared initial value.
+  that no longer decode use the declared initial value. Debug builds warn once
+  per key/type when a key is used with incompatible types or its stored value
+  cannot decode. Multiple views may deliberately read/write the same key and
+  type; that is shared state, not a duplicate-key error.
 - Validate destinations against authoritative data when it arrives. A
   pending query or a single page cannot establish that an item was deleted.
   [Catalog.swift](../../examples/restore/ios/Sources/RestoreLab/Catalog.swift)
   shows how to remove a missing parent and its descendants.
+
+## Custom navigation encoding
+
+The visit collector runs during the navigation's encoding. A custom
+`encode(to:)` must pass visit IDs through the supplied encoder, not encode them
+into an opaque string or byte blob with another encoder.
+
+```swift
+struct Route: Codable, Equatable, Sendable {
+    var visit: VisitID
+
+    init(visit: VisitID) { self.visit = visit }
+
+    init(from decoder: Decoder) throws {
+        visit = try decoder.singleValueContainer().decode(VisitID.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(visit) // Registers the visit.
+        // Do not encode visit with a separate JSONEncoder and store its bytes.
+    }
+}
+```
+
+Also avoid custom equality that ignores visit identities or other navigation
+changes; an equal assignment does not trigger a checkpoint. Standard
+`Codable` and `Equatable` synthesis is usually sufficient.
 
 ## Reusing a composer
 

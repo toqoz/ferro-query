@@ -32,6 +32,11 @@ enum Field: Codable, Sendable {
 @MainActor @Observable
 private final class Slot {
     var value: Field?
+    #if DEBUG
+    @ObservationIgnored var type: ObjectIdentifier?
+    @ObservationIgnored var typeName: String?
+    @ObservationIgnored var warned = Set<ObjectIdentifier>()
+    #endif
     init(_ value: Field? = nil) { self.value = value }
 }
 
@@ -41,11 +46,18 @@ public final class VisitScope: Observable {
     private var slots: [String: Slot]
     private var changed: (() -> Void)?
     private var onFirstPendingWrite: (() -> Void)?
+    #if DEBUG
+    private let diagnostic: (String) -> Void
+    #endif
     var snapshot: [String: Field] { slots.compactMapValues(\.value) }
 
-    init(_ saved: [String: Field] = [:], onFirstPendingWrite: (() -> Void)? = nil) {
+    init(_ saved: [String: Field] = [:], onFirstPendingWrite: (() -> Void)? = nil,
+         diagnostic: ((String) -> Void)? = nil) {
         slots = saved.mapValues { Slot($0) }
         self.onFirstPendingWrite = onFirstPendingWrite
+        #if DEBUG
+        self.diagnostic = diagnostic ?? { print("WhitRestore warning: " + $0) }
+        #endif
     }
 
     /// Register this same scope, even when the session cannot write to disk.
@@ -66,14 +78,46 @@ public final class VisitScope: Observable {
         return slot
     }
 
+    #if DEBUG
+    /// Same-key, same-type sharing is intentional. A conflicting type or a
+    /// failed decode is suspicious, but must not prevent a usable editor.
+    private func diagnose<Value>(key: String, slot: Slot, type: Value.Type, decodeFailed: Bool) {
+        let identity = ObjectIdentifier(type)
+        let name = String(reflecting: type)
+        if let first = slot.type, first != identity {
+            if slot.warned.insert(identity).inserted {
+                diagnostic("Field '\(key)' uses conflicting types (\(slot.typeName ?? "?") and \(name)).")
+            }
+        } else {
+            slot.type = identity
+            slot.typeName = name
+            if decodeFailed, slot.warned.insert(identity).inserted {
+                diagnostic("Field '\(key)' could not be decoded as \(name); using its initial value.")
+            }
+        }
+    }
+    #endif
+
     public subscript<Value: Codable & Sendable>(_ key: String, default fallback: Value) -> Value {
-        get { slot(key).value?.read(Value.self) ?? fallback }
+        get {
+            let slot = slot(key)
+            let stored = slot.value
+            let value = stored?.read(Value.self)
+            #if DEBUG
+            diagnose(key: key, slot: slot, type: Value.self, decodeFailed: stored != nil && value == nil)
+            #endif
+            return value ?? fallback
+        }
         set {
             if let warn = onFirstPendingWrite {
                 onFirstPendingWrite = nil
                 warn()
             }
-            slot(key).value = .edited(newValue)
+            let slot = slot(key)
+            #if DEBUG
+            diagnose(key: key, slot: slot, type: Value.self, decodeFailed: false)
+            #endif
+            slot.value = .edited(newValue)
             changed?()
         }
     }
