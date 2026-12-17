@@ -76,15 +76,19 @@ pub fn generate(
     out: &Utf8Path,
     query: bool,
 ) -> Result<()> {
-    let metadata = validate(libraries)?;
     let languages: &[Language] = match platform {
         Platform::Ios => &[Language::Swift],
         Platform::Android => &[Language::Kotlin],
         _ => &[Language::Swift, Language::Kotlin],
     };
     let files = if query {
+        let metadata = validate(libraries)?;
         whit_query_bindgen::render(metadata, project.settings.component.as_deref(), languages)?
     } else {
+        // UniFFI rejects empty metadata itself. Only compare across slices here.
+        if libraries.len() != 1 {
+            validate(libraries)?;
+        }
         Vec::new()
     };
     for &language in languages {
