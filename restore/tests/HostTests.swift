@@ -97,7 +97,8 @@ struct HostTests {
         await fresh.close()
         #expect(try storage.prune(now: now) == [busy])
         #expect(!FileManager.default.fileExists(atPath: storage.file(for: expired).path))
-        #expect(FileManager.default.fileExists(atPath: storage.file(for: expired).path + ".lock"))
+        // Nothing is left to protect, so the lock goes too.
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: expired).path + ".lock"))
         #expect(FileManager.default.fileExists(atPath: storage.file(for: unknown).path))
         #expect(FileManager.default.fileExists(atPath: storage.file(for: recent).path))
         #expect(try storage.removeSavedState() == [busy])
@@ -208,7 +209,7 @@ struct HostTests {
             #expect(!FileManager.default.fileExists(atPath: path))
             #expect(!FileManager.default.fileExists(atPath: path + ".opened"))
             #expect(!FileManager.default.fileExists(atPath: path + ".scene"))
-            #expect(FileManager.default.fileExists(atPath: path + ".lock"))
+            #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
         }
         #expect(!FileManager.default.fileExists(atPath: storage.file(for: closed).path + ".corrupt-1"))
         for window in [live, unbound, busy] {
@@ -261,6 +262,66 @@ struct HostTests {
         #expect(FileManager.default.fileExists(atPath: storage.file(for: recent).path + ".scene"))
         #expect(try storage.removeSavedState().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: storage.file(for: recent).path + ".scene"))
+    }
+
+    @Test func closedWindowsLeaveNoFilesSoCleanupDoesNotGrowWithHistory() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let visit = VisitID()
+        let live = UUID()
+        let held = try await Session.open(at: storage.file(for: live), initial: visit, managed: true)
+        try ManagedStorage.bind(storage.file(for: live), toScene: "live")
+        for index in 0..<40 {
+            let window = UUID()
+            let session = try await Session.open(at: storage.file(for: window), initial: visit, managed: true)
+            session.scope(for: visit)["body", default: ""] = "draft \(index)"
+            try ManagedStorage.bind(storage.file(for: window), toScene: "closed \(index)")
+            await session.close()
+            try storage.discardClosedScenes(open: ["live"])
+        }
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(Set(remaining.map { String($0.prefix(36)) }) == [live.uuidString])
+
+        // Later launches lease nothing and read only the live window's files.
+        var attempted = [URL]()
+        let lease: (URL) throws -> FileLease = { attempted.append($0); return try FileLease.acquire($0) }
+        #expect(try storage.discardClosedScenes(open: ["live"], acquireLease: lease).isEmpty)
+        #expect(try storage.prune(acquireLease: lease).isEmpty)
+        #expect(attempted.isEmpty)
+        await held.close(.discard)
+    }
+
+    @Test func pruningRemovesLocksLeftByEarlierVersionsOnly() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = ManagedStorage(directory: directory)
+        let orphan = UUID(), live = UUID(), unopened = UUID()
+        // Earlier versions kept the lock after deleting a window.
+        FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".lock", contents: nil)
+        FileManager.default.createFile(atPath: storage.file(for: orphan).path + ".corrupt-1", contents: nil)
+        let held = try await Session.open(at: storage.file(for: live), initial: VisitID(), managed: true)
+        // A checkpoint without a marker is still restorable.
+        let session = try await Session.open(at: storage.file(for: unopened), initial: VisitID(), managed: false)
+        session.scope(for: VisitID())["body", default: ""] = "x"
+        await session.close()
+
+        #expect(try storage.prune().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: orphan).path + ".lock"))
+        #expect(!FileManager.default.fileExists(atPath: storage.file(for: orphan).path + ".corrupt-1"))
+        #expect(FileManager.default.fileExists(atPath: storage.file(for: live).path + ".lock"))
+        #expect(FileManager.default.fileExists(atPath: storage.file(for: unopened).path + ".lock"))
+        await held.close(.discard)
+    }
+
+    @Test func aRemovedLockCanBeAcquiredAgain() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try FileLease.acquire(file)
+        #expect(throws: FileLease.InUse.self) { try FileLease.acquire(file) }
+        first.releaseRemovingLock()
+        #expect(!FileManager.default.fileExists(atPath: file.path + ".lock"))
+        let second = try FileLease.acquire(file)
+        #expect(FileManager.default.fileExists(atPath: file.path + ".lock"))
+        #expect(throws: FileLease.InUse.self) { try FileLease.acquire(file) }
+        second.release()
     }
 
     #if os(Linux)

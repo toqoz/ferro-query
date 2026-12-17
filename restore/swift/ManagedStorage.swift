@@ -55,13 +55,20 @@ struct ManagedStorage: Sendable {
     /// A report of deliberately skipped windows; callers can retry after their
     /// owners have closed. Other errors are thrown, never silently overwritten.
     func removeSavedState() throws -> [UUID] {
-        try clean(acquireLease: FileLease.acquire, candidate: { _ in true }, confirm: { _ in true })
+        let entries = try self.entries()
+        return try clean(entries, windows: Array(entries.keys), acquireLease: FileLease.acquire,
+                         candidate: { _ in true }, confirm: { _ in true })
     }
 
+    /// Remove checkpoints last opened before the retention period, and locks
+    /// left without a checkpoint by earlier versions. Each step reads only
+    /// the files of windows that still have something to clean up.
     @discardableResult
     func prune(now: Date = Date(), acquireLease: (URL) throws -> FileLease = FileLease.acquire) throws -> [UUID] {
         let cutoff = now.addingTimeInterval(-Self.retention)
-        return try clean(
+        let entries = try self.entries()
+        let expired = try clean(
+            entries, windows: entries.filter { $0.value.contains(".json.opened") }.map(\.key),
             acquireLease: acquireLease,
             // Filter before acquiring a lease: pruning must not contend with
             // another window that is opening a nonexpired checkpoint.
@@ -80,6 +87,15 @@ struct ManagedStorage: Sendable {
                 } catch { return false }
                 return true
             })
+        // Every open writes a marker under the lease, so a lock without a
+        // checkpoint, marker or binding belongs to no window that can restore.
+        let orphans = entries.filter { $0.value.isDisjoint(with: Self.owned) }.map(\.key)
+        let stale = try clean(entries, windows: orphans, acquireLease: acquireLease, candidate: { _ in true },
+                              confirm: { target in
+                                  ![target, Self.marker(target), Self.sceneBinding(target)]
+                                      .contains { FileManager.default.fileExists(atPath: $0.path) }
+                              })
+        return expired + stale
     }
 
     /// Remove windows whose scene session the system has discarded, for example
@@ -93,23 +109,48 @@ struct ManagedStorage: Sendable {
             guard let scene = Self.boundScene(target) else { return false }
             return !open.contains(scene)
         }
+        let entries = try self.entries()
         // Recheck after leasing: an opener may have rebound the window.
-        return try clean(acquireLease: acquireLease, candidate: closed, confirm: closed)
+        return try clean(entries, windows: entries.filter { $0.value.contains(".json.scene") }.map(\.key),
+                         acquireLease: acquireLease, candidate: closed, confirm: closed)
     }
 
-    private func clean(acquireLease: (URL) throws -> FileLease,
-                       candidate: (URL) -> Bool, confirm: (URL) -> Bool) throws -> [UUID] {
-        let files: [URL]
+    /// Run the host's cleanup off the main actor. Returns the first error;
+    /// cleanup never prevents opening a window.
+    static func maintain(_ storage: ManagedStorage, openScenes: Set<String>?) async -> (any Error)? {
+        await Task.detached {
+            var failure: (any Error)?
+            do { try storage.prune() } catch { failure = error }
+            if let openScenes {
+                do { try storage.discardClosedScenes(open: openScenes) } catch { failure = failure ?? error }
+            }
+            return failure
+        }.value
+    }
+
+    /// Files that keep a window restorable. Its lock and backups do not.
+    private static let owned: Set<String> = [".json", ".json.opened", ".json.scene"]
+
+    /// Each window's files, keyed by the suffix after its UUID, in one listing.
+    private func entries() throws -> [UUID: Set<String>] {
+        let names: [String]
         do {
-            files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         } catch CocoaError.fileReadNoSuchFile {
-            return []
+            return [:]
         }
-        let windows = Set(files.compactMap { url -> UUID? in
-            let name = url.lastPathComponent
-            guard name.count >= 41, String(name.dropFirst(36).prefix(5)) == ".json" else { return nil }
-            return UUID(uuidString: String(name.prefix(36)))
-        })
+        var entries = [UUID: Set<String>]()
+        for name in names where name.count >= 41 {
+            let suffix = String(name.dropFirst(36))
+            guard suffix.hasPrefix(".json"), let window = UUID(uuidString: String(name.prefix(36))) else { continue }
+            entries[window, default: []].insert(suffix)
+        }
+        return entries
+    }
+
+    private func clean(_ entries: [UUID: Set<String>], windows: [UUID],
+                       acquireLease: (URL) throws -> FileLease,
+                       candidate: (URL) -> Bool, confirm: (URL) -> Bool) throws -> [UUID] {
         var busy = [UUID]()
         for window in windows.sorted(by: { $0.uuidString < $1.uuidString }) {
             let target = file(for: window)
@@ -117,18 +158,24 @@ struct ManagedStorage: Sendable {
             let lease: FileLease
             do { lease = try acquireLease(target) }
             catch is FileLease.InUse { busy.append(window); continue }
-            defer { lease.release() }
-            guard confirm(target) else { continue }
-            try Self.removeIfPresent(target)
-            try Self.removeIfPresent(Self.marker(target))
-            // Backups belong to this window. Never remove the lock file or directory.
-            let prefix = target.lastPathComponent + ".corrupt-"
-            let siblings = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            for item in siblings where item.lastPathComponent.hasPrefix(prefix) {
-                try Self.removeIfPresent(item)
+            guard confirm(target) else { lease.release(); continue }
+            do {
+                try Self.removeIfPresent(target)
+                try Self.removeIfPresent(Self.marker(target))
+                // Backups belong to this window.
+                for suffix in entries[window, default: []] where suffix.hasPrefix(".json.corrupt-") {
+                    try Self.removeIfPresent(directory.appendingPathComponent(window.uuidString + suffix))
+                }
+                // Remove the binding after the files it protects, so an
+                // interrupted cleanup is retried.
+                try Self.removeIfPresent(Self.sceneBinding(target))
+            } catch {
+                lease.release()
+                throw error
             }
-            // Remove the binding last, so an interrupted cleanup is retried.
-            try Self.removeIfPresent(Self.sceneBinding(target))
+            // Nothing is left to protect. Removing the lock keeps the directory,
+            // and the work on every open, proportional to restorable windows.
+            lease.releaseRemovingLock()
         }
         return busy
     }

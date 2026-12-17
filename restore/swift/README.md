@@ -154,27 +154,34 @@ See [the sample](../../examples/restore/ios/Sources/RestoreLab/RestoreLab.swift)
 
 ## Window lifetime
 
-The managed host follows the system's scene session, so a window comes back
+The managed host follows the system's scene session, so a window can come back
 when the system ended it and starts over when the user did.
 
 | What happened | Scene session | Next launch |
 | --- | --- | --- |
-| The system terminated the suspended app, for example under memory pressure (stopping it from Xcode behaves the same) | Kept | Restores the window |
+| The system terminated the suspended app, for example under memory pressure (stopping it from Xcode behaves the same) | Kept | Restores the window if the system had saved its scene storage |
 | The user swiped the app or window away in the app switcher | Discarded | Starts with `initial`; the host deletes the old checkpoint |
 | On macOS, the user closed the window | Discarded | Starts with `initial`; the old checkpoint expires after 90 days |
 
 iOS gives a suspended app no callback when the user closes it, so the host
 does not try to detect the gesture. It keeps the window ID in scene storage
 and records the scene session's persistent identifier next to the checkpoint.
+The system decides when scene storage is saved and does not guarantee it,
+usually doing so when the scene moves to the background. A window ended
+before that starts over, so treat restoration as best effort.
 When a window opens, the host deletes that owner's checkpoints whose session
-is no longer in `UIApplication.openSessions`. A checkpoint can therefore outlive its window
-until the app next opens a window, but it is never restored. iPadOS can keep
+is no longer in `UIApplication.openSessions`, together with their lock files.
+A checkpoint can therefore outlive its window until the app next opens a
+window, but it is never restored. Closed windows leave no files behind, so the
+work on each open depends on the windows that can still be restored, not on
+how many the user has closed. iPadOS can keep
 a recently closed window's session so the user can reopen it from the app
 switcher; its checkpoint stays until the system discards that session.
 
-Checkpoints written before this binding existed, explicit `windowID:` values
-and files opened with `Restoration.open(at:)` are not bound to a scene. The
-app decides their lifetime; otherwise they expire after 90 days. Restoration
+Checkpoints written before this binding existed and those for an explicit
+`windowID:` are not bound to a scene; they expire 90 days after the last open.
+Files opened with `Restoration.open(at:)` are neither bound nor expired; the
+app decides their lifetime. Restoration
 fields go away with the window, so keep anything the user expects to survive
 closing the app, such as a draft they would miss, in the app's own storage.
 
@@ -193,11 +200,14 @@ the next one; the default keeps the last checkpoint for a later sign-in. Set
 Managed checkpoints are eligible for cleanup 90 days after the last open, not
 the last edit. A checkpoint bound to a discarded scene session is removed the
 next time a window of the same owner opens. The host checks both on open,
-skipping live locks and expiry of unrecognized formats; inspect `maintenanceError` for cleanup errors.
+off the main actor, skipping live locks and expiry of unrecognized formats;
+inspect `maintenanceError` for cleanup errors.
 `try Restoration<Routes>.removeSavedState(owner: accountID)` explicitly deletes
 that owner's managed checkpoints and quarantine files, returning IDs skipped
-because another session holds them. Close live sessions first. Lock files are
-left in place even after deletion.
+because another session holds them. Close live sessions first. Each of these
+cleanups removes the window's lock file last, while holding it; an acquirer
+checks that the lock it obtained is still the file at that path. Locks left by
+earlier versions are removed on the next open.
 
 For custom storage, use `try await Restoration.open(at: file, initial: Routes())`.
 Give each account and window a separate file. Explicit files are not subject

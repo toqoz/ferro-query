@@ -16,6 +16,7 @@ private struct Launch: View {
     var body: some View {
         RestorationHost(
             initial: Catalog(),
+            owner: ProcessInfo.processInfo.environment["RESTORE_LAB_OWNER"] ?? "default",
             windowID: ProcessInfo.processInfo.environment["RESTORE_LAB_SCENE"].flatMap(UUID.init(uuidString:))
         ) { session in
             CatalogView(session: session)

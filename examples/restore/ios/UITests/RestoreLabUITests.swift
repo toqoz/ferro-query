@@ -114,7 +114,13 @@ private struct Lab {
     let app = XCUIApplication()
 
     init(holdDismissal: Bool = false, deferPostRegistration: Bool = false, sceneManaged: Bool = false) {
-        if !sceneManaged { app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString }
+        if sceneManaged {
+            // The scene session can outlive a previous run. A fresh owner keeps
+            // its checkpoint out of this test; relaunches reuse the same owner.
+            app.launchEnvironment["RESTORE_LAB_OWNER"] = UUID().uuidString
+        } else {
+            app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString
+        }
         if holdDismissal { app.launchArguments.append("-holdDismissal") }
         if deferPostRegistration { app.launchArguments.append("-deferPostRegistration") }
         app.launch()

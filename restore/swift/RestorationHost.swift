@@ -83,13 +83,12 @@ public struct RestorationHost<Navigation: Codable & Equatable & Sendable, Conten
                 let storage = try ManagedStorage.forOwner(owner)
                 // Cleanup must not prevent opening an otherwise usable window.
                 // Its explicit API is available for applications that need a report.
-                var maintenanceError: (any Error)?
-                do { try storage.prune() } catch { maintenanceError = error }
                 #if os(iOS)
-                let openScenes = Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
-                do { try storage.discardClosedScenes(open: openScenes) }
-                catch { maintenanceError = maintenanceError ?? error }
+                let openScenes: Set<String>? = Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+                #else
+                let openScenes: Set<String>? = nil
                 #endif
+                let maintenanceError = await ManagedStorage.maintain(storage, openScenes: openScenes)
                 let session = try await Self.open(window, in: storage, initial: initial, scene: scene,
                                                   maintenanceError: maintenanceError)
                 guard case .inUse = session.recovery, explicitWindowID == nil else { return session }
