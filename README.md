@@ -1,6 +1,8 @@
 # Whit
 
-A toolkit for native apps.
+**Native everywhere.**
+
+A toolkit for building local-first apps with shared Rust logic and platform-native interfaces.
 
 Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write. Use Whit Restore to restore native navigation and screen state, with no Rust dependency.
 
