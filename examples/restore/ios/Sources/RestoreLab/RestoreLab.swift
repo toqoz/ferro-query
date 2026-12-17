@@ -1,4 +1,6 @@
+import CryptoKit
 import SwiftUI
+import UIKit
 import WhitRestore
 
 typealias Session = Restoration<Catalog>
@@ -14,6 +16,12 @@ private let products = [42, 43, 44, 45]
 
 private struct Launch: View {
     var body: some View {
+        host.overlay(alignment: .bottom) {
+            if ProcessInfo.processInfo.environment["RESTORE_LAB_DIAGNOSTICS"] != nil { Diagnostics() }
+        }
+    }
+
+    private var host: some View {
         RestorationHost(
             initial: Catalog(),
             owner: ProcessInfo.processInfo.environment["RESTORE_LAB_OWNER"] ?? "default",
@@ -33,6 +41,35 @@ private struct Launch: View {
                 }
         }
     }
+}
+
+/// Test-only state for UI test failure messages: the window ID the host keeps
+/// in scene storage, this scene's session, the open sessions and the owner's files.
+private struct Diagnostics: View {
+    @SceneStorage("dev.whit.restore.window") private var window: String?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            Text(summary)
+                .font(.system(size: 6))
+                .accessibilityIdentifier("diagnostics")
+                .accessibilityLabel(summary)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var summary: String {
+        let scenes = UIApplication.shared.connectedScenes.map { short($0.session.persistentIdentifier) }
+        let open = UIApplication.shared.openSessions.map { short($0.persistentIdentifier) }
+        let owner = ProcessInfo.processInfo.environment["RESTORE_LAB_OWNER"] ?? "default"
+        let digest = SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined()
+        let directory = URL.applicationSupportDirectory.appending(path: "WhitRestore/\(digest)")
+        let files = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .sorted().map { short($0) + String($0.dropFirst(36)) }
+        return "window=\(window.map(short) ?? "nil") scene=\(scenes) open=\(open.sorted()) files=\(files)"
+    }
+
+    private func short(_ value: String) -> String { String(value.prefix(8)) }
 }
 
 private struct CatalogView: View {

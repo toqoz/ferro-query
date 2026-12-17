@@ -101,11 +101,16 @@ extension RestoreLabUITests {
         lab.tap("open42")
         let text = String(UUID().uuidString.prefix(6))
         lab.edit(text)
+        let before = lab.diagnostics()
         XCUIDevice.shared.press(.home)
         // Give UIKit time to archive the suspended scene's session.
         sleep(3)
         lab.relaunch()
-        lab.expect(text)
+        let restored = lab.app.windows.textFields.matching(
+            NSPredicate(format: "identifier == 'name' AND value == %@", text)
+        ).firstMatch
+        let found = restored.waitForExistence(timeout: 45)
+        XCTAssertTrue(found, "Not restored. Before: \(before) After: \(lab.diagnostics())")
     }
 }
 
@@ -118,12 +123,18 @@ private struct Lab {
             // The scene session can outlive a previous run. A fresh owner keeps
             // its checkpoint out of this test; relaunches reuse the same owner.
             app.launchEnvironment["RESTORE_LAB_OWNER"] = UUID().uuidString
+            app.launchEnvironment["RESTORE_LAB_DIAGNOSTICS"] = "1"
         } else {
             app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString
         }
         if holdDismissal { app.launchArguments.append("-holdDismissal") }
         if deferPostRegistration { app.launchArguments.append("-deferPostRegistration") }
         app.launch()
+    }
+
+    func diagnostics() -> String {
+        let label = app.staticTexts["diagnostics"].firstMatch
+        return label.waitForExistence(timeout: 10) ? label.label : "unavailable"
     }
 
     func relaunch() {
