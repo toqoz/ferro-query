@@ -39,11 +39,24 @@ private final class Slot {
 @MainActor
 public final class RestorationScope: Observable {
     private var slots: [String: Slot]
-    var changed: (() -> Void)?
+    private var changed: (() -> Void)?
+    private var onFirstPendingWrite: (() -> Void)?
     var snapshot: [String: Field] { slots.compactMapValues(\.value) }
 
-    init(_ saved: [String: Field] = [:]) {
+    init(_ saved: [String: Field] = [:], onFirstPendingWrite: (() -> Void)? = nil) {
         slots = saved.mapValues { Slot($0) }
+        self.onFirstPendingWrite = onFirstPendingWrite
+    }
+
+    /// Register this same scope, even when the session cannot write to disk.
+    func attach(onChange: (() -> Void)?) {
+        onFirstPendingWrite = nil
+        changed = onChange
+    }
+
+    /// End persistence without touching fields still displayed by an outgoing view.
+    func detach() {
+        changed = nil
     }
 
     private func slot(_ key: String) -> Slot {
@@ -56,6 +69,10 @@ public final class RestorationScope: Observable {
     public subscript<Value: Codable & Sendable>(_ key: String, default fallback: Value) -> Value {
         get { slot(key).value?.read(Value.self) ?? fallback }
         set {
+            if let warn = onFirstPendingWrite {
+                onFirstPendingWrite = nil
+                warn()
+            }
             slot(key).value = .edited(newValue)
             changed?()
         }

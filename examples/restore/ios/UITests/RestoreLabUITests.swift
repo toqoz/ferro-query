@@ -74,15 +74,29 @@ final class RestoreLabUITests: XCTestCase {
         lab.tap("newPost")
         lab.expectEmpty("postText")
     }
+
+    @MainActor
+    func testPostEditedBeforeRegistrationKeepsItsDraftThroughRelaunch() {
+        let lab = Lab(deferPostRegistration: true)
+        lab.tap("newPost")
+        lab.waitForButton("registerPost")
+        lab.edit("123", in: "postText", waitForSave: false)
+        lab.tap("registerPost")
+        lab.expect("123", in: "postText")
+        lab.waitForSave()
+        lab.relaunch()
+        lab.expect("123", in: "postText")
+    }
 }
 
 @MainActor
 private struct Lab {
     let app = XCUIApplication()
 
-    init(holdDismissal: Bool = false) {
+    init(holdDismissal: Bool = false, deferPostRegistration: Bool = false) {
         app.launchEnvironment["RESTORE_LAB_SCENE"] = UUID().uuidString
         if holdDismissal { app.launchArguments.append("-holdDismissal") }
+        if deferPostRegistration { app.launchArguments.append("-deferPostRegistration") }
         app.launch()
     }
 
@@ -105,12 +119,16 @@ private struct Lab {
         ready(app.navigationBars.buttons.firstMatch).tap()
     }
 
-    func edit(_ text: String, in id: String = "name") {
+    func edit(_ text: String, in id: String = "name", waitForSave: Bool = true) {
         let field = ready(app.windows.textFields[id].firstMatch)
         field.tap()
         field.typeText(text)
         tap("Done")
         expect(text, in: id)
+        if waitForSave { self.waitForSave() }
+    }
+
+    func waitForSave() {
         _ = ready(app.windows.staticTexts["saved"].firstMatch)
     }
 

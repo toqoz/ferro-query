@@ -61,11 +61,18 @@ panel, a split view and independent tabs.
   during encoding registers itself. Use normal Codable synthesis or encode
   your IDs directly into the supplied encoder. Keep IDs stable during view
   updates. Include all navigation changes in equality.
+- Prefer rendering IDs already in navigation. Swift shares an unregistered
+  scope while a view or caller holds it, promoting that same scope (including
+  edits) if the ID is registered. Until then the fields are in memory only;
+  the first write emits a warning in debug builds. Unlike Swift, the
+  [Compose holder](../kotlin) requires registration before entering a visit.
 - A hidden tab keeps its visits as long as its IDs are still in the model.
   Removing the last reference to an ID detaches its fields. Late setters
   from an outgoing view cannot recreate that entry. A departing form keeps
-  its original values for the rest of the animation. To transfer a visit
-  between two containers, assign the new navigation in one mutation.
+  its original values for the rest of the animation. A later registration
+  of the same ID cannot recover that detached scope; use a fresh ID for each
+  new presentation. To transfer an existing visit between two containers,
+  assign the new navigation in one mutation.
 - The scope modifier supplies storage to the view and its descendants.
   Choose one stable key per field. Use small `Codable & Sendable` value
   types and replace the value when it changes. Missing fields or fields

@@ -72,9 +72,10 @@ private struct Launch: View {
 private struct CatalogView: View {
     @Bindable var session: Session
     @State private var departingPost: RestorationID?
+    @State private var pendingPost: RestorationID?
 
     var body: some View {
-        let post = session.navigation.post ?? departingPost
+        let post = session.navigation.post ?? pendingPost ?? departingPost
         ZStack {
             TabView(selection: $session.navigation.tab) {
                 NavigationStack(path: $session.navigation.path) {
@@ -89,8 +90,16 @@ private struct CatalogView: View {
                     .navigationTitle("Catalog")
                     .toolbar {
                         ToolbarItem(placement: .primaryAction) {
-                            Button("New post") { session.navigation.post = RestorationID() }
-                                .accessibilityIdentifier("newPost")
+                            Button("New post") {
+                                let id = RestorationID()
+                                if ProcessInfo.processInfo.arguments.contains("-deferPostRegistration") {
+                                    // UI test: present the editor before a delayed registration.
+                                    pendingPost = id
+                                } else {
+                                    session.navigation.post = id
+                                }
+                            }
+                            .accessibilityIdentifier("newPost")
                         }
                     }
                     .navigationDestination(for: Visit.self) { visit in
@@ -119,6 +128,10 @@ private struct CatalogView: View {
                 Color.black.opacity(0.28).ignoresSafeArea()
                 VStack {
                     PostForm(visit: post) {
+                        if pendingPost == post {
+                            pendingPost = nil
+                            return
+                        }
                         guard session.navigation.post == post else { return }
                         // UI tests pause the outgoing view after the visit has
                         // left navigation, forcing a redraw without timing a frame.
@@ -129,6 +142,13 @@ private struct CatalogView: View {
                     }
                     .restorationScope(post, in: session)
                     .disabled(departingPost != nil)
+                    if pendingPost == post {
+                        Button("Register post") {
+                            session.navigation.post = post
+                            pendingPost = nil
+                        }
+                        .accessibilityIdentifier("registerPost")
+                    }
                     if departingPost != nil {
                         Button("Finish dismissal") { departingPost = nil }
                             .accessibilityIdentifier("finishDismissal")
@@ -165,7 +185,11 @@ private struct PostForm: View {
             HStack {
                 Text("New post").font(.headline)
                 Spacer()
-                SaveIndicator()
+                if session.navigation.post == visit {
+                    SaveIndicator()
+                } else {
+                    Text("In memory only").font(.caption)
+                }
             }
             HStack {
                 TextField("Post text", text: $text)
@@ -185,7 +209,7 @@ private struct PostForm: View {
                     session.navigation.post = RestorationID()
                 }
                 .accessibilityIdentifier("sendAndNew")
-                .disabled(text.isEmpty)
+                .disabled(text.isEmpty || session.navigation.post != visit)
             }
             .buttonStyle(.bordered)
         }
