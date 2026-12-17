@@ -23,8 +23,12 @@ open ios/Catalog.xcodeproj
 ```
 
 Select a simulator or configure a signing team for a physical device, then press
-Run. The [build phase](ios/build-whit.sh) reads the active SDK, architectures and
-configuration and writes to `$DERIVED_FILE_DIR/whit`. The sample disables script
+Run. The [build phase](ios/build-whit.sh) runs `whit build xcode --locked` from the
+component directory. Whit reads `PLATFORM_NAME`, `ARCHS` and `CONFIGURATION`
+and writes to `$DERIVED_FILE_DIR/whit` unless `--out-dir` is set. Release uses
+Cargo release mode. For custom configurations, pass `--release` when appropriate.
+Register generated Swift sources, headers, module map and linker flags in the
+[project](ios/project.yml). The sample disables script
 sandboxing for this target so Cargo can read the workspace and use its caches.
 Rerun XcodeGen when the project specification or list of Swift sources changes.
 

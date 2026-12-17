@@ -13,7 +13,7 @@ pub(crate) struct Project {
     pub settings: Settings,
     pub target_dir: Utf8PathBuf,
     pub roots: HashMap<String, Utf8PathBuf>,
-    manifest: Utf8PathBuf,
+    pub(crate) manifest: Utf8PathBuf,
     id: PackageId,
 }
 
@@ -106,6 +106,9 @@ impl Project {
         }
         if args.no_default_features {
             cargo.arg("--no-default-features");
+        }
+        if args.platform == Platform::Ios && env::var_os("XCODE_VERSION_ACTUAL").is_some() {
+            crate::xcode::clean_environment(&mut cargo);
         }
         slice.configure(&mut cargo);
         // Metadata is read before any distributable Android binary is stripped.

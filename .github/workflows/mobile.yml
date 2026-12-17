@@ -115,7 +115,9 @@ jobs:
           adb install examples/catalog/mobile/android/build/outputs/apk/debug/*.apk
           python3 examples/catalog/mobile/android/check-restore.py
   ios:
-    runs-on: macos-15-intel
+    # Apple silicon builds the Rust targets faster; x86_64-apple-ios is still
+    # cross-compiled for the universal simulator library below.
+    runs-on: macos-15
     timeout-minutes: 35
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -131,6 +133,10 @@ jobs:
           unzip -q xcodegen.zip
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves the cache, so pull requests cannot overwrite it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the catalog from a clean checkout
         working-directory: examples/catalog/mobile
         run: |

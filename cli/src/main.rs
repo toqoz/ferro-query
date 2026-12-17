@@ -1,8 +1,10 @@
 //! Build each native slice first. Only publish bindings after all interfaces agree.
 mod bindings;
 mod cargo;
+mod doctor;
 mod output;
 mod platform;
+mod xcode;
 
 use anyhow::{Context, Result, ensure};
 use camino::Utf8PathBuf;
@@ -21,6 +23,8 @@ struct Cli {
 enum Command {
     /// Build native libraries and generate matching bindings.
     Build(Build),
+    /// Check the component and toolchain without compiling or publishing.
+    Doctor(doctor::Options),
     /// Generate Whit Query models independently of the native build.
     #[command(subcommand)]
     Query(Query),
@@ -39,14 +43,17 @@ enum Query {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Platform {
+    #[default]
     Host,
     Ios,
+    /// Build for the active Xcode iOS destination in a Run Script phase.
+    Xcode,
     Android,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct Build {
     platform: Platform,
     /// Cargo manifest of the component or its workspace.
@@ -122,7 +129,10 @@ struct Ios {
     targets: Vec<String>,
 }
 
-fn build(args: Build) -> Result<()> {
+fn build(mut args: Build) -> Result<()> {
+    if args.platform == Platform::Xcode {
+        xcode::configure(&mut args, |key| std::env::var(key).ok())?;
+    }
     let project = cargo::Project::read(&args)?;
     let config = &project.settings;
     let slices = platform::plan(&args, config)?;
@@ -135,9 +145,7 @@ fn build(args: Build) -> Result<()> {
             .join(if args.release { "release" } else { "debug" })
     });
     let output = Output::new(&target)?;
-    let scratch = tempfile::tempdir()?;
-    let root =
-        camino::Utf8Path::from_path(scratch.path()).context("temporary path is not UTF-8")?;
+    let root = output.workspace();
     let mut libraries = vec![];
     for slice in &slices {
         let path = project
@@ -146,9 +154,8 @@ fn build(args: Build) -> Result<()> {
         libraries.push(path);
     }
     if !args.no_bindings {
-        bindings::validate(&libraries)?;
         let query = (config.query || args.query) && !args.no_query;
-        bindings::generate(&project, args.platform, &libraries[0], output.dir(), query)?;
+        bindings::generate(&project, args.platform, &libraries, output.dir(), query)?;
     }
     platform::package(&args, &slices, &libraries, output.dir(), root)?;
     output.publish()?;
@@ -159,6 +166,7 @@ fn build(args: Build) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build(args) => build(args),
+        Command::Doctor(args) => doctor::check(args),
         Command::Query(Query::Generate {
             library,
             out_dir,

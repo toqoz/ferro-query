@@ -7,9 +7,35 @@ use uniffi_bindgen::{
     bindings::{GenerateOptions, TargetLanguage, generate_with_bindgen_paths},
     macro_metadata::extract_from_library,
 };
+use whit_query_bindgen::Language;
 
-pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
-    let mut first = None;
+// Inputs are sorted. Compare as multisets so duplicate records are visible.
+fn difference<T: Ord + std::fmt::Debug>(left: &[T], right: &[T]) -> String {
+    let mut lines = Vec::new();
+    let mut left = left.iter().peekable();
+    let mut right = right.iter().peekable();
+    while left.peek().is_some() || right.peek().is_some() {
+        let (sign, item) = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                left.next();
+                right.next();
+                continue;
+            }
+            (Some(a), Some(b)) if a < b => ("-", left.next()),
+            (Some(_), None) => ("-", left.next()),
+            _ => ("+", right.next()),
+        };
+        if lines.len() == 8 {
+            lines.push("... more differences omitted".into());
+            break;
+        }
+        lines.push(format!("{sign} {:?}", item.unwrap()));
+    }
+    lines.join("\n")
+}
+
+fn validate(paths: &[Utf8PathBuf]) -> Result<Vec<uniffi_meta::Metadata>> {
+    let mut first: Option<Vec<_>> = None;
     for path in paths {
         let mut metadata = extract_from_library(path)
             .with_context(|| format!("reading UniFFI metadata from {path}"))?;
@@ -18,18 +44,21 @@ pub fn validate(paths: &[Utf8PathBuf]) -> Result<()> {
             "no UniFFI metadata in {path}. Check for stripped symbols or use --no-bindings"
         );
         // Archive members and symbols can be returned in different orders.
-        metadata.sort_unstable();
+        if paths.len() > 1 {
+            metadata.sort_unstable();
+        }
         if let Some(reference) = &first {
             ensure!(
                 reference == &metadata,
-                "UniFFI interfaces differ between {} and {path}. Build each target separately or align the exported API",
-                paths[0]
+                "UniFFI interfaces differ between {} and {path}. Build each target separately or align the exported API\n{}",
+                paths[0],
+                difference(reference, &metadata)
             );
         } else {
             first = Some(metadata);
         }
     }
-    Ok(())
+    first.context("missing native library")
 }
 
 struct Roots(HashMap<String, Utf8PathBuf>);
@@ -43,54 +72,75 @@ impl BindgenPathsLayer for Roots {
 pub fn generate(
     project: &Project,
     platform: Platform,
-    library: &Utf8Path,
+    libraries: &[Utf8PathBuf],
     out: &Utf8Path,
     query: bool,
 ) -> Result<()> {
-    let models = if query {
-        let tmp = tempfile::tempdir()?;
-        let dir = Utf8Path::from_path(tmp.path()).context("temporary path is not UTF-8")?;
-        whit_query_bindgen::generate(library, dir, project.settings.component.as_deref())?;
-        Some(tmp)
-    } else {
-        None
+    let languages: &[Language] = match platform {
+        Platform::Ios => &[Language::Swift],
+        Platform::Android => &[Language::Kotlin],
+        _ => &[Language::Swift, Language::Kotlin],
     };
-    for (language, directory, files) in [
-        (TargetLanguage::Swift, "swift", &["WhitModels.swift"][..]),
-        (
-            TargetLanguage::Kotlin,
-            "kotlin",
-            &["WhitModels.kt", "WhitCompose.kt"][..],
-        ),
-    ] {
-        if matches!(
-            (platform, language),
-            (Platform::Ios, TargetLanguage::Kotlin) | (Platform::Android, TargetLanguage::Swift)
-        ) {
-            continue;
+    let single_plain = !query && libraries.len() == 1;
+    let files = if query {
+        let metadata = validate(libraries)?;
+        whit_query_bindgen::render(metadata, project.settings.component.as_deref(), languages)?
+    } else {
+        // UniFFI rejects empty metadata itself. Only compare across slices here.
+        if !single_plain {
+            validate(libraries)?;
         }
+        Vec::new()
+    };
+    for &language in languages {
         let mut paths = BindgenPaths::default();
         paths.add_layer(Roots(project.roots.clone()));
-        let out_dir = out.join(directory);
-        generate_with_bindgen_paths(
+        let target = match language {
+            Language::Swift => TargetLanguage::Swift,
+            Language::Kotlin => TargetLanguage::Kotlin,
+        };
+        if let Err(error) = generate_with_bindgen_paths(
             GenerateOptions {
-                source: library.to_owned(),
-                languages: vec![language],
-                out_dir: out_dir.clone(),
+                source: libraries[0].clone(),
+                languages: vec![target],
+                out_dir: out.join(directory(language)),
                 ..Default::default()
             },
             paths,
-        )?;
-        if let Some(models) = &models {
-            for file in files {
-                let destination = out_dir.join(file);
-                ensure!(
-                    !destination.try_exists()?,
-                    "UniFFI output conflicts with {file}"
-                );
-                fs::copy(models.path().join(file), destination)?;
+        ) {
+            // Preserve Whit's actionable diagnostic on invalid libraries only.
+            if single_plain {
+                validate(libraries)?;
             }
+            return Err(error);
         }
     }
+    for (language, name, contents) in files {
+        let destination = out.join(directory(language)).join(name);
+        ensure!(
+            !destination.try_exists()?,
+            "UniFFI output conflicts with {name}"
+        );
+        fs::write(destination, contents)?;
+    }
     Ok(())
+}
+
+fn directory(language: Language) -> &'static str {
+    match language {
+        Language::Swift => "swift",
+        Language::Kotlin => "kotlin",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_only_changed_records_with_multiplicity() {
+        assert_eq!(difference(&[1, 1, 3], &[1, 2, 3]), "- 1\n+ 2");
+        assert!(difference(&[0; 9], &[]).ends_with("more differences omitted"));
+        assert!(difference(&[1, 2], &[1, 2]).is_empty());
+    }
 }
