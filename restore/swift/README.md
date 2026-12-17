@@ -49,8 +49,11 @@ struct Editor: View {
 }
 ```
 
-Use the host at the root of each window. It waits for the checkpoint before
-presenting content and flushes on scene deactivation.
+Place one host at the outermost root of each window (outside tabs, navigation
+destinations and conditional content). Keep it mounted for the lifetime of the
+window: removing it closes the session, and showing it again opens a new session.
+It waits for the checkpoint before presenting content and flushes on scene
+deactivation.
 
 ```swift
 WindowGroup {
