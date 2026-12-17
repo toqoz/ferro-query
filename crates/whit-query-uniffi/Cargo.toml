@@ -2,6 +2,7 @@
 name = "whit-query-uniffi"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Generate typed UniFFI query handles from synchronous Rust functions"
 readme = "../../README.md"
 repository = "https://github.com/toqoz/whit"

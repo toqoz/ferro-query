@@ -275,6 +275,9 @@ The source owns ordering, uniqueness, and snapshot consistency. The helper bound
 
 ## Development
 
+The Rust workspace requires Rust 1.91 or newer. CI runs the Rust checks on
+the declared minimum version and the latest stable toolchain.
+
 ```sh
 bash check.sh
 ```

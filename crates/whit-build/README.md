@@ -5,7 +5,7 @@ standalone `whit` binary with UniFFI 0.33, with or without Whit Query.
 
 ## First build
 
-From the root of this checkout, install with a recent stable Rust toolchain.
+From the root of this checkout, install with Rust 1.91 or newer.
 
 ```sh
 cargo install --locked --path crates/whit-build

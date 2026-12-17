@@ -2,6 +2,7 @@
 name = "whit-build"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
 description = "Build Rust components and matching Swift and Kotlin bindings for native apps"
 repository = "https://github.com/toqoz/whit"
