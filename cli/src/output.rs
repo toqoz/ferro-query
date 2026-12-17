@@ -70,6 +70,12 @@ impl Output {
         })
     }
 
+    // Private siblings of "new" are discarded, never published. Keep them on
+    // the same filesystem so packaging can move the immutable Cargo snapshots.
+    pub(crate) fn workspace(&self) -> &Utf8Path {
+        self.staging.parent().unwrap()
+    }
+
     pub(crate) fn dir(&self) -> &Utf8Path {
         &self.staging
     }

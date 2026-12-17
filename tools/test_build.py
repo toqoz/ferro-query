@@ -4,18 +4,21 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build(directory, platform, *args, failure=None):
+def build(directory, platform, *args, failure=None, case="initial"):
     command = [
         "cargo", "run", "--quiet", "--locked", "-p", "whit-build", "--",
         "build", platform, "--manifest-path", directory / "Cargo.toml",
         "--out-dir", directory / "generated", *args,
     ]
+    start = time.perf_counter()
     result = subprocess.run(command, cwd=ROOT, text=True, stderr=subprocess.PIPE)
     if failure is None:
+        print(f"{platform} {case}: {time.perf_counter() - start:.3f}s", flush=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
     elif result.returncode == 0 or failure not in result.stderr:
@@ -62,12 +65,20 @@ pub fn another() {}
     libs = [p for p in out.rglob("*") if p.suffix in (".so", ".dylib", ".dll")]
     assert len(libs) == (2 if extra else 1)
     previous = libs[0].read_bytes()
+    def stamps():
+        return {p: (p.stat().st_ino, p.stat().st_mtime_ns)
+                for p in out.rglob("*") if p.is_file()}
+
+    unchanged = stamps()
+    build(directory, platform, "--locked", *extra, case="no change")
+    assert stamps() == unchanged
+
     source.write_text(code.replace("42", "43"))
-    build(directory, platform, "--locked", *extra)
+    build(directory, platform, "--locked", *extra, case="implementation edit")
     assert kotlin.stat().st_mtime_ns == before
     assert libs[0].read_bytes() != previous
 
-    build(directory, platform, "--features", "extra", *extra)
+    build(directory, platform, "--features", "extra", *extra, case="API change")
     assert "uniffi_inventory_fn_func_another(" in kotlin.read_text()
     snapshot = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
     if platform == "android":

@@ -107,6 +107,9 @@ impl Project {
         if args.no_default_features {
             cargo.arg("--no-default-features");
         }
+        if args.platform == Platform::Ios && env::var_os("XCODE_VERSION_ACTUAL").is_some() {
+            crate::xcode::clean_environment(&mut cargo);
+        }
         slice.configure(&mut cargo);
         // Metadata is read before any distributable Android binary is stripped.
         if !args.no_bindings || args.platform == Platform::Android {

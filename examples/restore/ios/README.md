@@ -85,6 +85,10 @@ bash test-ios.sh iphone
 bash test-ios.sh ipad
 ```
 
+`test-ios.sh iphone 1` and `test-ios.sh iphone 2` run the two halves of the UI
+tests that pull request CI runs in parallel. The script lists the tests in
+shard 1; shard 2 runs every other test.
+
 The Swift 6 host checks use real files on Linux or macOS. The two Xcode
 commands require the corresponding simulator runtimes. Each UI scenario gets
 a unique file name and relaunches the app against that same file. Most tests

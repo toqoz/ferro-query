@@ -15,24 +15,33 @@ on:
       - 'restore/tests/**'
       - 'Package.swift'
       - '.github/workflows/restore.yml'
+  schedule:
+    # Nightly, so the iPad layout is checked even when main does not change.
+    - cron: '0 18 * * *'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   simulator:
-    name: Restore on ${{ matrix.device }}
+    name: Restore on ${{ matrix.device }} (${{ matrix.shard }})
     concurrency:
-      group: restore-${{ github.ref }}-${{ matrix.device }}
+      group: restore-${{ github.ref }}-${{ matrix.device }}-${{ matrix.shard }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
+      # Pull requests run the iPhone tests split across two jobs to keep each
+      # job near five minutes. main, the nightly run and manual runs also run
+      # the iPad tests in one job.
       matrix:
-        device: [iphone, ipad]
+        include: ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"device":"iphone","shard":"1"},{"device":"iphone","shard":"2"}]'
+          || '[{"device":"iphone","shard":"1"},{"device":"iphone","shard":"2"},{"device":"ipad","shard":"all"}]') }}
     # Apple silicon: the iOS 26 simulator on the Intel image took 20-55 s per
     # launch and intermittently timed out UI queries.
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +53,5 @@ jobs:
           echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c -
           unzip -q xcodegen.zip
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-      - if: matrix.device == 'iphone'
-        run: swift test
-      - run: bash examples/restore/ios/test-ios.sh ${{ matrix.device }}
+      # The Swift package tests run in the Check workflow.
+      - run: bash examples/restore/ios/test-ios.sh ${{ matrix.device }} ${{ matrix.shard }}
