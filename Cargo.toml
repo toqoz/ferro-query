@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/whit-build",
     "crates/whit-query",
     "crates/whit-query-uniffi",
     "crates/whit-query-bindgen",
@@ -9,4 +10,5 @@ members = [
 resolver = "3"
 
 [workspace.package]
+rust-version = "1.91.0"
 license = "MIT OR Apache-2.0"

@@ -10,6 +10,7 @@ for manifest in Cargo.toml examples/catalog/Cargo.toml; do
     cargo clippy --manifest-path "$manifest" --locked --workspace --all-targets --all-features -- -D warnings
     cargo test --manifest-path "$manifest" --locked --workspace
 done
+python3 tools/test_build.py
 if [[ -n "${HOST_CHECKS:-}" ]]; then
     bash examples/catalog/check.sh "$HOST_CHECKS"
 fi

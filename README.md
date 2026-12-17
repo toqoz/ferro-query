@@ -4,6 +4,21 @@ A Rust toolkit for native apps.
 
 Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write.
 
+## Whit Build
+
+[Whit Build](crates/whit-build) compiles the requested Rust targets and reads
+their UniFFI metadata to generate matching Swift and Kotlin bindings. It
+supports plain UniFFI components and optional Whit Query models.
+
+```sh
+cargo install --locked --path crates/whit-build
+cd examples/catalog
+whit build host --locked
+```
+
+Use `whit build android` or `whit build ios` with the appropriate toolchain.
+See [Catalog's Gradle and Xcode setup](examples/catalog/mobile) for IDE builds.
+
 ## Whit Query
 
 Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
@@ -39,10 +54,10 @@ See the [complete setup](examples/catalog/src/lib.rs), [Swift model](examples/ca
 
 ## Use a generated model
 
-Run the model generator after UniFFI on the same unstripped library. Use a dedicated output directory. The optional final argument selects the Rust crate when a library contains multiple Whit components.
+Whit Build generates models alongside the bindings when you enable Query. To generate models separately, use the same unstripped library as UniFFI and a dedicated output directory. Pass `--component CRATE` when a library contains multiple Whit components.
 
 ```sh
-cargo run --locked -p whit-query-bindgen -- path/to/library.so path/to/generated
+whit query generate path/to/library.so path/to/generated
 ```
 
 Compile WhitModels.swift alongside the Swift bindings and link the WhitQuery package. Compile WhitModels.kt alongside the Kotlin bindings. Add WhitCompose.kt for Compose. See the [build script](examples/catalog/generate.sh) for a complete invocation. The generator targets UniFFI 0.33 with its default package and type naming. Custom renames and package overrides are not supported.
@@ -260,15 +275,18 @@ The source owns ordering, uniqueness, and snapshot consistency. The helper bound
 
 ## Development
 
+The Rust workspace requires Rust 1.91 or newer. CI runs the Rust checks on
+the declared minimum version and the latest stable toolchain.
+
 ```sh
 bash check.sh
 ```
 
-This checks migration history, runs the upgrade example, and checks formatting, Clippy and Rust tests for both workspaces. The migration checks use Python 3 and Git. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
+This checks migration history, runs the upgrade example, checks formatting, Clippy and Rust tests for both workspaces, and builds a standalone UniFFI fixture with Whit Build. The scripts use Python 3 and Git. Set up the [catalog dependencies](examples/catalog) and run `HOST_CHECKS=both CHECK_RUNS=10 bash check.sh` to exercise the Swift and Kotlin clients ten times each. Core tests use explicit timestamps and controlled completion order. No network service or mobile SDK is required.
 
 ## Packages and measurements
 
-- Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. The `whit-query-bindgen` tool runs at build time.
+- Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. Whit Build uses `whit-query-bindgen` to generate the models.
 - Add the root Swift package to use the WhitQuery library. Build it with `swift build`.
 - Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
 

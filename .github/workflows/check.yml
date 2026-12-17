@@ -7,6 +7,10 @@ permissions:
 
 jobs:
   rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, msrv]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -14,6 +18,27 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          if [[ "$TOOLCHAIN" == msrv ]]; then
+            TOOLCHAIN=$(python3 - <<'PYTHON'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              msrv = tomllib.load(f)["workspace"]["package"]["rust-version"]
+          with open("examples/catalog/Cargo.toml", "rb") as f:
+              assert tomllib.load(f)["package"]["rust-version"] == msrv, "Catalog MSRV must match Whit"
+          print(msrv)
+          PYTHON
+            )
+          fi
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          # Propagate the toolchain to builds in temporary fixture directories too.
+          export RUSTUP_TOOLCHAIN="$TOOLCHAIN"
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
       - name: Check previously recorded migrations
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -52,7 +77,7 @@ jobs:
           grep -F '<name>MIT</name>' "$pom"
           grep -F '<name>Apache-2.0</name>' "$pom"
   swift:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
