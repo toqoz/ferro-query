@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 python3 -B tools/test_migrations.py
-python3 tools/migrations.py crates/whit-sqlite/examples/upgrade/migrations
+python3 tools/migrations.py sqlite/examples/upgrade/migrations
 cargo run --locked -p whit-sqlite --example upgrade
 for manifest in Cargo.toml examples/catalog/Cargo.toml; do
     cargo fmt --manifest-path "$manifest" --all -- --check

@@ -6,7 +6,7 @@ On a subsequent launch the apps can display up to 40 cached IDs from the initial
 
 ## Build
 
-Run these commands in this directory. Both IDEs run [Whit Build](../../../crates/whit-build)
+Run these commands in this directory. Both IDEs run [Whit Build](../../../cli)
 from the repository on every build. Cargo checks for Rust changes. The CLI generates
 bindings from the requested target and updates changed files only. Debug and release
 builds use separate output directories.

@@ -4,7 +4,7 @@ A small Rust prefix search with Swift and Kotlin clients. This standalone Cargo 
 
 ## Run the contract checks
 
-For Swift, install Rust and Swift 6. For Kotlin with Compose, run `gradle -p adapters build` from the repository root with Rust, Gradle 8.14.3 and JDK 17 or 21. This generates the bindings and executes both the JVM client and a headless Compose lifecycle check. The standalone Kotlin script uses the Kotlin CLI, JDK and [JNA](https://github.com/java-native-access/jna). From this directory run either check separately or omit the argument to run both.
+For Swift, install Rust and Swift 6. For Kotlin with Compose, run `gradle -p query/kotlin build` from the repository root with Rust, Gradle 8.14.3 and JDK 17 or 21. This generates the bindings and executes both the JVM client and a headless Compose lifecycle check. The standalone Kotlin script uses the Kotlin CLI, JDK and [JNA](https://github.com/java-native-access/jna). From this directory run either check separately or omit the argument to run both.
 
 ```sh
 bash check.sh swift
@@ -69,7 +69,7 @@ The closure must commit before returning success. An error suppresses notificati
 
 Call `FeedStore.observe` for each list. Report half-open visible ranges with the revision of the displayed array. A true return means the request changed and the driver should wake. Use the updated rows when present. Otherwise reuse the current rows if the revision matches. Handle source and invalid-window errors separately. See the [integration tests](src/lib.rs) for shared loads and invalidation.
 
-To compile the Compose sample during the Kotlin check, also set COMPOSE_PLUGIN to the Kotlin Compose compiler plugin jar and COMPOSE_CLASSPATH to a colon-separated set of Compose JVM jars. The check uses JVM target 17. The verified combination uses kotlin-compose-compiler-plugin-embeddable 2.2.21 and JetBrains Compose 1.8.2 desktop jars for runtime, runtime-saveable, foundation, foundation-layout, ui, ui-unit, and ui-geometry. The classpath must include the Lifecycle, collection, atomicfu, and Swing dispatcher dependencies listed in adapters/build.gradle.kts. The test executes the Flow and pager integration on the JVM. It does not start a window.
+To compile the Compose sample during the Kotlin check, also set COMPOSE_PLUGIN to the Kotlin Compose compiler plugin jar and COMPOSE_CLASSPATH to a colon-separated set of Compose JVM jars. The check uses JVM target 17. The verified combination uses kotlin-compose-compiler-plugin-embeddable 2.2.21 and JetBrains Compose 1.8.2 desktop jars for runtime, runtime-saveable, foundation, foundation-layout, ui, ui-unit, and ui-geometry. The classpath must include the Lifecycle, collection, atomicfu, and Swing dispatcher dependencies listed in query/kotlin/build.gradle.kts. The test executes the Flow and pager integration on the JVM. It does not start a window.
 
 On macOS, use Xcode 16 or later to compile the SwiftUI view. On Linux, the SwiftUI declarations are excluded and the driver, model, and FFI tests still run.
 

@@ -1,17 +1,21 @@
 # Whit
 
-A Rust toolkit for native apps.
+A toolkit for native apps.
 
-Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write.
+Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write. Use Whit Restore to restore native navigation and screen state, with no Rust dependency.
+
+The repository is organized by feature: [Query](query), [Restore](restore),
+[SQLite](sqlite), and the [Whit CLI](cli). Cargo and Swift Package Manager
+entry points remain at the repository root.
 
 ## Whit Build
 
-[Whit Build](crates/whit-build) compiles the requested Rust targets and reads
+[Whit Build](cli) compiles the requested Rust targets and reads
 their UniFFI metadata to generate matching Swift and Kotlin bindings. It
 supports plain UniFFI components and optional Whit Query models.
 
 ```sh
-cargo install --locked --path crates/whit-build
+cargo install --locked --path cli
 cd examples/catalog
 whit build host --locked
 ```
@@ -30,15 +34,15 @@ or the [Android editor](examples/catalog/mobile#try-android-restoration).
 
 ## Whit Query
 
-Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/adapters) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
+Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/query) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
 
 ## Whit SQLite
 
-[whit-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite) provides migrations, pooled WAL snapshots, serialized writes, savepoints and table tracking. [whit-query-sqlite](https://github.com/toqoz/whit/tree/main/crates/whit-query-sqlite) connects committed changes to query stores. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
+[whit-sqlite](https://github.com/toqoz/whit/tree/main/sqlite) provides migrations, pooled WAL snapshots, serialized writes, savepoints and table tracking. [whit-query-sqlite](https://github.com/toqoz/whit/tree/main/query/rust/whit-query-sqlite) connects committed changes to query stores. A generated store can learn read dependencies from SQL or check explicit declarations against actual statements.
 
-See [testing upgrades and checking released migrations](https://github.com/toqoz/whit/tree/main/crates/whit-sqlite#testing-upgrades) for a file-based example with SQL and Rust steps.
+See [testing upgrades and checking released migrations](https://github.com/toqoz/whit/tree/main/sqlite#testing-upgrades) for a file-based example with SQL and Rust steps.
 
-Run `cargo run --locked -p whit-query-sqlite --example library` for a [working example](https://github.com/toqoz/whit/blob/main/crates/whit-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
+Run `cargo run --locked -p whit-query-sqlite --example library` for a [working example](https://github.com/toqoz/whit/blob/main/query/rust/whit-query-sqlite/examples/library.rs). It writes through a command and refreshes an observed query without a manual invalidation.
 
 ## A Rust query with native bindings
 
@@ -97,7 +101,7 @@ LazyColumn {
 }
 ```
 
-Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](https://github.com/toqoz/whit/tree/main/adapters) for ownership, paging and Android dependencies.
+Read data and progress in separate views to isolate status changes. The adapters track the last applied data revision. Updated status, errors, and previous-data flags do not overwrite an unchanged array. For lists with stable keys, Kotlin also retains equal row objects across moves. See the [adapter guide](https://github.com/toqoz/whit/tree/main/query) for ownership, paging and Android dependencies.
 
 ## Write through a command
 
@@ -177,7 +181,7 @@ Both query macros accept `keep_previous`, `debounce_ms` and `loading_delay_ms`. 
 cargo run -p whit-query --example search
 ```
 
-The [example](crates/whit-query/examples/search.rs) simulates typing `r`, `ru`, `rus`, and `rust` while one worker is busy. It runs two searches.
+The [example](query/rust/whit-query/examples/search.rs) simulates typing `r`, `ru`, `rus`, and `rust` while one worker is busy. It runs two searches.
 
 ```text
 Searching for r
@@ -244,7 +248,7 @@ Generated readers catch unwinding panics, release the key and set `readerPanicke
 
 ## Bidirectional paging
 
-[Pager](crates/whit-query/src/paging.rs) tracks a separate viewport for each observer. It requires a seekable source with a stable total order. Include a unique tie breaker in the cursor. To display descending keys, use Rust's `Reverse` in the cursor.
+[Pager](query/rust/whit-query/src/paging.rs) tracks a separate viewport for each observer. It requires a seekable source with a stable total order. Include a unique tie breaker in the cursor. To display descending keys, use Rust's `Reverse` in the cursor.
 
 ```rust
 use whit_query::paging::{Pager, Viewport};
@@ -278,7 +282,7 @@ Here 3 is the number of pages retained per active observer. Earlier pages are di
 
 ### Bounded list reads
 
-[Seek](crates/whit-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
+[Seek](query/rust/whit-query/src/window.rs) builds a window around a stable, unique sort key. Provide two lazy iterators from the same consistent read, one in reverse order before the key and one in forward order from the key. The helper consumes at most the requested count plus two boundary probes. When the anchor disappears, its successor takes its place, falling back to the last predecessor.
 
 The source owns ordering, uniqueness, and snapshot consistency. The helper bounds iterator consumption. Database scan cost depends on the query and indexes. The [mobile samples](examples/catalog/mobile) include a device checklist for scroll restoration.
 
@@ -295,10 +299,10 @@ This checks migration history, runs the upgrade example, checks formatting, Clip
 
 ## Packages and measurements
 
-- Use path dependencies on `crates/whit-query` and `crates/whit-query-uniffi` for Rust. Whit Build uses `whit-query-bindgen` to generate the models.
+- Use path dependencies on `query/rust/whit-query` and `query/rust/whit-query-uniffi` for Rust. Whit Build uses `whit-query-bindgen` to generate the models.
 - Add the root Swift package and choose WhitQuery, WhitRestore or both. Run `swift test` to check restoration.
 - Run `gradle -p restore/kotlin check jar` for the standalone Compose restoration library.
-- Build the Kotlin/JVM library with `gradle -p adapters build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](adapters/README.md).
+- Build the Kotlin/JVM library with `gradle -p query/kotlin build`. Its Compose integration requires a compatible Compose runtime and foundation in the host. See [host setup](query/README.md).
 
 Run `cargo bench -p whit-query --bench window` to compare a manual bounded read loop with Pager over 10,000 visible-row changes. Both use the same in-memory source, cursor, output type and margin. The harness checks the number of source reads, total rows and a checksum before timing. It alternates execution order, discards ten warmups and reports 100 samples per path. This measures CPU work in Rust only. Device input latency, native allocations, FFI copies, rendering and frame times require a separate application benchmark.
 

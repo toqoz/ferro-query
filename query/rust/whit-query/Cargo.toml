@@ -1,0 +1,14 @@
+[package]
+name = "whit-query"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Reactive query scheduling for native UIs backed by Rust"
+readme = "../../../README.md"
+repository = "https://github.com/toqoz/whit"
+license.workspace = true
+publish = false
+
+[[bench]]
+name = "window"
+harness = false

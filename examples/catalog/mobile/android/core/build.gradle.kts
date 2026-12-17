@@ -15,7 +15,7 @@ val manual by tasks.registering(Sync::class) {
 kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     sourceSets.named("main") {
-        kotlin.srcDirs(repository.dir("adapters/kotlin"), repository.dir("adapters/compose"), manual)
+        kotlin.srcDirs(repository.dir("query/kotlin/src/main/kotlin/whit/query"), repository.dir("query/kotlin/src/main/compose/whit/query"), manual)
     }
 }
 android {
