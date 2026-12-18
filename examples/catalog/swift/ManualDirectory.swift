@@ -1,3 +1,7 @@
+#if canImport(WhitQuery)
+import WhitQuery
+#endif
+
 // A direct UniFFI reader for comparing the same list and rendering code.
 @MainActor
 final class ManualDirectory {

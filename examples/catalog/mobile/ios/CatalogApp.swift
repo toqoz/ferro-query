@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import WhitQuery
 import WhitRestore
 
 @main @MainActor

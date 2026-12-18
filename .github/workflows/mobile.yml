@@ -10,7 +10,11 @@ on:
       - 'examples/catalog/mobile/**'
       - 'examples/catalog/src/**'
       - 'examples/catalog/Cargo.*'
-      - 'restore/kotlin/src/main/**'
+      - 'restore/kotlin/**'
+      - 'restore/swift/**'
+      - 'Package.swift'
+      - 'examples/catalog/swift/ManualDirectory.swift'
+      - 'examples/catalog/kotlin/ManualDirectory.kt'
       - 'tools/test_build.py'
       - '.github/workflows/mobile.yml'
   pull_request:
@@ -22,7 +26,11 @@ on:
       - 'examples/catalog/mobile/**'
       - 'examples/catalog/src/**'
       - 'examples/catalog/Cargo.*'
-      - 'restore/kotlin/src/main/**'
+      - 'restore/kotlin/**'
+      - 'restore/swift/**'
+      - 'Package.swift'
+      - 'examples/catalog/swift/ManualDirectory.swift'
+      - 'examples/catalog/kotlin/ManualDirectory.kt'
       - 'tools/test_build.py'
       - '.github/workflows/mobile.yml'
 
@@ -78,6 +86,10 @@ jobs:
           done
           unzip -p "$archive" classes.jar > "$RUNNER_TEMP/catalog.jar"
           jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'uniffi/whit_catalog/SearchQueries.class'
+          # A standalone AAR must still carry its Query runtime, not require an
+          # unpublished adapter artifact from an included Gradle build.
+          jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'whit/query/QueryDriver.class'
+          jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'whit/query/QueryPosition.class'
       - name: Reject incompatible UniFFI exports across ABIs
         run: python3 tools/test_build.py --android
       - name: Restore the Catalog editor after Android process death
@@ -114,6 +126,29 @@ jobs:
           adb shell wm dismiss-keyguard
           adb install examples/catalog/mobile/android/build/outputs/apk/debug/*.apk
           python3 examples/catalog/mobile/android/check-restore.py
+  android-direct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.0"
+      - run: rustup target add x86_64-linux-android
+      - name: Build an AGP 9 application with built-in Kotlin
+        working-directory: cli/gradle/tests/android-app
+        run: |
+          gradle :assembleDebug
+          test -f build/generated/whit/debug/kotlin/WhitModels.kt
+          apk=$(find build/outputs/apk/debug -name '*.apk' -print -quit)
+          test -n "$apk"
+          unzip -Z1 "$apk" | grep -Fx 'lib/x86_64/libwhit_catalog.so'
   ios:
     # Apple silicon builds the Rust targets faster; x86_64-apple-ios is still
     # cross-compiled for the universal simulator library below.
@@ -140,7 +175,7 @@ jobs:
       - name: Build the catalog from a clean checkout
         working-directory: examples/catalog/mobile
         run: |
-          bash prepare.sh ios
+          (cd ios && xcodegen generate)
           grep -q 'WhitModels.swift in Sources' ios/Catalog.xcodeproj/project.pbxproj
           xcodebuild -project ios/Catalog.xcodeproj -scheme Catalog -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
