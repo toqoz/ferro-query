@@ -53,33 +53,35 @@ wrap Gradle.
 ## Runtime dependencies
 
 The plugin registers only generated Kotlin and JNI outputs. Query and Restore
-are native libraries, not generated files. For the existing Kotlin JVM builds
-use Gradle composite builds in `settings.gradle.kts`:
+are native adapter sources, not generated files. Until Android runtime
+artifacts are published, compile the pinned Kotlin sources as part of the
+module that uses them. This uses the app's Kotlin and Compose toolchain and
+does not introduce a dependency on unpublished artifacts.
+
+For AGP 9 with built-in Kotlin:
 
 ```kotlin
-includeBuild("../whit/query/kotlin")
-includeBuild("../whit/restore/kotlin")
-```
+val whitRepository = rootProject.layout.projectDirectory.dir("../whit")
 
-Declare the needed dependencies in the app or library:
-
-```kotlin
-dependencies {
-    implementation("dev.whit.query:whit-query:0.1.0-SNAPSHOT")
-    implementation("dev.whit.restore:whit-restore:0.1.0-SNAPSHOT")
+android.sourceSets.named("main") {
+    kotlin.directories += listOf(
+        whitRepository.dir("query/kotlin/src/main/kotlin").asFile.absolutePath,
+        whitRepository.dir("query/kotlin/src/main/compose").asFile.absolutePath,
+        whitRepository.dir("restore/kotlin/src/main/kotlin").asFile.absolutePath,
+    )
 }
 ```
 
-Use `api` in a library when its public bindings expose Query types. The
-composite builds compile the JVM adapters with their own Kotlin compiler;
-the host provides JNA, Compose and lifecycle dependencies.
-
-If the app uses a different Gradle or Kotlin version from the standalone
-adapter builds, it can compile the exact same sources directly using the
-native Kotlin source-set API instead (see the [AGP 9 app check](tests/android-app/build.gradle.kts)).
-Neither method copies sources into the project. Do not use both together.
+On AGP 8 with the external Kotlin Android plugin, use
+`kotlin.sourceSets.named("main") { kotlin.srcDirs(...) }` with the same
+directories. Include only the adapters the module needs. Declare the
+matching JNA, Compose, lifecycle and coroutine dependencies. If distributing
+a raw AAR, compile the required adapters into the library module so
+consumers do not need to resolve an unpublished Whit adapter artifact.
 
 See [Catalog](../../examples/catalog/mobile/android/core/build.gradle.kts)
-for a complete library and its consumer. For revision alignment, use the
-same pinned checkout for the Rust path dependencies, Gradle included
-builds and `cliManifest` as described in [Whit Build](../README.md#native-build-ownership-and-revision-alignment).
+for library integration and [the AGP 9 application check](tests/android-app/build.gradle.kts)
+for direct integration. Neither copies adapter sources into the project.
+Use the same pinned checkout for Rust path dependencies, adapter sources,
+the Gradle plugin and `cliManifest` as described in
+[Whit Build](../README.md#native-build-ownership-and-revision-alignment).

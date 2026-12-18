@@ -41,9 +41,9 @@ whit build android --abi arm64-v8a,x86_64 --min-sdk 26 --release --out-dir build
   target mappings. Install each corresponding Rust target and NDK compiler.
 - [Catalog's Gradle library](../examples/catalog/mobile/android/core/build.gradle.kts)
   runs the CLI for each variant and compiles the generated sources into an AAR.
-  The host supplies JNA and the normal Kotlin adapter dependencies.
-  See [the app setup](../examples/catalog/mobile) and the [direct application
-  check](gradle/tests/android-app).
+  The host supplies JNA and compiles the pinned Kotlin adapter sources in
+  the native module. See [the app setup](../examples/catalog/mobile) and the
+  [direct application check](gradle/tests/android-app).
 
 ## iOS
 
@@ -87,13 +87,13 @@ whit-query = { path = "../vendor/whit/query/rust/whit-query" }
 whit-query-uniffi = { path = "../vendor/whit/query/rust/whit-query-uniffi" }
 ```
 
-Use that checkout for the [Gradle included build](gradle), its `cliManifest`,
-and the local Swift package and Xcode build phase. With a submodule the app
-repository pins Whit once, and `git submodule update --init` restores the
+Use that checkout for the [Gradle plugin and Kotlin adapter sources](gradle),
+its `cliManifest`, and the local Swift package and Xcode build phase. With a
+submodule the app repository pins Whit once, and `git submodule update --init` restores the
 revision. Cargo still locks other Rust dependencies. This avoids discovering
 Cargo's private checkout directories, copying adapter sources, or requiring a
 second CLI version pin. The Gradle module or Xcode target declares adapter
-libraries and other native dependencies explicitly. The CLI does not manage
+sources or libraries and other native dependencies explicitly. The CLI does not manage
 native package dependencies, signing, app build settings, or app-specific
 checks.
 

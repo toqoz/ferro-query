@@ -86,6 +86,10 @@ jobs:
           done
           unzip -p "$archive" classes.jar > "$RUNNER_TEMP/catalog.jar"
           jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'uniffi/whit_catalog/SearchQueries.class'
+          # A standalone AAR must still carry its Query runtime, not require an
+          # unpublished adapter artifact from an included Gradle build.
+          jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'whit/query/QueryDriver.class'
+          jar tf "$RUNNER_TEMP/catalog.jar" | grep -Fx 'whit/query/QueryPosition.class'
       - name: Reject incompatible UniFFI exports across ABIs
         run: python3 tools/test_build.py --android
       - name: Restore the Catalog editor after Android process death

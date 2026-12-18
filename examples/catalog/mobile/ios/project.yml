@@ -29,6 +29,10 @@ targets:
           cd "$SRCROOT/../.."
           # Cargo builds the CLI for macOS before Whit builds for the active SDK.
           unset SDKROOT CC CXX LD AR CFLAGS CXXFLAGS LDFLAGS MACOSX_DEPLOYMENT_TARGET
+          if ! command -v "$WHIT_CARGO" >/dev/null; then
+            echo "error: Cargo not found. Set WHIT_CARGO to the path of cargo in Xcode build settings." >&2
+            exit 1
+          fi
           exec "$WHIT_CARGO" run --locked --manifest-path ../../Cargo.toml -p whit-build -- \
             build xcode --locked --manifest-path "$PWD/Cargo.toml"
         shell: /bin/bash
@@ -46,8 +50,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        # Explicit rustup proxy; override for a non-default installation.
-        WHIT_CARGO: "$(HOME)/.cargo/bin/cargo"
+        # Resolve the active toolchain from PATH; override for IDE-only setups.
+        WHIT_CARGO: cargo
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         OTHER_SWIFT_FLAGS: '$(inherited) -Xcc "-fmodule-map-file=$(DERIVED_FILE_DIR)/whit/swift/whit_catalogFFI.modulemap"'
         OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/whit/lib/libwhit_catalog.a"'
