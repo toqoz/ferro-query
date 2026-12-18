@@ -18,17 +18,21 @@ simulator targets you intend to build. This example uses iOS 18 or later.
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-bash prepare.sh ios
+(cd ios && xcodegen generate)
 open ios/Catalog.xcodeproj
 ```
 
 Select a simulator or configure a signing team for a physical device, then press
-Run. The [build phase](ios/build-whit.sh) runs `whit build xcode --locked` from the
-component directory. Whit reads `PLATFORM_NAME`, `ARCHS` and `CONFIGURATION`
+Run. The [build phase](ios/project.yml) runs `whit build xcode --locked` from the
+component directory, using the `WHIT_CARGO` build setting (default: the
+rustup proxy in `~/.cargo/bin`; override for a different installation). Whit
+reads `PLATFORM_NAME`, `ARCHS` and `CONFIGURATION`
 and writes to `$DERIVED_FILE_DIR/whit` unless `--out-dir` is set. Release uses
 Cargo release mode. For custom configurations, pass `--release` when appropriate.
-Register generated Swift sources, headers, module map and linker flags in the
-[project](ios/project.yml). The sample disables script
+The project uses the local `WhitQuery` and `WhitRestore` Swift package
+products; no adapter source files are copied. Register generated Swift
+sources, headers, module map and linker flags in the [project](ios/project.yml).
+The sample disables script
 sandboxing for this target so Cargo can read the workspace and use its caches.
 Rerun XcodeGen when the project specification or list of Swift sources changes.
 
@@ -55,9 +59,10 @@ gradle -p android :assembleDebug :core:assembleRelease
 For a single ABI, add `-PwhitAbis=arm64-v8a` or `-PwhitAbis=x86_64`. The app
 depends on [the core module](android/core/build.gradle.kts). Its release AAR
 in `android/core/build/outputs/aar/core-release.aar` contains the matching native
-libraries, compiled Kotlin bindings, models, adapters and manual comparison.
-Consumers of the raw AAR must supply the module's declared dependencies,
-including the JNA Android AAR. The debug APK is for functional checks.
+libraries, compiled Kotlin bindings, models and manual comparison. The app
+uses the normal Query and Restore Kotlin libraries from the same checkout
+via Gradle composite builds. Consumers of the raw AAR must supply the module's
+declared dependencies, including Whit Query and the JNA Android AAR. The debug APK is for functional checks.
 Profile an optimized build signed locally.
 
 ## Try Android restoration

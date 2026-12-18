@@ -16,7 +16,7 @@ val manual by tasks.registering(Sync::class) {
 kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     sourceSets.named("main") {
-        kotlin.srcDirs(repository.dir("query/kotlin/src/main/kotlin/whit/query"), repository.dir("query/kotlin/src/main/compose/whit/query"), manual)
+        kotlin.srcDir(manual)
     }
 }
 android {
@@ -37,6 +37,7 @@ whit {
 }
 
 dependencies {
+    api("dev.whit.query:whit-query:0.1.0-SNAPSHOT")
     api(platform("androidx.compose:compose-bom:2025.09.00"))
     api("androidx.compose.foundation:foundation")
     api("androidx.lifecycle:lifecycle-runtime-compose:2.9.2")
