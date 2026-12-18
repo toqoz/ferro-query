@@ -313,6 +313,7 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
         .map(|k| (s.observe(k, Options::default(), t), k, None))
         .collect::<Vec<_>>();
     let mut jobs = Vec::new();
+    let mut displayed = std::collections::HashMap::new();
     let mut seed = 42_u64;
     let mut draw = |n: usize| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -335,7 +336,12 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
                 }
             }
             2 | 3 => {
-                if let Some(job) = s.take_ready(now) {
+                let due = s.next_deadline().is_some_and(|d| d <= now);
+                let ready = s.ready_priority(now).is_some();
+                let next = s.take_ready(now);
+                assert_eq!(due, ready, "deadline at step {step}");
+                assert_eq!(ready, next.is_some(), "dispatch at step {step}");
+                if let Some(job) = next {
                     let key = *job.key();
                     assert!(!jobs.iter().any(|(_, k, _)| *k == key));
                     jobs.push((job, key, versions[key]));
@@ -343,12 +349,25 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
             }
             _ if !jobs.is_empty() => {
                 let (job, key, v) = jobs.swap_remove(draw(jobs.len()));
-                assert_eq!(s.complete(job, Ok((key, v))), versions[key] == v);
+                assert_eq!(s.complete_at(job, Ok((key, v)), now), versions[key] == v);
             }
             _ => {}
         }
+        // A coalescing client only refreshes on notifications. It must agree
+        // with a direct snapshot each time it processes the pending changes.
+        let poll = step.is_multiple_of(7);
+        if poll {
+            for id in s.take_changed() {
+                let snap = s.snapshot(id, now).unwrap();
+                displayed.insert(id, (snap.data_revision, snap.phase));
+            }
+        }
         for (id, key, last) in &mut views {
             let snap = s.snapshot(*id, now).unwrap();
+            if poll {
+                let expected = (snap.data_revision, snap.phase);
+                assert_eq!(displayed.get(id), Some(&expected), "step {step}");
+            }
             if let Some(value) = snap.value {
                 assert_eq!(value.0, *key);
                 assert!(last.is_none_or(|v| v <= value.1));
@@ -359,18 +378,17 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
             }
         }
     }
+    let end = t + ms(10_000);
     for (job, key, v) in jobs {
-        s.complete(job, Ok((key, v)));
+        s.complete_at(job, Ok((key, v)), end);
     }
-    while let Some(job) = s.take_ready(t + ms(10_000)) {
+    while let Some(job) = s.take_ready(end) {
         let key = *job.key();
-        s.complete(job, Ok((key, versions[key])));
+        s.complete_at(job, Ok((key, versions[key])), end);
     }
     for (id, key, _) in views {
-        assert_eq!(
-            s.snapshot(id, t + ms(10_000)).unwrap().value.as_deref(),
-            Some(&(key, versions[key]))
-        );
+        let value = s.snapshot(id, end).unwrap().value;
+        assert_eq!(value.as_deref(), Some(&(key, versions[key])));
     }
 }
 
@@ -551,5 +569,31 @@ fn repeated_invalidations_cannot_starve_a_visible_refresh() {
         for id in views {
             assert_eq!(s.snapshot(id, now).unwrap().value.as_deref(), Some(&7));
         }
+    }
+}
+
+#[test]
+fn two_busy_workers_leave_the_next_turn_to_the_waiting_key() {
+    let now = Instant::now();
+    for finish_first in [true, false] {
+        let mut s = Search::new(0);
+        for key in ["a", "b", "c"] {
+            s.observe(key, Options::default(), now);
+            let job = s.take_ready(now).unwrap();
+            assert!(s.complete_at(job, Ok(0), now));
+        }
+
+        // The clock never advances. Either worker may finish first.
+        s.invalidate(|_| true, now);
+        let a = s.take_ready(now).unwrap();
+        let b = s.take_ready(now).unwrap();
+        let started = [*a.key(), *b.key()];
+        s.invalidate(|_| true, now);
+        let (done, other) = if finish_first { (a, b) } else { (b, a) };
+        assert!(!s.complete_at(done, Ok(1), now));
+        let next = s.take_ready(now).unwrap();
+        assert!(!started.contains(next.key()));
+        assert!(!s.complete_at(other, Ok(1), now));
+        assert!(s.complete_at(next, Ok(2), now));
     }
 }

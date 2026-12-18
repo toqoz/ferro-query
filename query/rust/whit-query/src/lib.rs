@@ -106,6 +106,8 @@ struct Watch<K, V> {
     options: Options,
     previous: Option<Data<V>>,
     due: Instant,
+    // Dispatch count when this observer began waiting for a turn.
+    waiting_since: u64,
     dirty: bool,
 }
 
@@ -148,6 +150,7 @@ pub struct Store<K, V, E> {
     watches: HashMap<Observer, Watch<K, V>>,
     speculative: VecDeque<(K, Instant)>,
     idle_limit: usize,
+    dispatches: u64,
     paused: bool,
     pub last_read: Option<Duration>,
 }
@@ -161,6 +164,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             watches: HashMap::new(),
             speculative: VecDeque::new(),
             idle_limit,
+            dispatches: 0,
             paused: false,
             last_read: None,
         }
@@ -224,6 +228,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 options,
                 previous: None,
                 due: now,
+                waiting_since: self.dispatches,
                 dirty: true,
             },
         );
@@ -263,6 +268,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                     options,
                     previous: if cached { None } else { previous },
                     due,
+                    waiting_since: self.dispatches,
                     dirty: true,
                 },
             )
@@ -336,11 +342,15 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 continue;
             }
             e.generation += 1;
-            e.stale = true;
             for w in self.watches.values_mut().filter(|w| &w.key == key) {
+                // Coalescing another write must not make a waiting key younger.
+                if !e.stale {
+                    w.waiting_since = self.dispatches;
+                }
                 w.due = now;
                 w.dirty = true;
             }
+            e.stale = true;
         }
     }
 
@@ -415,11 +425,8 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             .pending()
             .filter(|w| w.due <= now)
             .min_by_key(|w| {
-                (
-                    self.entries[&w.key].data.is_some(),
-                    w.due,
-                    self.entries[&w.key].last_used,
-                )
+                let e = &self.entries[&w.key];
+                (e.data.is_some(), w.waiting_since, w.due, e.last_used)
             })
             .map(|w| w.key.clone());
         let key = match visible {
@@ -441,7 +448,10 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let cancellation = Arc::new(AtomicBool::new(false));
         e.running = Some(cancellation.clone());
         e.panicked = false;
+        // Count starts, not completions: a second worker may be available now.
+        self.dispatches += 1;
         for w in self.watches.values_mut().filter(|w| w.key == key) {
+            w.waiting_since = self.dispatches;
             w.dirty = true;
         }
         Some(Job {
