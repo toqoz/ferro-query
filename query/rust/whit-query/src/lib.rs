@@ -117,7 +117,7 @@ struct Entry<V, E> {
     panicked: bool,
     barrier: u64,
     stale: bool,
-    // Dispatch count at the start of a shared wait. None when unobserved.
+    // Turn when shared demand began waiting. None when unobserved.
     waiting_since: Option<u64>,
     last_used: u64,
 }
@@ -151,7 +151,7 @@ pub struct Store<K, V, E> {
     watches: HashMap<Observer, Watch<K, V>>,
     speculative: VecDeque<(K, Instant)>,
     idle_limit: usize,
-    dispatches: u64,
+    turn: u64,
     paused: bool,
     pub last_read: Option<Duration>,
 }
@@ -165,7 +165,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             watches: HashMap::new(),
             speculative: VecDeque::new(),
             idle_limit,
-            dispatches: 0,
+            turn: 0,
             paused: false,
             last_read: None,
         }
@@ -215,7 +215,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     fn attach(&mut self, key: &K) -> &Entry<V, E> {
         self.remove_hint(key);
         let entry = self.entries.entry(key.clone()).or_insert_with(Entry::new);
-        entry.waiting_since.get_or_insert(self.dispatches);
+        entry.waiting_since.get_or_insert(self.turn);
         entry.last_used = unique_id();
         entry
     }
@@ -348,7 +348,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             e.generation += 1;
             // Start a wait on the first write. Later writes keep its place.
             if !e.stale {
-                e.waiting_since = e.waiting_since.map(|_| self.dispatches);
+                e.waiting_since = e.waiting_since.map(|_| self.turn);
             }
             e.stale = true;
             for w in self.watches.values_mut().filter(|w| &w.key == key) {
@@ -452,9 +452,8 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let cancellation = Arc::new(AtomicBool::new(false));
         e.running = Some(cancellation.clone());
         e.panicked = false;
-        // Advance the turn at dispatch, even when workers share a timestamp.
-        self.dispatches += 1;
-        e.waiting_since = e.waiting_since.map(|_| self.dispatches);
+        // Separate current waiters from new demand before another worker starts.
+        self.turn += 1;
         for w in self.watches.values_mut().filter(|w| w.key == key) {
             w.dirty = true;
         }
@@ -487,6 +486,10 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         self.last_read = Some(now.saturating_duration_since(job.started));
         let e = self.entries.get_mut(&job.key).unwrap();
         e.running = None;
+        // A read can only rejoin the queue now. Keys that became ready
+        // during I/O must also get a turn before this key runs again.
+        self.turn += 1;
+        e.waiting_since = e.waiting_since.map(|_| self.turn);
         // An operation that ignored the signal can still populate the cache.
         // Never expose its cancellation error to a returning observer.
         let cancelled_error =

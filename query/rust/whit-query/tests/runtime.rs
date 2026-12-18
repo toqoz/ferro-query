@@ -536,15 +536,17 @@ fn observe_warm(s: &mut Search, key: &'static str, now: Instant) -> Observer {
 
 #[test]
 fn repeated_invalidations_cannot_starve_a_visible_refresh() {
-    // One free worker, two visible keys with data. During each of six reads,
-    // invalidate both keys together, A then B, or B then A (3^6 schedules).
-    for schedule in 0..3_u32.pow(6) {
+    // B either waits from the start or becomes stale during A's first read.
+    // During each read invalidate both keys together, A then B, or B then A.
+    let schedules = 3_u32.pow(6);
+    for schedule in 0..2 * schedules {
         let mut now = Instant::now();
         let mut s = Search::new(0);
         let views = ["a", "b"].map(|key| observe_warm(&mut s, key, now));
-        s.invalidate(|_| true, now);
+        let both_due = schedule < schedules;
+        s.invalidate(|key| both_due || *key == "a", now);
 
-        let mut choices = schedule;
+        let mut choices = schedule % schedules;
         let mut job = s.take_ready(now).unwrap();
         for step in 1..=6 {
             let key = *job.key();
@@ -638,4 +640,29 @@ fn a_cached_key_does_not_accumulate_turns_while_unobserved() {
     let next = s.take_ready(now).unwrap();
     assert_eq!(*next.key(), "a");
     assert!(s.complete_at(next, Ok(1), now));
+}
+
+#[test]
+fn a_second_worker_prefers_a_key_already_waiting_at_the_first_dispatch() {
+    let now = Instant::now();
+    let mut s = Search::new(0);
+    // C would win a tie with B by observation order.
+    for key in ["a", "c", "b"] {
+        observe_warm(&mut s, key, now);
+    }
+    s.invalidate(|key| *key != "c", now);
+    let a = s.take_ready(now).unwrap();
+    assert_eq!(*a.key(), "a");
+    s.invalidate(|_| true, now);
+    let b = s.take_ready(now).unwrap();
+    assert_eq!(*b.key(), "b");
+    assert!(!s.complete_at(a, Ok(1), now));
+    let c = s.take_ready(now).unwrap();
+    assert_eq!(*c.key(), "c");
+    assert!(s.complete_at(b, Ok(2), now));
+    assert!(s.complete_at(c, Ok(2), now));
+    let retry = s.take_ready(now).unwrap();
+    assert_eq!(*retry.key(), "a");
+    assert!(s.complete_at(retry, Ok(2), now));
+    assert!(s.take_ready(now).is_none());
 }
