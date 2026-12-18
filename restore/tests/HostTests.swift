@@ -54,6 +54,43 @@ struct HostTests {
         await opened.close(.discard)
     }
 
+    @Test(arguments: [Session.CloseDisposition.save, .discard], [false, true])
+    func ownerChangeHonorsDisposition(disposition: Session.CloseDisposition,
+                                      duringOpen: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = HostController<VisitID?>()
+        let visit = VisitID()
+        let a = file
+        let b = directory.appendingPathComponent("B.json")
+        let original = try await Session.open(at: a, initial: visit)
+        await original.close()
+        try #require(FileManager.default.fileExists(atPath: a.path))
+
+        var switching: Task<Void, Never>?
+        func switchToB() {
+            switching = host.transition(owner: "B", disposition: disposition) {
+                try await Session.open(at: b, initial: nil)
+            }
+        }
+        await host.transition(owner: "A", disposition: .save) {
+            let session = try await Session.open(at: a, initial: nil)
+            // Switch after acquiring the lease but before publishing the session.
+            if duringOpen { switchToB() }
+            return session
+        }.value
+        if !duringOpen { switchToB() }
+        let change = try #require(switching)
+        await change.value
+        #expect(host.owner == "B")
+        let active = try #require(host.session)
+        await active.close(.discard)
+
+        let reopened = try await Session.open(at: a, initial: nil)
+        #expect(reopened.recovery == nil)
+        #expect(reopened.navigation == (disposition == .discard ? nil : visit))
+        await reopened.close(.discard)
+    }
+
     @Test func quickOwnerSwitchWaitsForTheOldLease() async throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         let host = HostController<VisitID?>()
