@@ -106,8 +106,6 @@ struct Watch<K, V> {
     options: Options,
     previous: Option<Data<V>>,
     due: Instant,
-    // Dispatch count when this observer began waiting for a turn.
-    waiting_since: u64,
     dirty: bool,
 }
 
@@ -119,6 +117,8 @@ struct Entry<V, E> {
     panicked: bool,
     barrier: u64,
     stale: bool,
+    // Dispatch count at the start of a shared wait. None when unobserved.
+    waiting_since: Option<u64>,
     last_used: u64,
 }
 
@@ -132,6 +132,7 @@ impl<V, E> Entry<V, E> {
             panicked: false,
             barrier: 0,
             stale: true,
+            waiting_since: None,
             last_used: 0,
         }
     }
@@ -214,6 +215,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     fn attach(&mut self, key: &K) -> &Entry<V, E> {
         self.remove_hint(key);
         let entry = self.entries.entry(key.clone()).or_insert_with(Entry::new);
+        entry.waiting_since.get_or_insert(self.dispatches);
         entry.last_used = unique_id();
         entry
     }
@@ -228,7 +230,6 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 options,
                 previous: None,
                 due: now,
-                waiting_since: self.dispatches,
                 dirty: true,
             },
         );
@@ -268,7 +269,6 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                     options,
                     previous: if cached { None } else { previous },
                     due,
-                    waiting_since: self.dispatches,
                     dirty: true,
                 },
             )
@@ -295,7 +295,11 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let active: HashSet<_> = self.watches.values().map(|w| &w.key).collect();
         let mut idle = Vec::new();
         self.entries.retain(|key, entry| {
-            if entry.running.is_some() || active.contains(key) {
+            if active.contains(key) {
+                return true;
+            }
+            entry.waiting_since = None;
+            if entry.running.is_some() {
                 return true;
             }
             if entry.data.is_none() || self.idle_limit == 0 {
@@ -342,15 +346,15 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 continue;
             }
             e.generation += 1;
+            // Start a wait on the first write. Later writes keep its place.
+            if !e.stale {
+                e.waiting_since = e.waiting_since.map(|_| self.dispatches);
+            }
+            e.stale = true;
             for w in self.watches.values_mut().filter(|w| &w.key == key) {
-                // Coalescing another write must not make a waiting key younger.
-                if !e.stale {
-                    w.waiting_since = self.dispatches;
-                }
                 w.due = now;
                 w.dirty = true;
             }
-            e.stale = true;
         }
     }
 
@@ -426,7 +430,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             .filter(|w| w.due <= now)
             .min_by_key(|w| {
                 let e = &self.entries[&w.key];
-                (e.data.is_some(), w.waiting_since, w.due, e.last_used)
+                (e.data.is_some(), e.waiting_since, w.due, e.last_used)
             })
             .map(|w| w.key.clone());
         let key = match visible {
@@ -448,10 +452,10 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let cancellation = Arc::new(AtomicBool::new(false));
         e.running = Some(cancellation.clone());
         e.panicked = false;
-        // Count starts, not completions: a second worker may be available now.
+        // Advance the turn at dispatch, even when workers share a timestamp.
         self.dispatches += 1;
+        e.waiting_since = e.waiting_since.map(|_| self.dispatches);
         for w in self.watches.values_mut().filter(|w| w.key == key) {
-            w.waiting_since = self.dispatches;
             w.dirty = true;
         }
         Some(Job {

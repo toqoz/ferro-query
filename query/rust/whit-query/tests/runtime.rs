@@ -2,7 +2,7 @@ use std::{
     sync::{Arc, atomic::Ordering::Acquire},
     time::{Duration, Instant},
 };
-use whit_query::{Options, Phase, Scope, Store};
+use whit_query::{Observer, Options, Phase, Scope, Store};
 
 type Search = Store<&'static str, u32, &'static str>;
 
@@ -526,6 +526,14 @@ fn continuous_writes_allow_progress_but_discard_fences_off_old_data() {
     assert!(s.snapshot(id, now).unwrap().value.is_none());
 }
 
+fn observe_warm(s: &mut Search, key: &'static str, now: Instant) -> Observer {
+    let id = s.observe(key, Options::default(), now);
+    let job = s.take_ready(now).unwrap();
+    assert_eq!(*job.key(), key);
+    assert!(s.complete_at(job, Ok(0), now));
+    id
+}
+
 #[test]
 fn repeated_invalidations_cannot_starve_a_visible_refresh() {
     // One free worker, two visible keys with data. During each of six reads,
@@ -533,12 +541,7 @@ fn repeated_invalidations_cannot_starve_a_visible_refresh() {
     for schedule in 0..3_u32.pow(6) {
         let mut now = Instant::now();
         let mut s = Search::new(0);
-        let views = ["a", "b"].map(|key| {
-            let id = s.observe(key, Options::default(), now);
-            let job = s.take_ready(now).unwrap();
-            assert!(s.complete_at(job, Ok(0), now));
-            id
-        });
+        let views = ["a", "b"].map(|key| observe_warm(&mut s, key, now));
         s.invalidate(|_| true, now);
 
         let mut choices = schedule;
@@ -578,9 +581,7 @@ fn two_busy_workers_leave_the_next_turn_to_the_waiting_key() {
     for finish_first in [true, false] {
         let mut s = Search::new(0);
         for key in ["a", "b", "c"] {
-            s.observe(key, Options::default(), now);
-            let job = s.take_ready(now).unwrap();
-            assert!(s.complete_at(job, Ok(0), now));
+            observe_warm(&mut s, key, now);
         }
 
         // The clock never advances. Either worker may finish first.
@@ -596,4 +597,23 @@ fn two_busy_workers_leave_the_next_turn_to_the_waiting_key() {
         assert!(!s.complete_at(other, Ok(1), now));
         assert!(s.complete_at(next, Ok(2), now));
     }
+}
+
+#[test]
+fn a_visible_key_keeps_its_turn_when_observers_overlap() {
+    let now = Instant::now();
+    let mut s = Search::new(1);
+    let [a, b] = ["a", "b"].map(|key| observe_warm(&mut s, key, now));
+    s.invalidate(|_| true, now);
+    let job = s.take_ready(now).unwrap();
+    let (waiting, old) = if *job.key() == "a" { ("b", b) } else { ("a", a) };
+
+    // The second view takes over before the first disappears.
+    s.observe(waiting, Options::default(), now);
+    s.unsubscribe(old);
+    s.invalidate(|_| true, now);
+    assert!(!s.complete_at(job, Ok(1), now));
+    let next = s.take_ready(now).unwrap();
+    assert_eq!(*next.key(), waiting);
+    assert!(s.complete_at(next, Ok(2), now));
 }
