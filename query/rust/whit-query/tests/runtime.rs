@@ -606,7 +606,11 @@ fn a_visible_key_keeps_its_turn_when_observers_overlap() {
     let [a, b] = ["a", "b"].map(|key| observe_warm(&mut s, key, now));
     s.invalidate(|_| true, now);
     let job = s.take_ready(now).unwrap();
-    let (waiting, old) = if *job.key() == "a" { ("b", b) } else { ("a", a) };
+    let (waiting, old) = if *job.key() == "a" {
+        ("b", b)
+    } else {
+        ("a", a)
+    };
 
     // The second view takes over before the first disappears.
     s.observe(waiting, Options::default(), now);
@@ -616,4 +620,22 @@ fn a_visible_key_keeps_its_turn_when_observers_overlap() {
     let next = s.take_ready(now).unwrap();
     assert_eq!(*next.key(), waiting);
     assert!(s.complete_at(next, Ok(2), now));
+}
+
+#[test]
+fn a_cached_key_does_not_accumulate_turns_while_unobserved() {
+    let now = Instant::now();
+    let mut s = Search::new(1);
+    let b = observe_warm(&mut s, "b", now);
+    s.invalidate(|_| true, now);
+    s.unsubscribe(b);
+
+    observe_warm(&mut s, "a", now);
+    s.invalidate(|_| true, now);
+    observe_warm(&mut s, "c", now);
+    s.observe("b", Options::default(), now);
+
+    let next = s.take_ready(now).unwrap();
+    assert_eq!(*next.key(), "a");
+    assert!(s.complete_at(next, Ok(1), now));
 }
