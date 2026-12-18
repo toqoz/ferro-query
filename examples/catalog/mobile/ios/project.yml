@@ -29,11 +29,17 @@ targets:
           cd "$SRCROOT/../.."
           # Cargo builds the CLI for macOS before Whit builds for the active SDK.
           unset SDKROOT CC CXX LD AR CFLAGS CXXFLAGS LDFLAGS MACOSX_DEPLOYMENT_TARGET
-          if ! command -v "$WHIT_CARGO" >/dev/null; then
-            echo "error: Cargo not found. Set WHIT_CARGO to the path of cargo in Xcode build settings." >&2
+          # Xcode launched from Finder may omit rustup's bin directory.
+          cargo_path="$(command -v "$WHIT_CARGO" || true)"
+          if [[ "$WHIT_CARGO" == cargo && ( ! -f "$cargo_path" || ! -x "$cargo_path" ) ]]; then
+            cargo_path="${CARGO_HOME:-$HOME/.cargo}/bin/cargo"
+            export PATH="${cargo_path%/*}${PATH:+:$PATH}"
+          fi
+          if [[ ! -f "$cargo_path" || ! -x "$cargo_path" ]]; then
+            echo "error: Cargo not found or not executable. Set WHIT_CARGO to the path of cargo in Xcode build settings." >&2
             exit 1
           fi
-          exec "$WHIT_CARGO" run --locked --manifest-path ../../Cargo.toml -p whit-build -- \
+          exec "$cargo_path" run --locked --manifest-path ../../Cargo.toml -p whit-build -- \
             build xcode --locked --manifest-path "$PWD/Cargo.toml"
         shell: /bin/bash
         basedOnDependencyAnalysis: false
@@ -50,7 +56,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        # Resolve the active toolchain from PATH; override for IDE-only setups.
+        # Prefer PATH, falling back to rustup's bin directory; override if needed.
         WHIT_CARGO: cargo
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         OTHER_SWIFT_FLAGS: '$(inherited) -Xcc "-fmodule-map-file=$(DERIVED_FILE_DIR)/whit/swift/whit_catalogFFI.modulemap"'

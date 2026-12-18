@@ -24,10 +24,11 @@ open ios/Catalog.xcodeproj
 
 Select a simulator or configure a signing team for a physical device, then press
 Run. The [build phase](ios/project.yml) runs `whit build xcode --locked` from the
-component directory, using the `WHIT_CARGO` build setting (default: `cargo`
-from PATH). If Xcode does not inherit the Rust toolchain's PATH, set
-`WHIT_CARGO` to the absolute path of your project's Cargo executable. Whit
-reads `PLATFORM_NAME`, `ARCHS` and `CONFIGURATION`
+component directory. The `WHIT_CARGO` build setting defaults to `cargo` on
+PATH. If Xcode was launched from Finder or Dock and Cargo is not on PATH,
+the phase also checks `${CARGO_HOME:-$HOME/.cargo}/bin/cargo`. For a custom
+installation, set `WHIT_CARGO` to the absolute path of the desired Cargo
+executable. Whit reads `PLATFORM_NAME`, `ARCHS` and `CONFIGURATION`
 and writes to `$DERIVED_FILE_DIR/whit` unless `--out-dir` is set. Release uses
 Cargo release mode. For custom configurations, pass `--release` when appropriate.
 The project uses the local `WhitQuery` and `WhitRestore` Swift package
