@@ -507,3 +507,49 @@ fn continuous_writes_allow_progress_but_discard_fences_off_old_data() {
     assert!(!s.complete(late, Ok(51)));
     assert!(s.snapshot(id, now).unwrap().value.is_none());
 }
+
+#[test]
+fn repeated_invalidations_cannot_starve_a_visible_refresh() {
+    // One free worker, two visible keys with data. During each of six reads,
+    // invalidate both keys together, A then B, or B then A (3^6 schedules).
+    for schedule in 0..3_u32.pow(6) {
+        let mut now = Instant::now();
+        let mut s = Search::new(0);
+        let views = ["a", "b"].map(|key| {
+            let id = s.observe(key, Options::default(), now);
+            let job = s.take_ready(now).unwrap();
+            assert!(s.complete_at(job, Ok(0), now));
+            id
+        });
+        s.invalidate(|_| true, now);
+
+        let mut choices = schedule;
+        let mut job = s.take_ready(now).unwrap();
+        for step in 1..=6 {
+            let key = *job.key();
+            now += ms(1);
+            match choices % 3 {
+                0 => s.invalidate(|_| true, now),
+                order => {
+                    let first = if order == 1 { "a" } else { "b" };
+                    s.invalidate(|k| *k == first, now);
+                    now += ms(1);
+                    s.invalidate(|k| *k != first, now);
+                }
+            }
+            choices /= 3;
+            assert!(!s.complete_at(job, Ok(step), now));
+            job = s.take_ready(now).unwrap();
+            assert_ne!(*job.key(), key, "schedule {schedule}, step {step}");
+        }
+
+        // After writes stop, both observers must catch up in two completions.
+        assert!(s.complete_at(job, Ok(7), now));
+        let last = s.take_ready(now).unwrap();
+        assert!(s.complete_at(last, Ok(7), now));
+        assert!(s.take_ready(now).is_none());
+        for id in views {
+            assert_eq!(s.snapshot(id, now).unwrap().value.as_deref(), Some(&7));
+        }
+    }
+}
