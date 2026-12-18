@@ -380,7 +380,7 @@ public final class Restoration<Navigation: Codable & Equatable & Sendable> {
                     do { try await ContinuousClock().sleep(until: wake) }
                     catch { return }
                     guard !Task.isCancelled else { return }
-                    _ = self?.send(.timer)
+                    self?.send(.timer)
                 }
             }
         }
