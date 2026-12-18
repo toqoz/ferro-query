@@ -14,7 +14,7 @@ struct SavePolicy: Equatable, Sendable {
     struct Write: Equatable, Sendable {
         enum Kind: Equatable, Sendable { case automatic, flush, sharedRetry }
         let revision: UInt64
-        let retries: Int
+        var retries: Int
         var kind: Kind
     }
 
@@ -82,7 +82,10 @@ struct SavePolicy: Equatable, Sendable {
             report = .pending
         case .invalidNavigation:
             next.revision += 1
-            if let write {
+            if var write {
+                // A subsequent valid edit starts a fresh retry budget even if
+                // this attempt hasn't returned from the archive yet.
+                write.retries = 0
                 next.phase = .writing(write, next: nil)
             } else {
                 next.phase = .failed
@@ -127,6 +130,10 @@ struct SavePolicy: Equatable, Sendable {
     private mutating func finish(_ attempt: Write, batch: Batch?, outcome: Outcome,
                                  at now: Instant) -> Report {
         let current = revision == attempt.revision
+        if case .ioFailure = outcome, attempt.kind == .flush {
+            start(.sharedRetry, retries: attempt.retries)
+            return current ? .failed : .unchanged
+        }
         if !current, batch == nil {
             // A newer navigation could not be encoded. Keep its diagnostic.
             phase = .failed
@@ -139,9 +146,7 @@ struct SavePolicy: Equatable, Sendable {
         case .encodingFailure:
             phase = batch.map(Phase.waiting) ?? .failed
         case .ioFailure:
-            if attempt.kind == .flush {
-                start(.sharedRetry, retries: attempt.retries)
-            } else if attempt.retries < retryDelays.count {
+            if attempt.retries < retryDelays.count {
                 phase = .backoff(until: now + retryDelays[attempt.retries], retries: attempt.retries + 1)
             } else {
                 phase = .failed

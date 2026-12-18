@@ -86,6 +86,25 @@ struct SavePolicyTests {
         #expect(failed.state.write == nil)
     }
 
+    @Test func validNavigationAfterEncodingFailureHasAFreshRetryBudget() {
+        let single = SavePolicy(debounce: .zero, maximumDelay: .zero, retryDelays: [.seconds(1)])
+        let writing = single.transition(.navigationChanged, at: start).state
+        let backoff = writing.transition(.completed(.ioFailure), at: start).state
+        let now = start + .seconds(1)
+        let retry = backoff.transition(.timer, at: now).state
+        #expect(retry.write?.retries == 1)
+
+        // The last retry is still running as navigation first fails to
+        // encode and then becomes valid again. Its failure belongs to v1.
+        let invalid = retry.transition(.invalidNavigation, at: now).state
+        let valid = invalid.transition(.navigationChanged, at: now).state
+        let failure = valid.transition(.completed(.ioFailure), at: now)
+        #expect(failure.report == .unchanged)
+        let wake = now + .seconds(1)
+        #expect(failure.state.deadline == wake)
+        #expect(failure.state.transition(.timer, at: wake).state.write?.revision == 3)
+    }
+
     @Test func closeAbsorbsLateCompletionsAndTimers() {
         let pending = policy.transition(.fieldChanged, at: start).state
         let writing = pending.transition(.flush, at: start).state
