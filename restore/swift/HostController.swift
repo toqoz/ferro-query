@@ -10,7 +10,13 @@ final class HostController<Navigation: Codable & Equatable & Sendable> {
     private(set) var session: Session?
     private(set) var error: (any Error)?
     @ObservationIgnored private var tail: Task<Void, Never>?
-    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var current: Request?
+
+    // Only the immediate successor decides how to close this request's session,
+    // even if several owner changes arrive while open() is suspended.
+    @MainActor private final class Request {
+        var closeDisposition: Session.CloseDisposition?
+    }
 
     func transition(owner: String, disposition: Session.CloseDisposition,
                     open: @escaping @MainActor () async throws -> Session) -> Task<Void, Never> {
@@ -23,8 +29,9 @@ final class HostController<Navigation: Codable & Equatable & Sendable> {
 
     private func begin(owner: String?, disposition: Session.CloseDisposition,
                        open: (@MainActor () async throws -> Session)?) -> Task<Void, Never> {
-        generation += 1
-        let token = generation
+        current?.closeDisposition = disposition
+        let request = Request()
+        current = request
         let previous = tail
         let outgoing = session
         self.owner = owner
@@ -33,16 +40,16 @@ final class HostController<Navigation: Codable & Equatable & Sendable> {
         let work = Task {
             await previous?.value
             await outgoing?.close(disposition)
-            guard token == generation, let open else { return }
+            guard request.closeDisposition == nil, let open else { return }
             do {
                 let next = try await open()
-                guard token == generation else {
-                    await next.close()
+                if let disposition = request.closeDisposition {
+                    await next.close(disposition)
                     return
                 }
                 session = next
             } catch {
-                guard token == generation else { return }
+                guard request.closeDisposition == nil else { return }
                 self.error = error
             }
         }
