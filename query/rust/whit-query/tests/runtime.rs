@@ -2,7 +2,7 @@ use std::{
     sync::{Arc, atomic::Ordering::Acquire},
     time::{Duration, Instant},
 };
-use whit_query::{Options, Phase, Scope, Store};
+use whit_query::{Observer, Options, Phase, Scope, Store};
 
 type Search = Store<&'static str, u32, &'static str>;
 
@@ -313,6 +313,7 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
         .map(|k| (s.observe(k, Options::default(), t), k, None))
         .collect::<Vec<_>>();
     let mut jobs = Vec::new();
+    let mut displayed = std::collections::HashMap::new();
     let mut seed = 42_u64;
     let mut draw = |n: usize| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -335,7 +336,12 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
                 }
             }
             2 | 3 => {
-                if let Some(job) = s.take_ready(now) {
+                let due = s.next_deadline().is_some_and(|d| d <= now);
+                let ready = s.ready_priority(now).is_some();
+                let next = s.take_ready(now);
+                assert_eq!(due, ready, "deadline at step {step}");
+                assert_eq!(ready, next.is_some(), "dispatch at step {step}");
+                if let Some(job) = next {
                     let key = *job.key();
                     assert!(!jobs.iter().any(|(_, k, _)| *k == key));
                     jobs.push((job, key, versions[key]));
@@ -343,12 +349,25 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
             }
             _ if !jobs.is_empty() => {
                 let (job, key, v) = jobs.swap_remove(draw(jobs.len()));
-                assert_eq!(s.complete(job, Ok((key, v))), versions[key] == v);
+                assert_eq!(s.complete_at(job, Ok((key, v)), now), versions[key] == v);
             }
             _ => {}
         }
+        // A coalescing client only refreshes on notifications. It must agree
+        // with a direct snapshot each time it processes the pending changes.
+        let poll = step.is_multiple_of(7);
+        if poll {
+            for id in s.take_changed() {
+                let snap = s.snapshot(id, now).unwrap();
+                displayed.insert(id, (snap.data_revision, snap.phase));
+            }
+        }
         for (id, key, last) in &mut views {
             let snap = s.snapshot(*id, now).unwrap();
+            if poll {
+                let expected = (snap.data_revision, snap.phase);
+                assert_eq!(displayed.get(id), Some(&expected), "step {step}");
+            }
             if let Some(value) = snap.value {
                 assert_eq!(value.0, *key);
                 assert!(last.is_none_or(|v| v <= value.1));
@@ -359,18 +378,17 @@ fn shuffled_completions_never_publish_another_key_or_regress_a_generation() {
             }
         }
     }
+    let end = t + ms(10_000);
     for (job, key, v) in jobs {
-        s.complete(job, Ok((key, v)));
+        s.complete_at(job, Ok((key, v)), end);
     }
-    while let Some(job) = s.take_ready(t + ms(10_000)) {
+    while let Some(job) = s.take_ready(end) {
         let key = *job.key();
-        s.complete(job, Ok((key, versions[key])));
+        s.complete_at(job, Ok((key, versions[key])), end);
     }
     for (id, key, _) in views {
-        assert_eq!(
-            s.snapshot(id, t + ms(10_000)).unwrap().value.as_deref(),
-            Some(&(key, versions[key]))
-        );
+        let value = s.snapshot(id, end).unwrap().value;
+        assert_eq!(value.as_deref(), Some(&(key, versions[key])));
     }
 }
 
@@ -506,4 +524,145 @@ fn continuous_writes_allow_progress_but_discard_fences_off_old_data() {
     assert!(late.cancellation().load(Acquire));
     assert!(!s.complete(late, Ok(51)));
     assert!(s.snapshot(id, now).unwrap().value.is_none());
+}
+
+fn observe_warm(s: &mut Search, key: &'static str, now: Instant) -> Observer {
+    let id = s.observe(key, Options::default(), now);
+    let job = s.take_ready(now).unwrap();
+    assert_eq!(*job.key(), key);
+    assert!(s.complete_at(job, Ok(0), now));
+    id
+}
+
+#[test]
+fn repeated_invalidations_cannot_starve_a_visible_refresh() {
+    // B either waits from the start or becomes stale during A's first read.
+    // During each read invalidate both keys together, A then B, or B then A.
+    let schedules = 3_u32.pow(6);
+    for schedule in 0..2 * schedules {
+        let mut now = Instant::now();
+        let mut s = Search::new(0);
+        let views = ["a", "b"].map(|key| observe_warm(&mut s, key, now));
+        let both_due = schedule < schedules;
+        s.invalidate(|key| both_due || *key == "a", now);
+
+        let mut choices = schedule % schedules;
+        let mut job = s.take_ready(now).unwrap();
+        for step in 1..=6 {
+            let key = *job.key();
+            now += ms(1);
+            match choices % 3 {
+                0 => s.invalidate(|_| true, now),
+                order => {
+                    let first = if order == 1 { "a" } else { "b" };
+                    s.invalidate(|k| *k == first, now);
+                    now += ms(1);
+                    s.invalidate(|k| *k != first, now);
+                }
+            }
+            choices /= 3;
+            assert!(!s.complete_at(job, Ok(step), now));
+            job = s.take_ready(now).unwrap();
+            assert_ne!(*job.key(), key, "schedule {schedule}, step {step}");
+        }
+
+        // After writes stop, both observers must catch up in two completions.
+        assert!(s.complete_at(job, Ok(7), now));
+        let last = s.take_ready(now).unwrap();
+        assert!(s.complete_at(last, Ok(7), now));
+        assert!(s.take_ready(now).is_none());
+        for id in views {
+            assert_eq!(s.snapshot(id, now).unwrap().value.as_deref(), Some(&7));
+        }
+    }
+}
+
+#[test]
+fn two_busy_workers_leave_the_next_turn_to_the_waiting_key() {
+    let now = Instant::now();
+    for finish_first in [true, false] {
+        let mut s = Search::new(0);
+        for key in ["a", "b", "c"] {
+            observe_warm(&mut s, key, now);
+        }
+
+        // The clock never advances. Either worker may finish first.
+        s.invalidate(|_| true, now);
+        let a = s.take_ready(now).unwrap();
+        let b = s.take_ready(now).unwrap();
+        let started = [*a.key(), *b.key()];
+        s.invalidate(|_| true, now);
+        let (done, other) = if finish_first { (a, b) } else { (b, a) };
+        assert!(!s.complete_at(done, Ok(1), now));
+        let next = s.take_ready(now).unwrap();
+        assert!(!started.contains(next.key()));
+        assert!(!s.complete_at(other, Ok(1), now));
+        assert!(s.complete_at(next, Ok(2), now));
+    }
+}
+
+#[test]
+fn a_visible_key_keeps_its_turn_when_observers_overlap() {
+    let now = Instant::now();
+    let mut s = Search::new(1);
+    let [a, b] = ["a", "b"].map(|key| observe_warm(&mut s, key, now));
+    s.invalidate(|_| true, now);
+    let job = s.take_ready(now).unwrap();
+    let (waiting, old) = if *job.key() == "a" {
+        ("b", b)
+    } else {
+        ("a", a)
+    };
+
+    // The second view takes over before the first disappears.
+    s.observe(waiting, Options::default(), now);
+    s.unsubscribe(old);
+    s.invalidate(|_| true, now);
+    assert!(!s.complete_at(job, Ok(1), now));
+    let next = s.take_ready(now).unwrap();
+    assert_eq!(*next.key(), waiting);
+    assert!(s.complete_at(next, Ok(2), now));
+}
+
+#[test]
+fn a_cached_key_does_not_accumulate_turns_while_unobserved() {
+    let now = Instant::now();
+    let mut s = Search::new(1);
+    let b = observe_warm(&mut s, "b", now);
+    s.invalidate(|_| true, now);
+    s.unsubscribe(b);
+
+    observe_warm(&mut s, "a", now);
+    s.invalidate(|_| true, now);
+    observe_warm(&mut s, "c", now);
+    s.observe("b", Options::default(), now);
+
+    let next = s.take_ready(now).unwrap();
+    assert_eq!(*next.key(), "a");
+    assert!(s.complete_at(next, Ok(1), now));
+}
+
+#[test]
+fn a_second_worker_prefers_a_key_already_waiting_at_the_first_dispatch() {
+    let now = Instant::now();
+    let mut s = Search::new(0);
+    // C would win a tie with B by observation order.
+    for key in ["a", "c", "b"] {
+        observe_warm(&mut s, key, now);
+    }
+    s.invalidate(|key| *key != "c", now);
+    let a = s.take_ready(now).unwrap();
+    assert_eq!(*a.key(), "a");
+    s.invalidate(|_| true, now);
+    let b = s.take_ready(now).unwrap();
+    assert_eq!(*b.key(), "b");
+    assert!(!s.complete_at(a, Ok(1), now));
+    let c = s.take_ready(now).unwrap();
+    assert_eq!(*c.key(), "c");
+    assert!(s.complete_at(b, Ok(2), now));
+    assert!(s.complete_at(c, Ok(2), now));
+    let retry = s.take_ready(now).unwrap();
+    assert_eq!(*retry.key(), "a");
+    assert!(s.complete_at(retry, Ok(2), now));
+    assert!(s.take_ready(now).is_none());
 }

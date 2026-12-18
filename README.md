@@ -237,7 +237,7 @@ Workers can poll `job.cancellation()` with Acquire ordering. The flag is set whe
 
 The host owns time, worker capacity, and I/O. Serialize mutations to the store. Run user code and I/O outside its lock.
 
-1. Call `take_ready(now)` only when a worker is free. Missing values take priority over refreshes. Each key has at most one outstanding job.
+1. Call `take_ready(now)` only when a worker is free. Missing values take priority over refreshes. Each key has at most one outstanding job. If a read needs another pass, it rejoins behind same-priority keys already waiting when it finishes, including keys invalidated during the read. Repeated invalidations preserve a waiting key's place.
 2. Return every job to its originating store with `complete`, including failures. Switching keys drops queued demand. Already running work can finish and populate its own cache entry.
 3. Drain `take_changed()` for coalesced observer IDs. Read the latest `snapshot` on delivery. Compare its data revision to the value the consumer actually holds before copying data across a language boundary.
 4. Recompute `next_deadline()` after mutations. Arm a single timer for future work. When all workers are busy, wait for a completion. A paused store dispatches no new work.

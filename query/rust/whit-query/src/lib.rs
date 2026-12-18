@@ -117,6 +117,8 @@ struct Entry<V, E> {
     panicked: bool,
     barrier: u64,
     stale: bool,
+    // Turn when shared demand began waiting. None when unobserved.
+    waiting_since: Option<u64>,
     last_used: u64,
 }
 
@@ -130,6 +132,7 @@ impl<V, E> Entry<V, E> {
             panicked: false,
             barrier: 0,
             stale: true,
+            waiting_since: None,
             last_used: 0,
         }
     }
@@ -148,6 +151,7 @@ pub struct Store<K, V, E> {
     watches: HashMap<Observer, Watch<K, V>>,
     speculative: VecDeque<(K, Instant)>,
     idle_limit: usize,
+    turn: u64,
     paused: bool,
     pub last_read: Option<Duration>,
 }
@@ -161,6 +165,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             watches: HashMap::new(),
             speculative: VecDeque::new(),
             idle_limit,
+            turn: 0,
             paused: false,
             last_read: None,
         }
@@ -210,6 +215,7 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     fn attach(&mut self, key: &K) -> &Entry<V, E> {
         self.remove_hint(key);
         let entry = self.entries.entry(key.clone()).or_insert_with(Entry::new);
+        entry.waiting_since.get_or_insert(self.turn);
         entry.last_used = unique_id();
         entry
     }
@@ -289,7 +295,11 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let active: HashSet<_> = self.watches.values().map(|w| &w.key).collect();
         let mut idle = Vec::new();
         self.entries.retain(|key, entry| {
-            if entry.running.is_some() || active.contains(key) {
+            if active.contains(key) {
+                return true;
+            }
+            entry.waiting_since = None;
+            if entry.running.is_some() {
                 return true;
             }
             if entry.data.is_none() || self.idle_limit == 0 {
@@ -336,6 +346,10 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 continue;
             }
             e.generation += 1;
+            // Start a wait on the first write. Later writes keep its place.
+            if !e.stale {
+                e.waiting_since = e.waiting_since.map(|_| self.turn);
+            }
             e.stale = true;
             for w in self.watches.values_mut().filter(|w| &w.key == key) {
                 w.due = now;
@@ -415,11 +429,8 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             .pending()
             .filter(|w| w.due <= now)
             .min_by_key(|w| {
-                (
-                    self.entries[&w.key].data.is_some(),
-                    w.due,
-                    self.entries[&w.key].last_used,
-                )
+                let e = &self.entries[&w.key];
+                (e.data.is_some(), e.waiting_since, w.due, e.last_used)
             })
             .map(|w| w.key.clone());
         let key = match visible {
@@ -441,6 +452,8 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let cancellation = Arc::new(AtomicBool::new(false));
         e.running = Some(cancellation.clone());
         e.panicked = false;
+        // Separate current waiters from new demand before another worker starts.
+        self.turn += 1;
         for w in self.watches.values_mut().filter(|w| w.key == key) {
             w.dirty = true;
         }
@@ -473,6 +486,10 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         self.last_read = Some(now.saturating_duration_since(job.started));
         let e = self.entries.get_mut(&job.key).unwrap();
         e.running = None;
+        // A read can only rejoin the queue now. Keys that became ready
+        // during I/O must also get a turn before this key runs again.
+        self.turn += 1;
+        e.waiting_since = e.waiting_since.map(|_| self.turn);
         // An operation that ignored the signal can still populate the cache.
         // Never expose its cancellation error to a returning observer.
         let cancelled_error =
