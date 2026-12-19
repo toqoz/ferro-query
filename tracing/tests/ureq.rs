@@ -61,11 +61,6 @@ fn ureq_statuses_and_failures_are_classified() {
             }
             Err(error) => attempt.complete(ureq::failure(&error)),
         }
-
-        // The listener is gone after two responses.
-        let refused = Request::new(Method::Get, "notes.gone")
-            .send(|| agent.get("http://127.0.0.1:9/").call(), ureq::response);
-        assert!(refused.is_err());
     });
     let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
     let find = |name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_owned();
@@ -75,10 +70,32 @@ fn ureq_statuses_and_failures_are_classified() {
     let read = find("notes.read");
     assert!(read.contains("http.response.body.size=5"), "{read}");
     assert!(read.contains("outcome=\"ok\""), "{read}");
-    let gone = find("notes.gone");
-    assert!(gone.contains("error.type=\"connect\""), "{gone}");
+}
+
+#[test]
+fn connection_setup_failures_are_connect() {
+    use std::io::{Error, ErrorKind};
+    use whit_tracing::http::Response;
+    let connect =
+        |error: ::ureq::Error| matches!(ureq::failure(&error), Response::Failed(Failure::Connect));
+    assert!(connect(::ureq::Error::HostNotFound));
+    assert!(connect(::ureq::Error::ConnectionFailed));
+    // ureq 3 returns the last of these after trying every resolved address.
+    for kind in [
+        ErrorKind::ConnectionRefused,
+        ErrorKind::NetworkUnreachable,
+        ErrorKind::HostUnreachable,
+        ErrorKind::NetworkDown,
+        ErrorKind::AddrNotAvailable,
+    ] {
+        assert!(connect(::ureq::Error::Io(Error::from(kind))), "{kind:?}");
+    }
     assert!(matches!(
-        ureq::failure(&::ureq::Error::HostNotFound),
-        whit_tracing::http::Response::Failed(Failure::Connect)
+        ureq::failure(&::ureq::Error::Io(Error::from(ErrorKind::TimedOut))),
+        Response::Failed(Failure::Timeout)
+    ));
+    assert!(matches!(
+        ureq::failure(&::ureq::Error::Io(Error::from(ErrorKind::ConnectionReset))),
+        Response::Failed(Failure::Transport)
     ));
 }

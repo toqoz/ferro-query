@@ -27,7 +27,14 @@ pub fn failure(error: &Error) -> Response {
         Error::Io(e)
             if matches!(
                 e.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                // ureq 3 reports these when no resolved address can be reached,
+                // such as when a phone has no network.
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkDown
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::NotFound
             ) =>
         {
             Failure::Connect
