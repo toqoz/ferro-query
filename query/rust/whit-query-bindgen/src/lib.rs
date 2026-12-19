@@ -1,11 +1,13 @@
 //! Read compiled metadata without executing application code.
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
+use config::View;
 use heck::ToUpperCamelCase;
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fs;
 
 mod config;
+mod manifest;
 use uniffi_meta::{Metadata, MetadataGroup, Type};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,11 +16,12 @@ pub enum Language {
     Kotlin,
 }
 
-fn native(ty: &Type, lang: Language) -> Result<String> {
+/// A type as UniFFI spells it in the language of `view`.
+fn native(ty: &Type, view: &View) -> Result<String> {
     use Type::*;
-    let swift = matches!(lang, Language::Swift);
+    let swift = matches!(view.language, Language::Swift);
     let pair = |s: &str, k: &str| if swift { s.to_owned() } else { k.to_owned() };
-    let nested = |t: &Type| native(t, lang);
+    let nested = |t: &Type| native(t, view);
     Ok(match ty {
         UInt8 => pair("UInt8", "UByte"),
         UInt16 => pair("UInt16", "UShort"),
@@ -35,9 +38,15 @@ fn native(ty: &Type, lang: Language) -> Result<String> {
         Bytes => pair("Data", "ByteArray"),
         Timestamp => pair("Date", "java.time.Instant"),
         Duration => pair("TimeInterval", "java.time.Duration"),
-        Enum { name, .. } | Record { name, .. } | Object { name, .. } | Custom { name, .. } => {
-            name.to_upper_camel_case()
+        Enum { module_path, name }
+        | Record { module_path, name }
+        | Object {
+            module_path, name, ..
         }
+        | CallbackInterface { module_path, name }
+        | Custom {
+            module_path, name, ..
+        } => view.type_label(module_path, name),
         Optional { inner_type } => format!("{}?", nested(inner_type)?),
         Box { inner_type } => nested(inner_type)?,
         Sequence { inner_type } => {
@@ -52,7 +61,6 @@ fn native(ty: &Type, lang: Language) -> Result<String> {
             let (k, v) = (nested(key_type)?, nested(value_type)?);
             pair(&format!("[{k}: {v}]"), &format!("Map<{k}, {v}>"))
         }
-        other => bail!("unsupported binding type {other:?}"),
     })
 }
 
@@ -170,9 +178,9 @@ fn position_blocks(mut template: &str, enabled: bool) -> String {
 }
 
 impl Model<'_> {
-    fn render(&self, lang: Language, template: &str) -> Result<String> {
+    fn render(&self, view: &View, template: &str) -> Result<String> {
         let list = match self.value {
-            Type::Sequence { inner_type } if !self.paged => Some(native(inner_type, lang)?),
+            Type::Sequence { inner_type } if !self.paged => Some(native(inner_type, view)?),
             _ => None,
         };
         let item_key = list
@@ -189,7 +197,7 @@ impl Model<'_> {
                 "@ANCHOR@",
                 &self
                     .anchor
-                    .map(|ty| native(ty, lang))
+                    .map(|ty| native(ty, view))
                     .transpose()?
                     .unwrap_or_default(),
             )
@@ -197,13 +205,13 @@ impl Model<'_> {
             .replace("@PASS_KEY@", if list.is_some() { ", itemKey" } else { "" })
             .replace("@UPDATED@", reuse)
             .replace("@NAME@", &self.name.to_upper_camel_case())
-            .replace("@KEY@", &native(self.key, lang)?)
+            .replace("@KEY@", &native(self.key, view)?)
             .replace(
                 "@PLACEHOLDER@",
-                &format!("{}?", native(self.value, lang)?.trim_end_matches('?')),
+                &format!("{}?", native(self.value, view)?.trim_end_matches('?')),
             )
-            .replace("@VALUE@", &native(self.value, lang)?)
-            .replace("@ERROR@", &native(self.error, lang)?))
+            .replace("@VALUE@", &native(self.value, view)?)
+            .replace("@ERROR@", &native(self.error, view)?))
     }
 }
 
@@ -258,8 +266,8 @@ fn actions(group: &MetadataGroup) -> Result<Vec<Action<'_>>> {
 }
 
 impl Action<'_> {
-    fn render(&self, lang: Language, template: &str) -> Result<String> {
-        let (capture, call) = match (lang, self.traced) {
+    fn render(&self, view: &View, template: &str) -> Result<String> {
+        let (capture, call) = match (view.language, self.traced) {
             (Language::Swift, false) => ("", "command.runCommand(⟨input: ⟩input)"),
             (Language::Swift, true) => (
                 "let parent = WhitTracing.current\n        ",
@@ -275,13 +283,13 @@ impl Action<'_> {
             .replace("@CAPTURE@", capture)
             .replace("@CALL@", call)
             .replace("@NAME@", &self.name.to_upper_camel_case())
-            .replace("@INPUT@", &native(self.input, lang)?)
-            .replace("@ERROR@", &native(self.error, lang)?)
+            .replace("@INPUT@", &native(self.input, view)?)
+            .replace("@ERROR@", &native(self.error, view)?)
             .replace(
                 "@OUTPUT@",
                 &self
                     .output
-                    .map(|ty| native(ty, lang))
+                    .map(|ty| native(ty, view))
                     .transpose()?
                     .unwrap_or_else(|| "Void".into()),
             )
@@ -360,18 +368,20 @@ pub fn render(
             "warning: whit_tracing::export!() is in another crate. Move it next to the models to generate the native tracing helpers"
         );
     }
-    let library = library(&groups, config)?;
-    let target = Target::new(&library, group, &found, &writes);
+    let settings = settings(&groups, config)?;
+    let mut views = Vec::new();
     for &language in languages {
-        let conflicts = target.conflicts(&library, language, &found, &writes, trace)?;
-        if !conflicts.is_empty() {
+        let view = View::new(&groups, &settings, &group.namespace.crate_name, language)?;
+        let problems = problems(&view, &found, &writes, trace)?;
+        if !problems.is_empty() {
             bail!(
-                "uniffi.toml excludes or renames {} for {language:?}. The generated Whit files call these items by their UniFFI names",
-                conflicts.join(", ")
+                "uniffi.toml does not fit the generated Whit files:\n  {}",
+                problems.join("\n  ")
             );
         }
+        views.push(view);
     }
-    let files = sources(ns, &target, &found, &writes, trace, languages)?;
+    let files = sources(&views, &found, &writes, trace)?;
     println!(
         "Generated {} query models and {} actions for {ns}",
         found.len(),
@@ -398,28 +408,37 @@ pub fn render_tracing(
     let (Some((_, group)), None) = (traced.next(), traced.next()) else {
         return Ok(Vec::new());
     };
-    let library = library(&groups, config)?;
-    let target = Target::new(&library, group, &[], &[]);
-    let mut kept = Vec::new();
+    let settings = match settings(&groups, config) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("warning: skipping the native tracing helpers: {error:#}");
+            return Ok(Vec::new());
+        }
+    };
+    let mut views = Vec::new();
     for &language in languages {
-        let conflicts = target.conflicts(&library, language, &[], &[], true)?;
-        if conflicts.is_empty() {
-            kept.push(language);
-        } else {
-            eprintln!(
-                "warning: skipping the {language:?} tracing helpers because uniffi.toml excludes or renames {}",
-                conflicts.join(", ")
-            );
+        let checked = View::new(&groups, &settings, &group.namespace.crate_name, language)
+            .and_then(|view| Ok((problems(&view, &[], &[], true)?, view)));
+        match checked {
+            Ok((problems, view)) if problems.is_empty() => views.push(view),
+            Ok((problems, _)) => eprintln!(
+                "warning: skipping the {language:?} tracing helpers because uniffi.toml does not fit them:\n  {}",
+                problems.join("\n  ")
+            ),
+            Err(error) => {
+                eprintln!("warning: skipping the {language:?} tracing helpers: {error:#}")
+            }
         }
     }
-    sources(&group.namespace.name, &target, &[], &[], true, &kept)
+    sources(&views, &[], &[], true)
 }
 
-fn library<'a>(
-    groups: &'a std::collections::HashMap<String, MetadataGroup>,
+/// Read uniffi.toml for every crate in the library, as UniFFI finds it.
+fn settings(
+    groups: &HashMap<String, MetadataGroup>,
     config: &dyn Fn(&str) -> Option<Utf8PathBuf>,
-) -> Result<config::Library<'a>> {
-    let settings = groups
+) -> Result<HashMap<String, config::Settings>> {
+    groups
         .keys()
         .map(|name| {
             Ok((
@@ -427,88 +446,59 @@ fn library<'a>(
                 config::Settings::read(config(name).as_deref())?,
             ))
         })
-        .collect::<Result<_>>()?;
-    Ok(config::Library { groups, settings })
+        .collect()
 }
 
-/// How the generated files address the component's UniFFI bindings.
-#[derive(Default)]
-struct Target {
-    package: String,
-    kotlin_imports: Vec<String>,
-    omit_labels: bool,
-    user: BTreeSet<String>,
+fn file_name(language: Language) -> &'static str {
+    match language {
+        Language::Swift => "WhitModels.swift",
+        Language::Kotlin => "WhitModels.kt",
+    }
 }
 
-impl Target {
-    fn new(
-        library: &config::Library<'_>,
-        group: &MetadataGroup,
-        models: &[Model<'_>],
-        actions: &[Action<'_>],
-    ) -> Self {
-        let crate_name = group.namespace.crate_name.clone();
-        // The application's own types, which the files name but never open.
-        let mut types: Vec<&Type> = Vec::new();
-        for m in models {
-            types.extend([m.key, m.value, m.error]);
-            types.extend(m.anchor);
-        }
-        for a in actions {
-            types.extend([a.input, a.error]);
-            types.extend(a.output);
-        }
-        let mut user = BTreeSet::new();
-        for ty in &types {
-            config::named(ty, &mut |_, name| {
-                user.insert(name.to_owned());
-            });
-        }
-        Self {
-            package: library.package(&crate_name),
-            kotlin_imports: library.kotlin_imports(&crate_name, &types),
-            omit_labels: library.of(&crate_name).omit_labels(),
-            user,
-        }
-    }
+/// Settings that would make the generated files fail to compile: keys
+/// Whit does not know, and renames or exclusions of what the files use.
+fn problems(
+    view: &View,
+    models: &[Model<'_>],
+    actions: &[Action<'_>],
+    trace: bool,
+) -> Result<Vec<String>> {
+    let file = file_name(view.language);
+    let uses = manifest::uses(&view.component, view.language, models, actions, trace);
+    config::ensure_present(view, &uses)?;
+    let mut found: Vec<String> = view
+        .unknown()
+        .into_iter()
+        .map(|key| {
+            format!(
+                "{key} is not a UniFFI 0.33 setting, so Whit cannot tell whether it changes what {file} calls. Remove it, or update Whit if a newer UniFFI added it"
+            )
+        })
+        .collect();
+    found.extend(view.conflicts(&uses, file));
+    Ok(found)
+}
 
-    fn conflicts(
-        &self,
-        library: &config::Library<'_>,
-        language: Language,
-        models: &[Model<'_>],
-        actions: &[Action<'_>],
-        trace: bool,
-    ) -> Result<Vec<String>> {
-        let mut roots: Vec<String> = models.iter().map(|m| format!("{}Store", m.name)).collect();
-        roots.extend(actions.iter().map(|a| format!("{}Command", a.name)));
-        if trace || actions.iter().any(|a| a.traced) {
-            roots.extend(["WhitTrace".to_owned(), "WhitLogSink".to_owned()]);
+/// Resolve the label markers in Swift templates. `⟨label: ⟩` is an
+/// argument label at a call. `⟪_ ⟫` drops a parameter's label in a
+/// conformance. UniFFI omits both with omit_argument_labels.
+fn swift_labels(source: &str, omit: bool) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(i) = rest.find(['⟨', '⟪']) {
+        out.push_str(&rest[..i]);
+        let call = rest[i..].starts_with('⟨');
+        let close = if call { '⟩' } else { '⟫' };
+        let body = &rest[i + '⟨'.len_utf8()..];
+        let end = body.find(close).expect("unclosed label marker");
+        if call != omit {
+            out.push_str(&body[..end]);
         }
-        let deep = config::reachable(library.groups, &roots, &self.user)?;
-        library.conflicts(language, &deep, &self.user, self.omit_labels)
+        rest = &body[end + close.len_utf8()..];
     }
-
-    /// Resolve the label markers in Swift templates. `⟨label: ⟩` is an
-    /// argument label at a call. `⟪_ ⟫` drops a parameter's label in a
-    /// conformance. UniFFI omits both with omit_argument_labels.
-    fn swift(&self, source: &str) -> String {
-        let mut out = String::with_capacity(source.len());
-        let mut rest = source;
-        while let Some(i) = rest.find(['⟨', '⟪']) {
-            out.push_str(&rest[..i]);
-            let call = rest[i..].starts_with('⟨');
-            let close = if call { '⟩' } else { '⟫' };
-            let body = &rest[i + '⟨'.len_utf8()..];
-            let end = body.find(close).expect("unclosed label marker");
-            if call != self.omit_labels {
-                out.push_str(&body[..end]);
-            }
-            rest = &body[end + close.len_utf8()..];
-        }
-        out.push_str(rest);
-        out
-    }
+    out.push_str(rest);
+    out
 }
 
 /// Match the bridge from whit_tracing::export!() by the shape the helpers
@@ -540,33 +530,38 @@ fn exports_whit_trace(group: &MetadataGroup) -> bool {
 }
 
 fn sources(
-    ns: &str,
-    target: &Target,
+    views: &[View],
     models: &[Model<'_>],
     actions: &[Action<'_>],
     trace: bool,
-    languages: &[Language],
 ) -> Result<Vec<(Language, &'static str, String)>> {
     let mut files = Vec::new();
     let header = "// Generated by whit-query-bindgen. Regenerate after changing the Rust API.\n";
     // Without models or actions, skip the WhitQuery import and Compose file.
     let query = !models.is_empty() || !actions.is_empty();
-    let package = if target.package.is_empty() {
-        format!("uniffi.{ns}")
-    } else {
-        target.package.clone()
-    };
-    let imports: String = target
-        .kotlin_imports
-        .iter()
-        .map(|i| format!("{i}\n"))
-        .collect();
+    // The application's own types, which may live in other crates or be
+    // custom types that need imports.
+    let mut types: Vec<&Type> = Vec::new();
+    for m in models {
+        types.extend([m.key, m.value, m.error]);
+        types.extend(m.anchor);
+    }
+    for a in actions {
+        types.extend([a.input, a.error]);
+        types.extend(a.output);
+    }
     // Helpers depend only on WhitTrace, so custom exports can use them too.
     let trace = trace || actions.iter().any(|action| action.traced);
-    for &language in languages {
+    for view in views {
+        let language = view.language;
+        let imports: String = view
+            .imports(&types)
+            .iter()
+            .map(|i| format!("{i}\n"))
+            .collect();
         match language {
             Language::Swift => {
-                let mut swift = format!("{header}import Foundation\n");
+                let mut swift = format!("{header}import Foundation\n{imports}");
                 if query {
                     swift += "#if canImport(SwiftUI) || WHIT_OBSERVATION\nimport Observation\n#endif\n#if canImport(WhitQuery)\nimport WhitQuery\n#endif\n";
                 }
@@ -579,14 +574,16 @@ fn sources(
                     } else {
                         include_str!("query.swift")
                     };
-                    swift += &model.render(language, template)?;
+                    swift += &model.render(view, template)?;
                 }
                 for action in actions {
-                    swift += &action.render(language, include_str!("action.swift"))?;
+                    swift += &action.render(view, include_str!("action.swift"))?;
                 }
-                files.push((language, "WhitModels.swift", target.swift(&swift)));
+                let swift = swift_labels(&swift, view.omit_labels());
+                files.push((language, file_name(language), swift));
             }
             Language::Kotlin => {
+                let package = view.package(&view.component);
                 let mut kotlin = format!(
                     "{header}package {package}\n\n{}import kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.*\n{imports}",
                     if query { "import whit.query.*\n" } else { "" }
@@ -603,14 +600,14 @@ fn sources(
                     } else {
                         (include_str!("query.kt"), include_str!("state.kt"))
                     };
-                    kotlin += &model.render(language, flow)?;
-                    compose += &model.render(language, state)?;
+                    kotlin += &model.render(view, flow)?;
+                    compose += &model.render(view, state)?;
                 }
                 for action in actions {
-                    kotlin += &action.render(language, include_str!("action.kt"))?;
-                    compose += &action.render(language, include_str!("remember.kt"))?;
+                    kotlin += &action.render(view, include_str!("action.kt"))?;
+                    compose += &action.render(view, include_str!("remember.kt"))?;
                 }
-                files.push((language, "WhitModels.kt", kotlin));
+                files.push((language, file_name(language), kotlin));
                 if query {
                     files.push((language, "WhitCompose.kt", compose));
                 }
@@ -635,18 +632,12 @@ mod tests {
             position: false,
         };
         let render = |languages: &[Language]| {
-            sources(
-                "demo",
-                &Target::default(),
-                std::slice::from_ref(&model),
-                &[],
-                false,
-                languages,
-            )
-            .unwrap()
-            .into_iter()
-            .map(|(_, name, contents)| (name, contents))
-            .collect::<Vec<_>>()
+            let views: Vec<_> = languages.iter().map(|&l| View::plain(l, "demo")).collect();
+            sources(&views, std::slice::from_ref(&model), &[], false)
+                .unwrap()
+                .into_iter()
+                .map(|(_, name, contents)| (name, contents))
+                .collect::<Vec<_>>()
         };
         let mut files = render(&[Language::Swift]);
         assert_eq!(files.len(), 1);
@@ -843,32 +834,28 @@ mod tests {
     #[test]
     fn swift_label_markers_follow_omit_argument_labels() {
         let source = "f(⟨key: ⟩key) func g(⟪_ ⟫line: String)";
-        let labelled = Target::default();
-        assert_eq!(labelled.swift(source), "f(key: key) func g(line: String)");
-        let bare = Target {
-            omit_labels: true,
-            ..Target::default()
-        };
-        assert_eq!(bare.swift(source), "f(key) func g(_ line: String)");
+        assert_eq!(
+            swift_labels(source, false),
+            "f(key: key) func g(line: String)"
+        );
+        assert_eq!(swift_labels(source, true), "f(key) func g(_ line: String)");
     }
 
     #[test]
     fn exported_trace_emits_helpers_without_traced_commands() {
         let helpers = |trace| {
-            sources(
-                "demo",
-                &Target::default(),
-                &[],
-                &[],
-                trace,
-                &[Language::Swift, Language::Kotlin],
-            )
-            .unwrap()
-            .into_iter()
-            .map(|(_, _, contents)| {
-                contents.contains("enum WhitTracing") || contents.contains("fun currentWhitTrace")
-            })
-            .collect::<Vec<_>>()
+            let views = [
+                View::plain(Language::Swift, "demo"),
+                View::plain(Language::Kotlin, "demo"),
+            ];
+            sources(&views, &[], &[], trace)
+                .unwrap()
+                .into_iter()
+                .map(|(_, _, contents)| {
+                    contents.contains("enum WhitTracing")
+                        || contents.contains("fun currentWhitTrace")
+                })
+                .collect::<Vec<_>>()
         };
         assert_eq!(helpers(true), [true, true]);
         assert_eq!(helpers(false), [false, false]);
@@ -881,18 +868,24 @@ mod tests {
                 inner_type: Box::new(Type::UInt32),
             }),
         };
-        assert_eq!(native(&rows, Language::Swift).unwrap(), "[UInt32?]");
-        assert_eq!(native(&rows, Language::Kotlin).unwrap(), "List<UInt?>");
+        assert_eq!(
+            native(&rows, &View::plain(Language::Swift, "demo")).unwrap(),
+            "[UInt32?]"
+        );
+        assert_eq!(
+            native(&rows, &View::plain(Language::Kotlin, "demo")).unwrap(),
+            "List<UInt?>"
+        );
         let map = Type::Map {
             key_type: Box::new(Type::String),
             value_type: Box::new(rows),
         };
         assert_eq!(
-            native(&map, Language::Swift).unwrap(),
+            native(&map, &View::plain(Language::Swift, "demo")).unwrap(),
             "[String: [UInt32?]]"
         );
         assert_eq!(
-            native(&map, Language::Kotlin).unwrap(),
+            native(&map, &View::plain(Language::Kotlin, "demo")).unwrap(),
             "Map<String, List<UInt?>>"
         );
     }
@@ -913,10 +906,16 @@ mod tests {
                 position: false,
             };
             let flow = model
-                .render(Language::Kotlin, include_str!("query.kt"))
+                .render(
+                    &View::plain(Language::Kotlin, "demo"),
+                    include_str!("query.kt"),
+                )
                 .unwrap();
             let compose = model
-                .render(Language::Kotlin, include_str!("state.kt"))
+                .render(
+                    &View::plain(Language::Kotlin, "demo"),
+                    include_str!("state.kt"),
+                )
                 .unwrap();
             let enabled = value == &list;
             assert_eq!(flow.contains("reuseRows"), enabled);
@@ -941,13 +940,22 @@ mod tests {
                 position,
             };
             let swift = model
-                .render(Language::Swift, include_str!("pages.swift"))
+                .render(
+                    &View::plain(Language::Swift, "demo"),
+                    include_str!("pages.swift"),
+                )
                 .unwrap();
             let kotlin = model
-                .render(Language::Kotlin, include_str!("pages.kt"))
+                .render(
+                    &View::plain(Language::Kotlin, "demo"),
+                    include_str!("pages.kt"),
+                )
                 .unwrap();
             let compose = model
-                .render(Language::Kotlin, include_str!("lazy.kt"))
+                .render(
+                    &View::plain(Language::Kotlin, "demo"),
+                    include_str!("lazy.kt"),
+                )
                 .unwrap();
             assert_eq!(swift.contains("store.positionAnchor"), position);
             assert_eq!(kotlin.contains("store.positionAnchor"), position);

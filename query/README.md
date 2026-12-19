@@ -158,24 +158,34 @@ Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p query/kotlin build` from the 
 
 ## UniFFI settings
 
-Whit reads the component's `uniffi.toml` and applies UniFFI 0.33's own
-exclusion and rename passes to the compiled metadata. It then checks every
-type, constructor, method, field and variant that the generated files call.
-A setting that removes or renames one of them stops a query build with the
-item's name. A build without the query setting skips that language's
-tracing helpers with a warning. Your own key, value, input and error types
-are named in the generated files, so they must keep their names too.
+Whit reads `uniffi.toml` for each crate in the library, as UniFFI 0.33 does,
+and spells every name the way UniFFI's Swift and Kotlin generators do. Only
+the `[bindings.swift]` and `[bindings.kotlin]` sections are read, and only
+for the languages being generated. Without a `uniffi.toml`, or with settings
+that do not touch what the generated files use, Whit prints nothing.
 
 | Setting | Effect on the generated files |
 | --- | --- |
 | Kotlin `package_name` | Used for the generated files. |
 | Kotlin `external_packages` | Types from other crates are imported from their package. |
 | Swift `omit_argument_labels` | Calls and conformances omit labels to match. |
-| `rename`, `exclude` | Rejected only when they change an item the files call. |
-| Swift `module_name`, `ffi_module_name`, `ffi_module_filename`, `generate_module_map`, `link_frameworks` | None. Compile the files into the module of the Swift bindings. |
-| Kotlin `cdylib_name`, `android`, `android_cleaner`, `kotlin_target_version`, `java_8_compatible` | None. |
-| `omit_checksums`, `generate_immutable_records`, `mutable_records`, `custom_types`, Swift `omit_localized_error_conformance`, `generate_case_iterable_conformance`, `generate_codable_conformance` | None. Custom types remain type aliases with their own names. |
+| `rename` of your own types | Followed. Keys, values, inputs and errors use the new name. |
+| `custom_types` | Followed. Its `imports` are added to the generated files. |
+| `rename`, `exclude` of anything else | Allowed unless they change a member the generated files use (see below). |
+| Other UniFFI 0.33 keys, such as Swift `module_name` or Kotlin `cdylib_name` | None. Compile the Swift files into the module of the Swift bindings. |
 
-Any other key under `[bindings.swift]` or `[bindings.kotlin]` is an error,
-so a setting from a newer UniFFI cannot change the API unnoticed. Swift
-types from other crates must be compiled into the same module.
+Whit checks only the members its templates use: the `…Store`, `…Command`
+and `WhitTrace` methods and their Swift argument labels, the snapshot
+fields, and the payload, phase and outcome variants. Each message names the
+file, the setting, the member and the generated file that uses it.
+
+| When | Query build (`--query`, `whit query generate`) | Tracing helpers only |
+| --- | --- | --- |
+| No `uniffi.toml`, or only known settings that leave those members alone | Nothing | Nothing |
+| `rename` or `exclude` changes one of those members | Error. Remove that entry | Warning. That language's helpers are skipped |
+| An unknown key in the component's section for a generated language | Error. Remove it, or update Whit for a newer UniFFI | Warning. That language's helpers are skipped |
+| A value of the wrong type, such as `omit_argument_labels = "yes"`, which UniFFI also rejects | Error | Warning. That language's helpers are skipped |
+| A section for another language, such as `[bindings.python]` | Nothing | Nothing |
+
+Unknown keys are refused because UniFFI ignores keys it does not know, so a
+setting from a newer UniFFI could change the API without Whit noticing.

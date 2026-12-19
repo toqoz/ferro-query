@@ -1,79 +1,78 @@
-//! Apply a component's uniffi.toml the way UniFFI 0.33 does, and check that
-//! the generated files still match the API UniFFI emits.
-//!
-//! | Swift setting | Whit |
-//! | --- | --- |
-//! | `omit_argument_labels` | Supported. Calls and conformances follow it. |
-//! | `rename`, `exclude` | Rejected when they touch an item the generated files use. |
-//! | `module_name`, `ffi_module_name`, `ffi_module_filename`, `generate_module_map`, `link_frameworks` | Unrelated. The files compile into the module of the bindings. |
-//! | `omit_checksums`, `generate_immutable_records`, `mutable_records`, `omit_localized_error_conformance`, `generate_case_iterable_conformance`, `generate_codable_conformance`, `custom_types` | Unrelated. They change no name or call the files use. Custom types stay type aliases. |
-//!
-//! | Kotlin setting | Whit |
-//! | --- | --- |
-//! | `package_name` | Supported. The files use the component's package. |
-//! | `external_packages` | Supported. Types from other crates are imported from their package. |
-//! | `rename`, `exclude` | Rejected when they touch an item the generated files use. |
-//! | `cdylib_name`, `omit_checksums`, `generate_immutable_records`, `mutable_records`, `custom_types`, `android`, `android_cleaner`, `kotlin_target_version`, `java_8_compatible` | Unrelated. They change no name or call the files use. |
-//!
-//! Any other key under `[bindings.swift]` or `[bindings.kotlin]` is an error,
-//! so a setting from a newer UniFFI cannot silently change the API.
+//! Apply a component's uniffi.toml the way UniFFI 0.33 does, so the generated
+//! files call the API that UniFFI emits. See query/README.md#uniffi-settings
+//! for the user-facing table. Update `SWIFT_KEYS` and `KOTLIN_KEYS` together
+//! with that table when UniFFI is upgraded. A test pins the UniFFI version.
 use crate::Language;
 use anyhow::{Context, Result, bail};
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
+use heck::ToUpperCamelCase;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use uniffi_bindgen::interface::{ComponentInterface, apply_exclusions, rename};
-use uniffi_meta::{AsType, MetadataGroup, Type};
+use uniffi_meta::{MetadataGroup, Type};
 
-const SWIFT_KEYS: &[&str] = &[
-    "omit_argument_labels",
-    "rename",
+/// Every key of UniFFI 0.33's Swift configuration.
+pub(crate) const SWIFT_KEYS: &[&str] = &[
+    "custom_types",
     "exclude",
-    "module_name",
-    "ffi_module_name",
     "ffi_module_filename",
-    "generate_module_map",
-    "link_frameworks",
-    "omit_checksums",
-    "generate_immutable_records",
-    "mutable_records",
-    "omit_localized_error_conformance",
+    "ffi_module_name",
     "generate_case_iterable_conformance",
     "generate_codable_conformance",
-    "custom_types",
+    "generate_immutable_records",
+    "generate_module_map",
+    "link_frameworks",
+    "module_name",
+    "mutable_records",
+    "omit_argument_labels",
+    "omit_checksums",
+    "omit_localized_error_conformance",
+    "rename",
 ];
 
-const KOTLIN_KEYS: &[&str] = &[
-    "package_name",
-    "external_packages",
-    "rename",
-    "exclude",
-    "cdylib_name",
-    "omit_checksums",
-    "generate_immutable_records",
-    "mutable_records",
-    "custom_types",
+/// Every key of UniFFI 0.33's Kotlin configuration.
+pub(crate) const KOTLIN_KEYS: &[&str] = &[
     "android",
     "android_cleaner",
-    "kotlin_target_version",
+    "cdylib_name",
+    "custom_types",
+    "exclude",
+    "external_packages",
+    "generate_immutable_records",
     "java_8_compatible",
+    "kotlin_target_version",
+    "mutable_records",
+    "omit_checksums",
+    "package_name",
+    "rename",
 ];
 
-/// The settings of one language section.
+fn section_name(language: Language) -> &'static str {
+    match language {
+        Language::Swift => "swift",
+        Language::Kotlin => "kotlin",
+    }
+}
+
+/// One crate's uniffi.toml, read lazily per language so that a section for
+/// a language Whit does not generate is never examined.
+#[derive(Clone, Default)]
+pub(crate) struct Settings {
+    path: Option<Utf8PathBuf>,
+    table: toml::Table,
+}
+
+/// The parts of one language section that change the generated files.
 #[derive(Clone, Default)]
 pub(crate) struct Section {
+    path: String,
+    unknown: Vec<String>,
     rename: toml::Table,
     exclude: Vec<String>,
     omit_labels: bool,
     package: Option<String>,
     external: HashMap<String, String>,
-}
-
-/// The parsed uniffi.toml of one crate.
-#[derive(Clone, Default)]
-pub(crate) struct Settings {
-    swift: Section,
-    kotlin: Section,
+    custom_imports: HashMap<String, Vec<String>>,
 }
 
 impl Settings {
@@ -82,177 +81,422 @@ impl Settings {
             return Ok(Self::default());
         };
         let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-        Self::parse(&text).with_context(|| format!("reading {path}"))
-    }
-
-    pub(crate) fn parse(text: &str) -> Result<Self> {
-        let table: toml::Table = text.parse()?;
-        let section = |language: &str, keys: &[&str]| -> Result<Section> {
-            let Some(value) = table.get("bindings").and_then(|b| b.get(language)) else {
-                return Ok(Section::default());
-            };
-            let config = value
-                .as_table()
-                .with_context(|| format!("[bindings.{language}] must be a table"))?;
-            if let Some(key) = config.keys().find(|k| !keys.contains(&k.as_str())) {
-                bail!(
-                    "Whit does not know the UniFFI setting bindings.{language}.{key}. It may change the generated API"
-                );
-            }
-            let string = |key: &str| {
-                config
-                    .get(key)
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .map(|v| v.with_context(|| format!("{key} must be a string")))
-                    .transpose()
-            };
-            Ok(Section {
-                rename: match config.get("rename") {
-                    Some(v) => v.as_table().context("rename must be a table")?.clone(),
-                    None => toml::Table::new(),
-                },
-                exclude: match config.get("exclude") {
-                    Some(v) => v
-                        .as_array()
-                        .context("exclude must be a list")?
-                        .iter()
-                        .map(|e| {
-                            e.as_str()
-                                .map(str::to_owned)
-                                .context("exclude must list names")
-                        })
-                        .collect::<Result<_>>()?,
-                    None => Vec::new(),
-                },
-                omit_labels: match config.get("omit_argument_labels") {
-                    Some(v) => v
-                        .as_bool()
-                        .context("omit_argument_labels must be a boolean")?,
-                    None => false,
-                },
-                package: string("package_name")?,
-                external: match config.get("external_packages") {
-                    Some(v) => v
-                        .as_table()
-                        .context("external_packages must be a table")?
-                        .iter()
-                        .map(|(k, v)| {
-                            Ok((
-                                k.clone(),
-                                v.as_str().context("packages must be strings")?.to_owned(),
-                            ))
-                        })
-                        .collect::<Result<_>>()?,
-                    None => HashMap::new(),
-                },
-            })
-        };
+        let table = text.parse().with_context(|| format!("reading {path}"))?;
         Ok(Self {
-            swift: section("swift", SWIFT_KEYS)?,
-            kotlin: section("kotlin", KOTLIN_KEYS)?,
+            path: Some(path.to_owned()),
+            table,
         })
     }
 
-    fn section(&self, language: Language) -> &Section {
-        match language {
-            Language::Swift => &self.swift,
-            Language::Kotlin => &self.kotlin,
+    #[cfg(test)]
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        Ok(Self {
+            path: None,
+            table: text.parse()?,
+        })
+    }
+
+    pub(crate) fn section(&self, language: Language) -> Result<Section> {
+        let name = section_name(language);
+        let path = self
+            .path
+            .as_ref()
+            .map_or("uniffi.toml".into(), |p| p.to_string());
+        let Some(value) = self.table.get("bindings").and_then(|b| b.get(name)) else {
+            return Ok(Section {
+                path,
+                ..Section::default()
+            });
+        };
+        let place = format!("{path}: [bindings.{name}]");
+        let config = value
+            .as_table()
+            .with_context(|| format!("{place} must be a table"))?;
+        let keys = match language {
+            Language::Swift => SWIFT_KEYS,
+            Language::Kotlin => KOTLIN_KEYS,
+        };
+        let strings = |key: &str| -> Result<Vec<String>> {
+            match config.get(key) {
+                None => Ok(Vec::new()),
+                Some(v) => v
+                    .as_array()
+                    .with_context(|| format!("{place} {key} must be a list of strings"))?
+                    .iter()
+                    .map(|e| {
+                        e.as_str()
+                            .map(str::to_owned)
+                            .with_context(|| format!("{place} {key} must be a list of strings"))
+                    })
+                    .collect(),
+            }
+        };
+        let table = |key: &str| -> Result<toml::Table> {
+            match config.get(key) {
+                None => Ok(toml::Table::new()),
+                Some(v) => v
+                    .as_table()
+                    .cloned()
+                    .with_context(|| format!("{place} {key} must be a table")),
+            }
+        };
+        let mut custom_imports = HashMap::new();
+        for (ty, value) in table("custom_types")? {
+            let imports = match value.get("imports") {
+                None => Vec::new(),
+                Some(v) => v
+                    .as_array()
+                    .and_then(|a| a.iter().map(|e| e.as_str().map(str::to_owned)).collect())
+                    .with_context(|| {
+                        format!("{place} custom_types.{ty}.imports must list strings")
+                    })?,
+            };
+            custom_imports.insert(ty, imports);
         }
+        Ok(Section {
+            unknown: config
+                .keys()
+                .filter(|k| !keys.contains(&k.as_str()))
+                .cloned()
+                .collect(),
+            rename: table("rename")?,
+            exclude: strings("exclude")?,
+            omit_labels: match config.get("omit_argument_labels") {
+                None => false,
+                Some(v) => v.as_bool().with_context(|| {
+                    format!("{place} omit_argument_labels must be true or false")
+                })?,
+            },
+            package: match config.get("package_name") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .with_context(|| format!("{place} package_name must be a string"))?
+                        .to_owned(),
+                ),
+            },
+            external: table("external_packages")?
+                .into_iter()
+                .map(|(k, v)| {
+                    let package = v.as_str().with_context(|| {
+                        format!("{place} external_packages.{k} must be a string")
+                    })?;
+                    Ok((k, package.to_owned()))
+                })
+                .collect::<Result<_>>()?,
+            custom_imports,
+            path,
+        })
+    }
+}
+
+/// A member of a UniFFI type that a generated file uses.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Member {
+    /// The type is named in the file.
+    Name,
+    /// A method or constructor called with these Swift labels.
+    Call(String, Vec<String>),
+    /// A record field read by name.
+    Field(String),
+    /// An enum variant matched by name, with fields read by name.
+    Variant(String, Vec<String>),
+}
+
+/// One dependency of a generated file on the component's API.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Use {
+    pub(crate) crate_name: String,
+    pub(crate) type_name: String,
+    pub(crate) member: Member,
+}
+
+impl Use {
+    fn path(&self) -> String {
+        match &self.member {
+            Member::Name => self.type_name.clone(),
+            Member::Call(name, _) | Member::Field(name) | Member::Variant(name, _) => {
+                format!("{}.{name}", self.type_name)
+            }
+        }
+    }
+}
+
+/// How one language addresses the component after UniFFI applies uniffi.toml.
+pub(crate) struct View {
+    pub(crate) language: Language,
+    pub(crate) component: String,
+    sections: HashMap<String, Section>,
+    namespaces: HashMap<String, String>,
+    renames: HashMap<String, toml::Table>,
+    original: HashMap<String, ComponentInterface>,
+    changed: HashMap<String, ComponentInterface>,
+}
+
+impl View {
+    pub(crate) fn new(
+        groups: &HashMap<String, MetadataGroup>,
+        settings: &HashMap<String, Settings>,
+        component: &str,
+        language: Language,
+    ) -> Result<Self> {
+        let mut sections = HashMap::new();
+        for name in groups.keys() {
+            let section = match settings.get(name) {
+                Some(s) => s.section(language)?,
+                None => Section::default(),
+            };
+            sections.insert(name.clone(), section);
+        }
+        // UniFFI collects renames from every crate and applies them to all.
+        let renames: HashMap<_, _> = sections
+            .iter()
+            .filter(|(_, s)| !s.rename.is_empty())
+            .map(|(k, s)| (k.clone(), s.rename.clone()))
+            .collect();
+        let mut original = HashMap::new();
+        let mut changed = HashMap::new();
+        for (name, group) in groups {
+            let ci = interface(group)?;
+            let mut after = ci.clone();
+            apply_exclusions(&mut after, &sections[name].exclude);
+            rename(&mut after, &renames);
+            original.insert(name.clone(), ci);
+            changed.insert(name.clone(), after);
+        }
+        Ok(Self {
+            language,
+            component: component.to_owned(),
+            namespaces: groups
+                .iter()
+                .map(|(k, g)| (k.clone(), g.namespace.name.clone()))
+                .collect(),
+            sections,
+            renames,
+            original,
+            changed,
+        })
+    }
+
+    fn section(&self, crate_name: &str) -> &Section {
+        static EMPTY: std::sync::LazyLock<Section> = std::sync::LazyLock::new(Section::default);
+        self.sections.get(crate_name).unwrap_or(&EMPTY)
     }
 
     pub(crate) fn omit_labels(&self) -> bool {
-        self.swift.omit_labels
+        self.language == Language::Swift && self.section(&self.component).omit_labels
     }
-}
 
-/// Settings for every crate in the library, keyed by crate name.
-pub(crate) struct Library<'a> {
-    pub(crate) groups: &'a HashMap<String, MetadataGroup>,
-    pub(crate) settings: HashMap<String, Settings>,
-}
-
-impl Library<'_> {
-    pub(crate) fn of(&self, crate_name: &str) -> &Settings {
-        static DEFAULT: std::sync::LazyLock<Settings> = std::sync::LazyLock::new(Settings::default);
-        self.settings.get(crate_name).unwrap_or(&DEFAULT)
+    /// Keys in the component's section that Whit does not know.
+    pub(crate) fn unknown(&self) -> Vec<String> {
+        let section = self.section(&self.component);
+        let name = section_name(self.language);
+        section
+            .unknown
+            .iter()
+            .map(|k| format!("{}: [bindings.{name}] {k}", section.path))
+            .collect()
     }
 
     /// UniFFI's Kotlin package for a crate.
     pub(crate) fn package(&self, crate_name: &str) -> String {
-        self.of(crate_name)
-            .kotlin
-            .package
-            .clone()
-            .unwrap_or_else(|| {
-                let ns = self
-                    .groups
-                    .get(crate_name)
-                    .map_or(crate_name, |g| &g.namespace.name);
-                format!("uniffi.{ns}")
-            })
+        self.section(crate_name).package.clone().unwrap_or_else(|| {
+            let ns = self
+                .namespaces
+                .get(crate_name)
+                .map_or(crate_name, String::as_str);
+            format!("uniffi.{ns}")
+        })
     }
 
-    /// Imports for types that a component uses from other crates, resolved
-    /// like UniFFI's external_packages.
-    pub(crate) fn kotlin_imports(&self, component: &str, types: &[&Type]) -> Vec<String> {
-        let own = &self.of(component).kotlin.external;
+    /// A type's name after the renames in every crate's uniffi.toml.
+    fn renamed<'a>(&'a self, crate_name: &str, name: &'a str) -> &'a str {
+        self.renames
+            .get(crate_name)
+            .and_then(|t| t.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or(name)
+    }
+
+    /// The name a type has in the generated bindings, as UniFFI's
+    /// `class_name` spells it: the rename, then upper camel case, then for
+    /// Kotlin the `Exception` suffix on types thrown as errors.
+    pub(crate) fn type_label(&self, module_path: &str, name: &str) -> String {
+        let renamed = self.renamed(crate_of(module_path), name);
+        let label = renamed.to_upper_camel_case();
+        let thrown = || {
+            self.changed
+                .values()
+                .any(|ci| ci.is_name_used_as_error(renamed))
+        };
+        match label.strip_suffix("Error") {
+            Some(stem) if self.language == Language::Kotlin && thrown() => {
+                format!("{stem}Exception")
+            }
+            _ => label,
+        }
+    }
+
+    /// A view without settings, for tests.
+    #[cfg(test)]
+    pub(crate) fn plain(language: Language, component: &str) -> Self {
+        Self {
+            language,
+            component: component.to_owned(),
+            sections: HashMap::new(),
+            namespaces: HashMap::new(),
+            renames: HashMap::new(),
+            original: HashMap::new(),
+            changed: HashMap::new(),
+        }
+    }
+
+    /// Imports the file needs for the application's types: Kotlin types
+    /// from other crates, and custom type imports from uniffi.toml.
+    pub(crate) fn imports(&self, types: &[&Type]) -> Vec<String> {
+        let own = &self.section(&self.component).external;
         let mut imports = BTreeSet::new();
         for ty in types {
-            named(ty, &mut |module_path, name| {
-                let krate = module_path.split("::").next().unwrap_or(module_path);
-                if krate != component {
+            named(ty, &mut |module_path, name, custom| {
+                let krate = crate_of(module_path);
+                if custom {
+                    for import in self
+                        .section(krate)
+                        .custom_imports
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                    {
+                        imports.insert(format!("import {import}"));
+                    }
+                }
+                if self.language == Language::Kotlin && krate != self.component {
                     let package = own
                         .get(krate)
                         .cloned()
                         .unwrap_or_else(|| self.package(krate));
-                    imports.insert(format!("import {package}.{name}"));
+                    imports.insert(format!(
+                        "import {package}.{}",
+                        self.type_label(module_path, name)
+                    ));
                 }
             });
         }
         imports.into_iter().collect()
     }
 
-    /// Items the generated files use that the language's settings remove or
-    /// rename, found by applying UniFFI's own exclusion and rename passes.
-    /// `deep` types are used member by member. `shallow` types only by name.
-    pub(crate) fn conflicts(
-        &self,
-        language: Language,
-        deep: &BTreeSet<String>,
-        shallow: &BTreeSet<String>,
-        omit_labels: bool,
-    ) -> Result<Vec<String>> {
-        let renames: HashMap<String, toml::Table> = self
-            .settings
+    /// Uses that uniffi.toml removes or renames, each with the setting that
+    /// did it and what to do.
+    pub(crate) fn conflicts(&self, uses: &[Use], file: &str) -> Vec<String> {
+        let mut found: Vec<_> = uses
             .iter()
-            .filter(|(_, s)| !s.section(language).rename.is_empty())
-            .map(|(k, s)| (k.clone(), s.section(language).rename.clone()))
+            .filter(|item| !self.survives(item))
+            .map(|item| self.explain(item, file))
             .collect();
-        let labels = language == Language::Swift && !omit_labels;
-        let mut found = Vec::new();
-        for (crate_name, group) in self.groups {
-            let original = interface(group)?;
-            let mut changed = original.clone();
-            apply_exclusions(&mut changed, &self.of(crate_name).section(language).exclude);
-            rename(&mut changed, &renames);
-            for name in deep {
-                let before = describe(&original, name, labels);
-                if before.is_empty() {
-                    continue;
-                }
-                let after: BTreeSet<_> = describe(&changed, name, labels).into_iter().collect();
-                found.extend(before.into_iter().filter(|item| !after.contains(item)));
-            }
-            for name in shallow {
-                if defines(&original, name) && !defines(&changed, name) {
-                    found.push(name.clone());
-                }
-            }
-        }
         found.sort();
         found.dedup();
-        Ok(found)
+        found
     }
+
+    fn survives(&self, item: &Use) -> bool {
+        let (Some(before), Some(after)) = (
+            self.original.get(&item.crate_name),
+            self.changed.get(&item.crate_name),
+        ) else {
+            return true;
+        };
+        // Look members up under the type's new name: renaming a type the
+        // file never spells is harmless, and a spelled one is a Name use.
+        let name = self.renamed(&item.crate_name, &item.type_name);
+        let labels = self.language == Language::Swift && !self.omit_labels();
+        let args = |a: Vec<&uniffi_bindgen::interface::Argument>| {
+            a.iter().map(|a| a.name().to_owned()).collect::<Vec<_>>()
+        };
+        match &item.member {
+            Member::Name => defines(after, &item.type_name) || !defines(before, &item.type_name),
+            Member::Call(method, want) => {
+                let calls = |ci: &ComponentInterface| -> Option<Vec<Vec<String>>> {
+                    if let Some(o) = ci.get_object_definition(name) {
+                        let mut found: Vec<_> = o
+                            .methods()
+                            .into_iter()
+                            .filter(|m| m.name() == method)
+                            .map(|m| args(m.arguments()))
+                            .collect();
+                        found.extend(
+                            o.constructors()
+                                .into_iter()
+                                .filter(|c| c.name() == method)
+                                .map(|c| args(c.arguments())),
+                        );
+                        Some(found)
+                    } else {
+                        ci.get_callback_interface_definition(name).map(|c| {
+                            c.methods()
+                                .into_iter()
+                                .filter(|m| m.name() == method)
+                                .map(|m| args(m.arguments()))
+                                .collect()
+                        })
+                    }
+                };
+                calls(after).is_some_and(|after| after.iter().any(|a| !labels || a == want))
+            }
+            Member::Field(field) => after
+                .get_record_definition(name)
+                .is_some_and(|r| r.fields().iter().any(|f| f.name() == field)),
+            Member::Variant(variant, fields) => after.get_enum_definition(name).is_some_and(|e| {
+                e.variants().iter().any(|v| {
+                    v.name() == variant
+                        && fields
+                            .iter()
+                            .all(|f| v.fields().iter().any(|x| x.name() == f))
+                })
+            }),
+        }
+    }
+
+    fn explain(&self, item: &Use, file: &str) -> String {
+        let path = item.path();
+        let section = self.section(&item.crate_name);
+        let name = section_name(self.language);
+        // Settings whose key names this item, its type or one argument.
+        let hits = |key: &str| {
+            key == item.type_name || key == path || key.starts_with(&format!("{path}."))
+        };
+        let mut causes: Vec<String> = section
+            .exclude
+            .iter()
+            .filter(|k| hits(k))
+            .map(|k| format!("exclude \"{k}\""))
+            .collect();
+        if let Some(table) = self.renames.get(&item.crate_name) {
+            causes.extend(
+                table
+                    .iter()
+                    .filter(|(k, _)| hits(k))
+                    .map(|(k, v)| format!("rename \"{k}\" = {v}")),
+            );
+        }
+        if causes.is_empty() {
+            causes.push("a rename or exclusion".into());
+        }
+        let what = match item.member {
+            Member::Name => "names",
+            Member::Call(..) => "calls",
+            Member::Field(_) => "reads",
+            Member::Variant(..) => "matches",
+        };
+        format!(
+            "{}: [bindings.{name}] {} changes {path}, which Whit's {file} {what}. Remove that entry, or the generated {file} will not compile",
+            section.path,
+            causes.join(" and ")
+        )
+    }
+}
+
+fn crate_of(module_path: &str) -> &str {
+    module_path.split("::").next().unwrap_or(module_path)
 }
 
 fn defines(ci: &ComponentInterface, name: &str) -> bool {
@@ -262,67 +506,22 @@ fn defines(ci: &ComponentInterface, name: &str) -> bool {
         || ci.get_callback_interface_definition(name).is_some()
 }
 
-/// Every name the generated files could call on a type. Argument names are
-/// Swift labels unless labels are omitted. Kotlin passes arguments by position.
-fn describe(ci: &ComponentInterface, name: &str, labels: bool) -> Vec<String> {
-    let args = |names: Vec<&str>| {
-        if labels {
-            names.join(",")
-        } else {
-            names.len().to_string()
-        }
-    };
-    let mut items = Vec::new();
-    if let Some(object) = ci.get_object_definition(name) {
-        items.push(name.to_owned());
-        for c in object.constructors() {
-            let a = args(c.arguments().iter().map(|a| a.name()).collect());
-            items.push(format!("{name}.{}({a})", c.name()));
-        }
-        for m in object.methods() {
-            let a = args(m.arguments().iter().map(|a| a.name()).collect());
-            items.push(format!("{name}.{}({a})", m.name()));
-        }
-    } else if let Some(record) = ci.get_record_definition(name) {
-        items.push(name.to_owned());
-        items.extend(
-            record
-                .fields()
-                .iter()
-                .map(|f| format!("{name}.{}", f.name())),
-        );
-    } else if let Some(enum_) = ci.get_enum_definition(name) {
-        items.push(name.to_owned());
-        for v in enum_.variants() {
-            let fields: Vec<_> = v.fields().iter().map(|f| f.name()).collect();
-            items.push(format!("{name}.{}({})", v.name(), fields.join(",")));
-        }
-    } else if let Some(callback) = ci.get_callback_interface_definition(name) {
-        items.push(name.to_owned());
-        for m in callback.methods() {
-            let a = args(m.arguments().iter().map(|a| a.name()).collect());
-            items.push(format!("{name}.{}({a})", m.name()));
-        }
-    }
-    items
-}
-
-/// Visit every named type inside a type.
-pub(crate) fn named(ty: &Type, visit: &mut impl FnMut(&str, &str)) {
+/// Visit every named type inside a type, with whether it is a custom type.
+pub(crate) fn named(ty: &Type, visit: &mut impl FnMut(&str, &str, bool)) {
     match ty {
         Type::Object {
             module_path, name, ..
         }
         | Type::Record { module_path, name }
         | Type::Enum { module_path, name }
-        | Type::CallbackInterface { module_path, name }
-        | Type::Custom {
+        | Type::CallbackInterface { module_path, name } => visit(module_path, name, false),
+        Type::Custom {
             module_path, name, ..
-        } => visit(module_path, name),
+        } => visit(module_path, name, true),
         Type::Optional { inner_type }
         | Type::Sequence { inner_type }
-        | Type::Set { inner_type } => named(inner_type, visit),
-        Type::Box { inner_type } => named(inner_type, visit),
+        | Type::Set { inner_type }
+        | Type::Box { inner_type } => named(inner_type, visit),
         Type::Map {
             key_type,
             value_type,
@@ -334,51 +533,7 @@ pub(crate) fn named(ty: &Type, visit: &mut impl FnMut(&str, &str)) {
     }
 }
 
-/// The Whit-generated types reachable from `roots`, through constructor,
-/// method, field and variant types, stopping at the application's own types.
-pub(crate) fn reachable(
-    groups: &HashMap<String, MetadataGroup>,
-    roots: &[String],
-    user: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
-    let cis = groups.values().map(interface).collect::<Result<Vec<_>>>()?;
-    let mut seen = BTreeSet::new();
-    let mut queue: Vec<String> = roots.to_vec();
-    while let Some(name) = queue.pop() {
-        if user.contains(&name) || !seen.insert(name.clone()) {
-            continue;
-        }
-        let mut types: Vec<Type> = Vec::new();
-        for ci in &cis {
-            if let Some(o) = ci.get_object_definition(&name) {
-                for c in o.constructors() {
-                    types.extend(c.arguments().iter().map(|a| a.as_type()));
-                }
-                for m in o.methods() {
-                    types.extend(m.arguments().iter().map(|a| a.as_type()));
-                    types.extend(m.return_type().cloned());
-                }
-            } else if let Some(r) = ci.get_record_definition(&name) {
-                types.extend(r.fields().iter().map(|f| f.as_type()));
-            } else if let Some(e) = ci.get_enum_definition(&name) {
-                for v in e.variants() {
-                    types.extend(v.fields().iter().map(|f| f.as_type()));
-                }
-            } else if let Some(c) = ci.get_callback_interface_definition(&name) {
-                for m in c.methods() {
-                    types.extend(m.arguments().iter().map(|a| a.as_type()));
-                    types.extend(m.return_type().cloned());
-                }
-            }
-        }
-        for ty in &types {
-            named(ty, &mut |_, n| queue.push(n.to_owned()));
-        }
-    }
-    Ok(seen)
-}
-
-fn interface(group: &MetadataGroup) -> Result<ComponentInterface> {
+pub(crate) fn interface(group: &MetadataGroup) -> Result<ComponentInterface> {
     ComponentInterface::from_metadata(MetadataGroup {
         namespace: group.namespace.clone(),
         namespace_docstring: group.namespace_docstring.clone(),
@@ -386,67 +541,62 @@ fn interface(group: &MetadataGroup) -> Result<ComponentInterface> {
     })
 }
 
+/// Fail when the component lacks a use, which means the manifest and the
+/// macros disagree. Checked before any setting is applied.
+pub(crate) fn ensure_present(view: &View, uses: &[Use]) -> Result<()> {
+    for item in uses {
+        let Some(ci) = view.original.get(&item.crate_name) else {
+            continue;
+        };
+        let probe = View {
+            language: Language::Swift,
+            component: item.crate_name.clone(),
+            sections: HashMap::new(),
+            namespaces: HashMap::new(),
+            renames: HashMap::new(),
+            original: HashMap::from([(item.crate_name.clone(), ci.clone())]),
+            changed: HashMap::from([(item.crate_name.clone(), ci.clone())]),
+        };
+        if !probe.survives(item) {
+            bail!("Whit expected {} in the component's API", item.path());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn unknown_or_malformed_settings_are_errors() {
-        let error = Settings::parse("[bindings.kotlin]\nfuture = 1\n")
-            .err()
-            .unwrap();
+    fn sections_are_read_per_language() {
+        let settings = Settings::parse(
+            "[bindings.kotlin]\nfuture = 1\n[bindings.swift]\nomit_argument_labels = \"yes\"\n[bindings.python]\nanything = 1\n",
+        )
+        .unwrap();
+        let kotlin = settings.section(Language::Kotlin).unwrap();
+        assert_eq!(kotlin.unknown, ["future"]);
+        let error = settings.section(Language::Swift).err().unwrap();
         assert!(
-            error.to_string().contains("bindings.kotlin.future"),
+            error.to_string().contains("omit_argument_labels"),
             "{error}"
         );
-        assert!(Settings::parse("[bindings.swift]\nomit_argument_labels = \"yes\"\n").is_err());
-        // Other languages are not Whit's concern.
-        assert!(Settings::parse("[bindings.python]\nanything = 1\n").is_ok());
     }
 
+    /// UniFFI ignores keys it does not know, so a new UniFFI setting would
+    /// reach the generated files unnoticed. Recheck both key lists against
+    /// UniFFI's Config structs when this version changes.
     #[test]
-    fn kotlin_imports_follow_external_packages() {
-        let group = |name: &str| MetadataGroup {
-            namespace: uniffi_meta::NamespaceMetadata {
-                crate_name: name.into(),
-                name: format!("{name}_ns"),
-            },
-            namespace_docstring: None,
-            items: Default::default(),
-        };
-        let groups: HashMap<_, _> = ["app", "shared", "other"]
-            .into_iter()
-            .map(|n| (n.to_owned(), group(n)))
-            .collect();
-        let mut settings = HashMap::new();
-        settings.insert(
-            "app".to_owned(),
-            Settings::parse("[bindings.kotlin.external_packages]\nother = \"com.example.other\"\n")
-                .unwrap(),
-        );
-        settings.insert(
-            "shared".to_owned(),
-            Settings::parse("[bindings.kotlin]\npackage_name = \"com.example.shared\"\n").unwrap(),
-        );
-        let library = Library {
-            groups: &groups,
-            settings,
-        };
-        let record = |module_path: &str, name: &str| Type::Record {
-            module_path: module_path.into(),
-            name: name.into(),
-        };
-        let list = Type::Sequence {
-            inner_type: Box::new(record("shared::items", "Item")),
-        };
-        let types = [&list, &record("other", "Tag"), &record("app", "Own")];
+    fn settings_table_matches_the_pinned_uniffi() {
+        let lock = include_str!("../../../../Cargo.lock");
+        let version = lock
+            .split("[[package]]")
+            .find(|p| p.contains("name = \"uniffi_bindgen\""))
+            .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = ")))
+            .unwrap();
         assert_eq!(
-            library.kotlin_imports("app", &types),
-            [
-                "import com.example.other.Tag",
-                "import com.example.shared.Item"
-            ]
+            version, "\"0.33.0\"",
+            "UniFFI changed. Update SWIFT_KEYS, KOTLIN_KEYS and query/README.md#uniffi-settings"
         );
-        assert_eq!(library.package("other"), "uniffi.other_ns");
     }
 }
