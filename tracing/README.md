@@ -77,6 +77,7 @@ time to parent spans. Parent times already include child work.
 | Additional target | Signal |
 | --- | --- |
 | whit_query DEBUG | `query.observe` reports ordinary store attachment as hit, miss, stale or in_flight. `query.take_changed` counts coalesced observer IDs. `command.gate` measures admission. |
+| whit_sync INFO | [Sync](../sync#trace-a-sync-run) runs, delivery outcomes, pull commits and recovery events. DEBUG adds queue and checkpoint calls. |
 | whit_native INFO | `native.task` and named native events in a task. |
 | whit_http INFO | `http.client` for each wrapped transport attempt. |
 

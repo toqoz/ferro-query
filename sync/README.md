@@ -117,3 +117,75 @@ is distinguishable with `completed`.
 
 Custom `Store` implementations must roll back all writes on closure failure.
 Keep transport outside `prepare`, `apply` and all transaction callbacks.
+
+## Trace a sync run
+
+Enable the `tracing` feature on `whit-sync`. Install [Whit Tracing](../tracing)
+once or enable the `whit_sync` target on your subscriber. The crate has no
+runtime dependency on a subscriber or exporter.
+
+`Run::span()`, `Batch::span()` and `Delivery::span()` exist only with
+`whit-sync/tracing` enabled. If your application supports both builds,
+forward the feature in its Cargo.toml and gate the instrumentation at
+the call site, as in the async example below.
+
+```toml
+[features]
+tracing = ["whit-sync/tracing", "dep:tracing"]
+```
+
+| Signal | Meaning |
+| --- | --- |
+| `sync.run` | Lifetime of the owning run. Reports sent, failed, parked and unsupported totals. |
+| `sync.coalesced` | Another caller requested work while a run was active. |
+| `sync.push` | Initial pass or wake-driven pass. |
+| `sync.delivery` | Time from reservation to settlement or abandonment, including transport wait. |
+| `sync.pull` | Time between yielding the pull step and advancing the driver. |
+| `sync.pull.commit` | Cursor validation, application import and cursor update in one transaction. |
+| `sync.unsupported`, `sync.quarantined` | A newer format remains queued or an unreadable request moved to quarantine. |
+
+A run ends with `drained`, `scan_limit` or `interrupted`. `scan_limit` matches
+`Batch::exhausted()` on normal completion. These describe the driver,
+not remote success. For example, a drained run can have
+failed requests awaiting a future retry. Delivery outcomes distinguish
+`sent`, `retry`, `parked`, `rejected`, `stopped`, `abandoned`,
+`failed` and `panicked`. DEBUG also shows scheduling, enqueue,
+cancellation and checkpoint calls. A surrounding transaction can roll back.
+
+### Attach application I/O
+
+Whit holds span handles across suspension points. No thread-local guard
+is kept while the caller owns a delivery. Enter its span for a synchronous
+call or use Rust tracing's `Instrument` for a future.
+
+```rust
+# async fn send<S, P>(db: &S, push: &P, batch: &mut whit_sync::Batch) -> Result<(), S::Error>
+# where S: whit_sync::Store, P: whit_sync::Push<String, String, Error = S::Error, Reply = bool> {
+# async fn transmit(_key: &str, _body: &str) -> bool { true }
+#[cfg(feature = "tracing")]
+use tracing::Instrument;
+
+let queue = whit_sync::Outbox::<String, String>::new("submit");
+let mut work = queue.deliveries(db, push, batch);
+while let Some(delivery) = work.next()? {
+    let (key, request) = delivery.request();
+    let call = transmit(key, request);
+    #[cfg(feature = "tracing")]
+    let call = call.instrument(delivery.span());
+    let reply = call.await;
+    delivery.settle(reply)?;
+}
+# Ok(())
+# }
+```
+
+For synchronous I/O use `delivery.span().in_scope(|| client.send(key, request))`.
+During `Step::Pull`, wrap the fetch and `Pull::commit` with `run.span()`.
+This puts [HTTP attempts](../tracing/inspection.md) under the correct
+delivery or pull. A standalone cursor commit inherits its caller's span.
+The [integration test](tests/telemetry.rs) exercises a retry, interruption
+and replay with a local subscriber.
+
+Queue names, streams, account identifiers, keys, requests, checkpoints
+and replies are excluded. No tracing identifiers are persisted. A later
+run that replays a request starts its own trace.
