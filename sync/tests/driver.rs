@@ -2,8 +2,8 @@
 use std::time::{Duration, Instant};
 use whit_sqlite::{Config, Database, Error, Session};
 use whit_sync::{
-    Backoff, Decision, Driver, Event, Failure, Job, Next, Outbox, Push, PushReport, Report,
-    Revision, Runner, SCHEMA, StepFailure,
+    Backoff, Decision, Driver, Event, Failure, Job, Next, Outbox, Pull, Push, PushReport, Report,
+    Revision, Runner, SCHEMA, Step, StepFailure,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -307,11 +307,15 @@ struct Host {
 
 impl Host {
     fn new(dir: &tempfile::TempDir) -> Self {
+        Self::with_migrations(dir, &[SCHEMA])
+    }
+
+    fn with_migrations(dir: &tempfile::TempDir, migrations: &[&str]) -> Self {
         let start = Instant::now();
         let clock = std::sync::Arc::new(std::sync::Mutex::new(start));
         let time = clock.clone();
         Self {
-            db: Database::open(dir.path().join("test.db"), Config::default(), &[SCHEMA]).unwrap(),
+            db: Database::open(dir.path().join("test.db"), Config::default(), migrations).unwrap(),
             runner: Runner::with_clock(
                 Backoff::default(),
                 std::sync::Arc::new(move || *time.lock().unwrap()),
@@ -335,11 +339,14 @@ impl Host {
     fn settle(&mut self, at: Duration, accept: impl Fn(&str) -> bool) -> Next {
         let now = self.start + at;
         *self.clock.lock().unwrap() = now;
+        let mut stalled = false;
         loop {
             let job = match self.driver.poll(now) {
                 Next::Push(job) => job,
                 next => return next,
             };
+            // No other writes, wakes or clock advances occur in this loop.
+            assert!(!stalled, "repeated a push without progress at {at:?}");
             let mut run = self.runner.start();
             while let Some(batch) = run.next_push() {
                 let mut pending = NOTES.deliveries(&self.db, &Sink, batch);
@@ -354,9 +361,129 @@ impl Host {
                 }
             }
             let report = Report::from_batch(&run.batch);
+            stalled = !report.push.progressed;
             self.driver.on_event(Event::Completed(job, report), now);
         }
     }
+}
+
+#[test]
+fn a_remote_removal_retires_only_the_deleted_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(&dir);
+    let t = host.start;
+    host.write("a", Duration::ZERO);
+    assert_eq!(
+        host.settle(Duration::ZERO, |_| false),
+        Next::WaitUntil(t + SECOND)
+    );
+    host.write("b", SECOND / 2);
+    assert_eq!(
+        host.settle(SECOND / 2, |_| false),
+        Next::WaitUntil(t + SECOND)
+    );
+
+    // A confirmed remote deletion supersedes a frozen request during import.
+    let removed = Pull::new("notes")
+        .commit(&host.db, 0, 1, |tx| {
+            tx.execute(
+                "DELETE FROM sync_outbox WHERE queue='notes' AND target='a' AND frozen IS NOT NULL",
+                [],
+            )
+        })
+        .unwrap();
+    assert_eq!(removed, 1);
+
+    // An empty scan at A's old deadline is fine. B keeps its own deadline.
+    let due = SECOND + SECOND / 2;
+    assert_eq!(
+        host.settle(SECOND, |_| panic!("premature delivery")),
+        Next::WaitUntil(t + due)
+    );
+    assert_eq!(host.settle(due, |_| true), Next::Idle);
+    assert_eq!(host.sent, [("b".into(), due)]);
+}
+
+#[test]
+fn a_rolled_back_acknowledgement_observes_the_job_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::with_migrations(
+        &dir,
+        &[
+            SCHEMA,
+            "CREATE TRIGGER fail_ack BEFORE DELETE ON sync_outbox
+             BEGIN SELECT RAISE(ABORT, 'cannot save acknowledgement'); END",
+        ],
+    );
+    host.write("a", Duration::ZERO);
+    let due = host.start + SECOND;
+    assert_eq!(host.settle(Duration::ZERO, |_| false), Next::WaitUntil(due));
+    *host.clock.lock().unwrap() = due;
+    let job = push(&mut host.driver, due);
+    let mut run = host.runner.start();
+    let mut pending = NOTES.deliveries(&host.db, &Sink, run.next_push().unwrap());
+    let delivery = pending.next().unwrap().unwrap();
+    // The server accepted the retry. SQLite cannot acknowledge it locally.
+    assert!(delivery.settle(true).is_err());
+    let report = Report::from_batch(&run.batch).failed(StepFailure::Push(Failure::Transient));
+    drop(run);
+    host.driver.on_event(Event::Completed(job, report), due);
+    assert_eq!(host.driver.poll(due), Next::WaitUntil(due + SECOND));
+}
+
+#[test]
+fn a_push_failing_before_the_scan_cannot_reuse_its_wakeup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(&dir);
+    host.write("a", Duration::ZERO);
+    let due = host.start + SECOND;
+    assert_eq!(host.settle(Duration::ZERO, |_| false), Next::WaitUntil(due));
+    *host.clock.lock().unwrap() = due;
+    let job = push(&mut host.driver, due);
+    let mut run = host.runner.start();
+    // A transient error prevents the step from even opening the queue.
+    let batch = run.next_push().unwrap();
+    let report = Report::from_batch(batch).failed(StepFailure::Push(Failure::Transient));
+    drop(run);
+    host.driver.on_event(Event::Completed(job, report), due);
+    assert_eq!(host.driver.poll(due), Next::WaitUntil(due + SECOND));
+    assert_eq!(host.settle(2 * SECOND, |_| true), Next::Idle);
+    assert_eq!(host.sent, [("a".into(), 2 * SECOND)]);
+}
+
+#[test]
+fn a_retry_that_becomes_due_during_pull_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(&dir);
+    let t = host.start;
+    host.write("a", Duration::ZERO);
+    assert_eq!(
+        host.settle(Duration::ZERO, |_| false),
+        Next::WaitUntil(t + SECOND)
+    );
+    let now = t + SECOND / 2;
+    *host.clock.lock().unwrap() = now;
+    host.driver.on_event(Event::Refresh, now);
+    let job = sync(&mut host.driver, now);
+    let mut run = host.runner.start();
+    while let Some(step) = run.next_step() {
+        match step {
+            Step::Push(batch) => assert!(
+                NOTES
+                    .deliveries(&host.db, &Sink, batch)
+                    .next()
+                    .unwrap()
+                    .is_none()
+            ),
+            Step::Pull(_) => *host.clock.lock().unwrap() = t + 2 * SECOND,
+        }
+    }
+    let report = Report::from_batch(&run.batch).pulled();
+    drop(run);
+    host.driver
+        .on_event(Event::Completed(job, report), t + 2 * SECOND);
+    assert_eq!(host.settle(2 * SECOND, |_| true), Next::Idle);
+    assert_eq!(host.sent, [("a".into(), 2 * SECOND)]);
 }
 
 #[test]
@@ -448,6 +575,54 @@ impl Push<String, String> for Stopper {
             None => Decision::Stop(Error::Invalid("stop")),
         })
     }
+}
+
+fn recover_during_delivery(event: Event, failure: Failure) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(&dir);
+    let t = host.start;
+    if event == Event::Authorized {
+        // New credentials should not reset an unrelated delivery's backoff.
+        host.write("b", Duration::ZERO);
+        assert_eq!(
+            host.settle(Duration::ZERO, |_| false),
+            Next::WaitUntil(t + SECOND)
+        );
+    }
+    host.write("a", Duration::ZERO);
+    let job = push(&mut host.driver, t);
+    let mut run = host.runner.start();
+    let mut pending = NOTES.deliveries(&host.db, &Stopper, run.next_push().unwrap());
+    let delivery = pending.next().unwrap().unwrap();
+    assert_eq!(delivery.request().0, "a");
+    // Recovery races with the reply from the old session.
+    if event == Event::Resumed {
+        host.runner.retry_now();
+    }
+    host.driver.on_event(event, t);
+    assert!(delivery.settle(None).is_err());
+    let report = Report::from_batch(&run.batch).failed(StepFailure::Push(failure));
+    drop(run);
+    host.driver.on_event(Event::Completed(job, report), t);
+
+    // Starting a job is insufficient if its scan skips the affected delivery.
+    let next = host.settle(Duration::ZERO, |_| true);
+    assert_eq!(host.sent, [("a".into(), Duration::ZERO)]);
+    if event == Event::Authorized {
+        assert_eq!(next, Next::WaitUntil(t + SECOND));
+    } else {
+        assert_eq!(next, Next::Idle);
+    }
+}
+
+#[test]
+fn a_late_outage_does_not_delay_the_delivery_after_reconnection() {
+    recover_during_delivery(Event::Resumed, Failure::Outage);
+}
+
+#[test]
+fn a_late_refusal_does_not_delay_the_delivery_with_new_credentials() {
+    recover_during_delivery(Event::Authorized, Failure::Unauthorized);
 }
 
 #[test]
