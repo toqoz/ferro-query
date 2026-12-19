@@ -290,10 +290,15 @@ The `Runner` keeps three things for each failed delivery, with separate
 lifetimes: the count of consecutive failures, which lasts until the
 delivery succeeds; the earliest time it may be sent again, which holds
 attempts back until its backoff ends; and an alarm, which starts one job
-and is then gone. A push pass takes every alarm that is due when it
-starts, and an attempt takes the alarm of its delivery. So a deadline that
-has passed cannot start job after job when its delivery was removed by a
-pull, its acknowledgement rolled back, or its job failed before the scan.
+and is then gone. Only a delivery the run can still attempt uses up its
+alarm: a push pass takes every due alarm when it starts, except those of
+deliveries this run already attempted, and an attempt takes the alarm of
+its delivery. So a deadline that has passed cannot start job after job
+when its delivery was removed by a pull, its acknowledgement rolled back,
+or its job failed before the scan, and a delivery that failed earlier in
+the same run keeps its alarm for the next job. A full scan of a queue
+forgets the retries of rows that are gone, so a long-lived runner does
+not accumulate them.
 `Batch::next_retry` reports the earliest alarm still held, including one
 that came due during a slow pull, and the driver replaces its copy with
 that value.

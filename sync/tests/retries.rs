@@ -258,10 +258,20 @@ impl World {
                         }
                     }
                 }
-                Some(Step::Pull(_)) => match self.pull() {
-                    Ok(()) => pulled = true,
-                    Err(f) => failure = Some(StepFailure::Pull(f)),
-                },
+                Some(Step::Pull(_)) => {
+                    match self.pull() {
+                        Ok(()) => pulled = true,
+                        Err(f) => failure = Some(StepFailure::Pull(f)),
+                    }
+                    if self.faulty() && self.rng.chance(30) {
+                        // A write during the pull asks this run for
+                        // another push through `Runner::notify` alone, so
+                        // the driver does not hear of it.
+                        let key = format!("k{}", self.rng.below(6));
+                        db.write(|tx| NOTES.schedule(tx, key, "user")).unwrap();
+                        runner.notify();
+                    }
+                }
             }
         }
         if ack_fault {
@@ -307,6 +317,14 @@ fn simulate(seed: u64) {
                 continue;
             }
             Next::Idle => {
+                // Only a delivery the runner can attempt again may use up
+                // an alarm, so idling leaves nothing behind unless the
+                // driver waits for new credentials.
+                assert!(
+                    world.driver.is_unauthorized() || world.pending() == 0,
+                    "seed {seed}: idle with requests left at {:?}",
+                    world.elapsed()
+                );
                 world.advance(gap);
                 if world.faulty() {
                     world.outside();

@@ -314,6 +314,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
             after: 0,
             through: 0,
             rescan: false,
+            seen: HashSet::new(),
         }
     }
 }
@@ -329,11 +330,33 @@ pub struct Deliveries<'a, K, R, S, P> {
     after: i64,
     through: i64,
     rescan: bool,
+    /// Every row this scan round read, to forget retries of removed rows.
+    seen: HashSet<(i64, i64)>,
 }
 
 impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R, Error = S::Error>>
     Deliveries<'_, K, R, S, P>
 {
+    /// Forget the retries of rows that are gone, for example removed by a
+    /// pull, so a long-lived runner does not accumulate them.
+    fn forget_removed(&mut self) -> Result<(), S::Error> {
+        let seen = std::mem::take(&mut self.seen);
+        for id in self.batch.unseen(self.queue.name, &seen) {
+            let exists = self.store.read(|tx| {
+                tx.one(
+                    "SELECT EXISTS(SELECT 1 FROM sync_outbox
+                     WHERE seq=?1 AND coalesce(frozen,revision)=?2)",
+                    params![id.0, id.1],
+                    |r| r.get::<_, bool>(0),
+                )
+            })?;
+            if !exists {
+                self.batch.forget(id);
+            }
+        }
+        Ok(())
+    }
+
     /// The returned delivery borrows this scan until settled or dropped.
     #[expect(
         clippy::should_implement_trait,
@@ -411,8 +434,13 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
             })?;
             if let Some((last, _, _)) = rows.last() {
                 self.after = *last;
+                self.seen
+                    .extend(rows.iter().map(|(seq, _, revision)| (*seq, *revision)));
                 self.work = rows.into_iter();
-            } else if self.rescan {
+                continue;
+            }
+            self.forget_removed()?;
+            if self.rescan {
                 self.after = 0;
                 self.rescan = false;
             } else {
@@ -531,7 +559,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         let batch = &mut pending.batch;
         let id = (self.attempt.seq, self.attempt.revision);
         match decision {
-            Decision::Retry => batch.back_off(id),
+            Decision::Retry => batch.back_off(pending.queue.name, id),
             // A session-wide failure. The host classifies it as a
             // `Failure`, which decides when the job runs again. The
             // delivery itself keeps its count and gets no deadline here.
@@ -594,6 +622,7 @@ struct Retries(Arc<Mutex<HashMap<(i64, i64), Retry>>>);
 /// the delivery succeeds. `not_before` holds attempts back until the
 /// backoff ends. `alarm` asks for one job and is gone once a job takes it.
 struct Retry {
+    queue: &'static str,
     failures: Failures,
     not_before: NotBefore,
     alarm: Alarm,
@@ -637,7 +666,7 @@ impl Batch {
         )
     }
 
-    fn back_off(&mut self, id: (i64, i64)) {
+    fn back_off(&mut self, queue: &'static str, id: (i64, i64)) {
         let Some(clock) = &self.clock else {
             return;
         };
@@ -646,6 +675,7 @@ impl Batch {
         let now = clock.time.now();
         let mut retries = clock.retries.0.lock().unwrap();
         let retry = retries.entry(id).or_insert_with(|| Retry {
+            queue,
             failures: Failures::default(),
             not_before: NotBefore::now(now),
             alarm: Alarm::default(),
@@ -670,14 +700,31 @@ impl Batch {
 
     /// A push pass starts now. It scans every delivery whose backoff has
     /// ended, or ends early and the job's report asks for another job.
-    /// Either way the alarms that are due have done their part.
+    /// Either way the alarms that are due have done their part, except
+    /// for deliveries this run already attempted: it will not attempt
+    /// them again, so their alarms are left for the next job.
     fn take_due_alarms(&mut self) {
         if let Some(clock) = &self.clock {
             let now = clock.time.now();
-            for retry in clock.retries.0.lock().unwrap().values_mut() {
-                retry.alarm.take_due(now);
+            for (id, retry) in clock.retries.0.lock().unwrap().iter_mut() {
+                if !self.blocked.contains(id) {
+                    retry.alarm.take_due(now);
+                }
             }
         }
+    }
+
+    /// Retries of `queue` for rows this scan round did not read.
+    fn unseen(&self, queue: &'static str, seen: &HashSet<(i64, i64)>) -> Vec<(i64, i64)> {
+        let Some(clock) = &self.clock else {
+            return Vec::new();
+        };
+        let retries = clock.retries.0.lock().unwrap();
+        retries
+            .iter()
+            .filter(|(id, retry)| retry.queue == queue && !seen.contains(id))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     fn begin_scan(&mut self, queue: &'static str) -> bool {

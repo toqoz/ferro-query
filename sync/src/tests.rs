@@ -862,3 +862,41 @@ fn only_new_work_signals_the_driver() {
         .unwrap();
     assert_eq!(signals(&count), 1);
 }
+
+#[test]
+fn a_delivery_removed_by_a_pull_leaves_no_retry_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = runner();
+    let retries = || runner.retries.0.lock().unwrap().len();
+    for round in 0..100 {
+        let key = format!("note-{round}");
+        db.write(|tx| MESSAGES.schedule(tx, key.clone(), "user"))
+            .unwrap();
+        sink.retry.set(true);
+        runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
+        assert_eq!(retries(), 1, "round {round}");
+        // The server removed it, and a pull imports that.
+        db.write(|tx| tx.execute("DELETE FROM sync_outbox WHERE target=?1", params![key]))
+            .unwrap();
+        // The next full scan of the queue no longer sees it.
+        runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
+        assert_eq!(retries(), 0, "round {round}");
+    }
+}
+
+#[test]
+fn a_scan_of_one_queue_keeps_the_retries_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = runner();
+    db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
+        .unwrap();
+    sink.retry.set(true);
+    runner.run(|b| STATUS.drain(&db, &sink, b)).unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), 1);
+    runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), 1);
+}
