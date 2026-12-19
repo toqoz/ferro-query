@@ -278,6 +278,26 @@ fn resuming_during_a_pull_retry_resets_its_backoff() {
 }
 
 #[test]
+fn a_held_back_pull_waits_for_the_next_refresh() {
+    let t = Instant::now();
+    let mut driver = Driver::default();
+    driver.on_event(Event::Refresh, t);
+    let job = sync(&mut driver, t);
+    // The host skipped the pull on purpose, for example while a request
+    // in a newer format is queued. Nothing failed.
+    driver.on_event(Event::Completed(job, done()), t);
+    assert_eq!(driver.poll(t), Next::Idle);
+    // New work still pushes, without pulling.
+    driver.on_event(Event::Scheduled, t);
+    let job = push(&mut driver, t);
+    driver.on_event(Event::Completed(job, done()), t);
+    assert_eq!(driver.poll(t), Next::Idle);
+    // The next refresh asks for the pull again.
+    driver.on_event(Event::Refresh, t + SECOND);
+    sync(&mut driver, t + SECOND);
+}
+
+#[test]
 fn backoff_doubles_up_to_its_maximum() {
     let t = Instant::now();
     let backoff = Backoff::new(Duration::from_nanos(1), Duration::from_secs(300)).unwrap();

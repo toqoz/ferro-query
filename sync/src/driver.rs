@@ -124,7 +124,9 @@ pub struct PushReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub push: PushReport,
-    /// A sync job committed its pull.
+    /// A sync job committed its pull. False with no `failure` means the
+    /// host held the pull back on purpose: it waits for the next
+    /// [`Event::Refresh`] instead of running again at once.
     pub pulled: bool,
     /// The runner's earliest retry deadline for a failed delivery at the
     /// end of the job ([`Batch::next_retry`]). The driver follows it as is.
@@ -442,10 +444,13 @@ impl Driver {
                 self.sync_retry.reset();
             } else if failure == Some(Failure::Transient) {
                 self.sync_retry.fail(&self.backoff, now);
-            } else {
-                // Interrupted, held back, or ended without a pull step.
+            } else if failure.is_some() {
+                // Interrupted, or held back by an outage or credentials.
                 self.sync = true;
             }
+            // Otherwise the host skipped the pull on purpose, for example
+            // while a request in a newer format is queued. Rerunning it at
+            // once would spin, so it waits for the next `Refresh`.
         }
     }
 

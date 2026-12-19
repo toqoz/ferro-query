@@ -312,7 +312,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
             after: 0,
             through: 0,
             rescan: false,
-            seen: HashSet::new(),
+            unseen: HashSet::new(),
         }
     }
 }
@@ -328,33 +328,14 @@ pub struct Deliveries<'a, K, R, S, P> {
     after: i64,
     through: i64,
     rescan: bool,
-    /// Every row this scan round read, to forget retries of removed rows.
-    seen: HashSet<(i64, i64)>,
+    /// Retries of this queue at the start of the round that the round has
+    /// not read yet. Those left at its end are for removed rows.
+    unseen: HashSet<(i64, i64)>,
 }
 
 impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R, Error = S::Error>>
     Deliveries<'_, K, R, S, P>
 {
-    /// Forget the retries of rows that are gone, for example removed by a
-    /// pull, so a long-lived runner does not accumulate them.
-    fn forget_removed(&mut self) -> Result<(), S::Error> {
-        let seen = std::mem::take(&mut self.seen);
-        for id in self.batch.unseen(self.queue.name, &seen) {
-            let exists = self.store.read(|tx| {
-                tx.one(
-                    "SELECT EXISTS(SELECT 1 FROM sync_outbox
-                     WHERE seq=?1 AND coalesce(frozen,revision)=?2)",
-                    params![id.0, id.1],
-                    |r| r.get::<_, bool>(0),
-                )
-            })?;
-            if !exists {
-                self.batch.forget(id);
-            }
-        }
-        Ok(())
-    }
-
     /// The returned delivery borrows this scan until settled or dropped.
     #[expect(
         clippy::should_implement_trait,
@@ -413,6 +394,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                 if !self.batch.begin_scan(self.queue.name) {
                     return Ok(None);
                 }
+                self.unseen = self.batch.retries_of(self.queue.name);
                 self.through = self.store.read(|tx| {
                     tx.one(
                         "SELECT coalesce(max(seq),0) FROM sync_outbox WHERE queue=?1",
@@ -432,12 +414,18 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
             })?;
             if let Some((last, _, _)) = rows.last() {
                 self.after = *last;
-                self.seen
-                    .extend(rows.iter().map(|(seq, _, revision)| (*seq, *revision)));
+                for (seq, _, revision) in &rows {
+                    self.unseen.remove(&(*seq, *revision));
+                }
                 self.work = rows.into_iter();
                 continue;
             }
-            self.forget_removed()?;
+            // The round read every row up to its boundary, and a retried
+            // row is never newer than that: the rest are gone, for example
+            // removed by a pull. A long-lived runner must not keep them.
+            for id in std::mem::take(&mut self.unseen) {
+                self.batch.forget(id);
+            }
             if self.rescan {
                 self.after = 0;
                 self.rescan = false;
@@ -712,15 +700,14 @@ impl Batch {
         }
     }
 
-    /// Retries of `queue` for rows this scan round did not read.
-    fn unseen(&self, queue: &'static str, seen: &HashSet<(i64, i64)>) -> Vec<(i64, i64)> {
+    fn retries_of(&self, queue: &'static str) -> HashSet<(i64, i64)> {
         let Some(clock) = &self.clock else {
-            return Vec::new();
+            return HashSet::new();
         };
         let retries = clock.retries.0.lock().unwrap();
         retries
             .iter()
-            .filter(|(id, retry)| retry.queue == queue && !seen.contains(id))
+            .filter(|(_, retry)| retry.queue == queue)
             .map(|(id, _)| *id)
             .collect()
     }
