@@ -70,7 +70,9 @@ withWhitSpan("catalog.rename") {
 }
 ```
 
-Swift captures the task-local parent before dispatching the blocking call.
+Swift 6 preserves the caller’s isolation with `#isolation`. Use the same
+helper from the main actor, a background task or a custom actor. Swift
+captures the task-local parent before dispatching the blocking call.
 Kotlin carries it in a coroutine context element across dispatcher switches.
 The Rust command enters the parent only during synchronous execution.
 Named events outside the helper scope are ignored. Use structured child

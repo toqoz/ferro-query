@@ -6,10 +6,13 @@ public enum WhitTracing {
         current?.event(name: name)
     }
 
-    @MainActor
-    public static func withSpan<T>(_ name: String, _ work: @MainActor () async throws -> T) async rethrows -> T {
+    public static func withSpan<T>(
+        _ name: String,
+        isolation: isolated (any Actor)? = #isolation,
+        _ work: () async throws -> T
+    ) async rethrows -> T {
         let span = WhitTrace(operation: name, parent: current)
-        return try await $current.withValue(span) { try await work() }
+        return try await $current.withValue(span, operation: work, isolation: isolation)
     }
 }
 
