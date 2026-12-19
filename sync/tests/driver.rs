@@ -298,6 +298,50 @@ fn a_held_back_pull_waits_for_the_next_refresh() {
 }
 
 #[test]
+fn a_held_back_refresh_drops_the_pending_pull_retry() {
+    let t = Instant::now();
+    let mut driver = Driver::default();
+    driver.on_event(Event::Refresh, t);
+    let job = sync(&mut driver, t);
+    driver.on_event(Event::Completed(job, pull_failed(Failure::Transient)), t);
+    assert_eq!(driver.poll(t), Next::WaitUntil(t + SECOND));
+    // A manual refresh before that deadline holds its pull back.
+    driver.on_event(Event::Refresh, t + SECOND / 2);
+    let job = sync(&mut driver, t + SECOND / 2);
+    driver.on_event(Event::Completed(job, done()), t + SECOND / 2);
+    // The old deadline no longer starts a sync.
+    assert_eq!(driver.poll(t + 2 * SECOND), Next::Idle);
+}
+
+#[test]
+fn a_held_back_pull_forgets_earlier_failures() {
+    let t = Instant::now();
+    let mut driver = Driver::default();
+    let mut now = t;
+    driver.on_event(Event::Refresh, now);
+    for _ in 0..9 {
+        let job = match driver.poll(now) {
+            Next::Sync(job) => job,
+            Next::WaitUntil(at) => {
+                now = at;
+                sync(&mut driver, now)
+            }
+            next => panic!("expected a sync, got {next:?}"),
+        };
+        driver.on_event(Event::Completed(job, pull_failed(Failure::Transient)), now);
+    }
+    // A refresh whose pull is held back ends the retries.
+    driver.on_event(Event::Refresh, now);
+    let job = sync(&mut driver, now);
+    driver.on_event(Event::Completed(job, done()), now);
+    // The next refresh fails once and waits only the first backoff.
+    driver.on_event(Event::Refresh, now);
+    let job = sync(&mut driver, now);
+    driver.on_event(Event::Completed(job, pull_failed(Failure::Transient)), now);
+    assert_eq!(driver.poll(now), Next::WaitUntil(now + SECOND));
+}
+
+#[test]
 fn backoff_doubles_up_to_its_maximum() {
     let t = Instant::now();
     let backoff = Backoff::new(Duration::from_nanos(1), Duration::from_secs(300)).unwrap();
