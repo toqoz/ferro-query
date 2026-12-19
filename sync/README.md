@@ -93,7 +93,9 @@ idempotent operation or a stable server-side deduplication key.
 - `Retry` preserves the frozen request. `Rejected` consumes the attempted
   revision. `Park` transfers responsibility for the entire target to the
   application. `Stop` commits local failure handling and propagates an error.
-  It also counts as a failed attempt of that delivery for its backoff.
+  The runner gives that delivery no backoff of its own: the `Failure` the
+  host maps the error to decides when the job, and with it the delivery,
+  runs again.
 - `Delivery::checkpoint` saves progress and related local changes atomically.
   Checkpoint versions are independent of payload and schema versions.
 - `with_format` configures a decoder for known JSON versions. A newer
@@ -225,7 +227,10 @@ which phase failed, so a failed pull does not hold back pushes: a
 `Transient` pull is retried by a later sync while new work still pushes.
 `Outage` holds back all work, `Unauthorized` waits for `authorized`. A
 failed delivery returns `Decision::Retry` from `apply` instead, and only
-that delivery waits. A panicking step counts as `Transient` for its
+that delivery waits. The error of a `Decision::Stop` comes back from
+`settle`: map it to the `Failure` that fits, such as `Unauthorized` for
+refused credentials, because that alone decides when the delivery is
+sent again. A panicking step counts as `Transient` for its
 phase, and the pushes before it still count. `Options` sets the backoff,
 the scan budget (`Option<NonZeroU32>`, 8 by default) and the clock.
 
@@ -271,6 +276,7 @@ waits behind a failure and never resends one early.
 | Failure | Retry | New work |
 | --- | --- | --- |
 | `Decision::Retry` for one delivery | That delivery, after its own backoff in the `Runner`, counted from the reply. | Pushes at once and skips it. |
+| `Decision::Stop` | As the `Failure` the host maps its error to. The delivery gets no backoff of its own. | As that `Failure`. |
 | `Failure::Transient` for a push or sync | That job kind, after its backoff. A failed pull is retried by a sync only. | Pushes at once. |
 | `Failure::Outage` | Everything, after the backoff or `Resumed`. A request sent before the last `Resumed` retries once at once instead. | Waits too. |
 | `Failure::Unauthorized` | After `Authorized`. A job that started with older credentials does not stop the driver. | Waits too. |
@@ -278,10 +284,19 @@ waits behind a failure and never resends one early.
 
 A report keeps the push and pull outcomes apart. The push outcome
 (`PushReport`) decides whether to continue, whatever the pull did, and
-`StepFailure` names the phase that ended the job. Delivery deadlines
-belong to the `Runner` alone: `Batch::next_retry` reads them at the end
-of the job, including deliveries the job did not reach, and the driver
-replaces its copy with that value.
+`StepFailure` names the phase that ended the job.
+
+The `Runner` keeps three things for each failed delivery, with separate
+lifetimes: the count of consecutive failures, which lasts until the
+delivery succeeds; the earliest time it may be sent again, which holds
+attempts back until its backoff ends; and an alarm, which starts one job
+and is then gone. A push pass takes every alarm that is due when it
+starts, and an attempt takes the alarm of its delivery. So a deadline that
+has passed cannot start job after job when its delivery was removed by a
+pull, its acknowledgement rolled back, or its job failed before the scan.
+`Batch::next_retry` reports the earliest alarm still held, including one
+that came due during a slow pull, and the driver replaces its copy with
+that value.
 
 A budget-limited run that made progress continues at once. Spending the
 budget without progress backs off. `Rejected`, `Park` and quarantine are

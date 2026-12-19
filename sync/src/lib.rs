@@ -9,6 +9,7 @@ mod diagnostics;
 mod driver;
 mod pull;
 mod worker;
+use driver::{Alarm, Failures, NotBefore};
 pub use driver::{
     Backoff, Clock, Driver, Event, Failure, Job, Next, PushReport, Report, StepFailure, SystemClock,
 };
@@ -375,6 +376,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                 self.rescan = true;
                 // An abandoned delivery must not spin in the same run.
                 self.batch.blocked.insert((attempt.seq, attempt.revision));
+                // This attempt is what the delivery's alarm was for.
+                self.batch.take_alarm((attempt.seq, attempt.revision));
                 return Ok(Some(Delivery {
                     #[cfg(feature = "tracing")]
                     trace: diagnostics::Attempt::new(),
@@ -528,9 +531,11 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         let batch = &mut pending.batch;
         let id = (self.attempt.seq, self.attempt.revision);
         match decision {
-            // A stopped attempt also counts as a failure of this delivery,
-            // so its deadline moves forward instead of staying consumed.
-            Decision::Retry | Decision::Stop(_) => batch.back_off(id),
+            Decision::Retry => batch.back_off(id),
+            // A session-wide failure. The host classifies it as a
+            // `Failure`, which decides when the job runs again. The
+            // delivery itself keeps its count and gets no deadline here.
+            Decision::Stop(_) => {}
             _ => {
                 batch.blocked.remove(&id);
                 batch.forget(id);
@@ -581,13 +586,17 @@ pub struct Batch {
     clock: Option<Deadlines>,
 }
 
-/// Retry deadlines that outlive a run, keyed by `(seq, frozen revision)`.
+/// Retry state that outlives a run, keyed by `(seq, frozen revision)`.
 #[derive(Clone, Default)]
 struct Retries(Arc<Mutex<HashMap<(i64, i64), Retry>>>);
 
+/// Three separate things with separate lifetimes. `failures` lasts until
+/// the delivery succeeds. `not_before` holds attempts back until the
+/// backoff ends. `alarm` asks for one job and is gone once a job takes it.
 struct Retry {
-    failures: u32,
-    due: Instant,
+    failures: Failures,
+    not_before: NotBefore,
+    alarm: Alarm,
 }
 
 struct Deadlines {
@@ -603,17 +612,19 @@ impl Batch {
         self.exhausted
     }
 
-    /// The earliest retry deadline the runner holds for any failed
-    /// delivery, including ones this run did not reach. It can be in the
-    /// past for a delivery that is due but was not attempted. Only
+    /// The earliest alarm the runner holds for a failed delivery,
+    /// including deliveries this run did not reach. An alarm belongs to
+    /// one job: a push pass takes every alarm that is due when it starts,
+    /// and an attempt takes its delivery's alarm. So this is in the past
+    /// only for a delivery that became due after the job started. Only
     /// batches from a [`Runner`] track deadlines.
     pub fn next_retry(&self) -> Option<Instant> {
         let clock = self.clock.as_ref()?;
         let retries = clock.retries.0.lock().unwrap();
-        retries.values().map(|retry| retry.due).min()
+        retries.values().filter_map(|retry| retry.alarm.at()).min()
     }
 
-    /// A delivery that failed earlier waits for its own deadline, so new
+    /// A delivery that failed earlier waits for its own backoff, so new
     /// work does not resend it.
     fn deferred(&mut self, seq: i64, revision: i64) -> bool {
         let Some(clock) = &self.clock else {
@@ -622,7 +633,7 @@ impl Batch {
         let now = clock.time.now();
         matches!(
             clock.retries.0.lock().unwrap().get(&(seq, revision)),
-            Some(retry) if retry.due > now
+            Some(retry) if !retry.not_before.allows(now)
         )
     }
 
@@ -634,17 +645,38 @@ impl Batch {
         // earlier delivery in the same run can take a long time.
         let now = clock.time.now();
         let mut retries = clock.retries.0.lock().unwrap();
-        let retry = retries.entry(id).or_insert(Retry {
-            failures: 0,
-            due: now,
+        let retry = retries.entry(id).or_insert_with(|| Retry {
+            failures: Failures::default(),
+            not_before: NotBefore::now(now),
+            alarm: Alarm::default(),
         });
-        retry.failures = retry.failures.saturating_add(1);
-        retry.due = clock.backoff.after(now, retry.failures);
+        retry.not_before = retry.failures.record(&clock.backoff, now);
+        retry.alarm = retry.not_before.alarm();
     }
 
     fn forget(&mut self, id: (i64, i64)) {
         if let Some(clock) = &self.clock {
             clock.retries.0.lock().unwrap().remove(&id);
+        }
+    }
+
+    fn take_alarm(&mut self, id: (i64, i64)) {
+        if let Some(clock) = &self.clock
+            && let Some(retry) = clock.retries.0.lock().unwrap().get_mut(&id)
+        {
+            retry.alarm.take();
+        }
+    }
+
+    /// A push pass starts now. It scans every delivery whose backoff has
+    /// ended, or ends early and the job's report asks for another job.
+    /// Either way the alarms that are due have done their part.
+    fn take_due_alarms(&mut self) {
+        if let Some(clock) = &self.clock {
+            let now = clock.time.now();
+            for retry in clock.retries.0.lock().unwrap().values_mut() {
+                retry.alarm.take_due(now);
+            }
         }
     }
 
@@ -678,6 +710,9 @@ pub enum Decision<E> {
     /// Unknown outcome. Keep the exact request for a future run.
     Retry,
     /// Persist failure state before propagating a session-wide failure.
+    /// The runner does not back off this delivery: the host classifies
+    /// the error, for example as a [`Failure`], and that decides when the
+    /// job runs again.
     Stop(E),
 }
 
@@ -774,19 +809,24 @@ impl Runner {
                 Err(observed) => state = observed,
             }
         };
+        let mut batch = Batch {
+            clock: Some(Deadlines {
+                time: self.clock.clone(),
+                backoff: self.backoff,
+                retries: self.retries.clone(),
+            }),
+            ..Batch::default()
+        };
+        if acquired {
+            // Even if the job fails before its first pass.
+            batch.take_due_alarms();
+        }
         Run {
             #[cfg(feature = "tracing")]
             root: diagnostics::start(acquired),
             owner: acquired.then_some(&self.state),
             phase: Phase::Start,
-            batch: Batch {
-                clock: Some(Deadlines {
-                    time: self.clock.clone(),
-                    backoff: self.backoff,
-                    retries: self.retries.clone(),
-                }),
-                ..Batch::default()
-            },
+            batch,
         }
     }
 }
@@ -884,6 +924,7 @@ impl Run<'_> {
                 "sync.push", trigger = if initial { "start" } else { "wake" }),
             );
         }
+        self.batch.take_due_alarms();
         Some(&mut self.batch)
     }
 }
