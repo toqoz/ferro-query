@@ -1,0 +1,632 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+/// Install once as an application migration, before the first sync.
+pub const SCHEMA: &str = include_str!("../schema.sql");
+
+mod pull;
+pub use pull::Pull;
+
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    collections::HashSet,
+    marker::PhantomData,
+    sync::atomic::{AtomicU8, Ordering},
+};
+use whit_sqlite::{
+    Error, Result as SqlResult, Session,
+    rusqlite::{
+        params,
+        types::{FromSql, ToSql},
+    },
+};
+
+/// The host provides the same transaction boundary used by its ordinary commands.
+pub trait Store {
+    type Error: From<Error>;
+    fn read<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> Result<T, Self::Error>;
+    fn write<T>(
+        &self,
+        f: impl FnOnce(&Session<'_>) -> Result<T, Self::Error>,
+    ) -> Result<T, Self::Error>;
+}
+
+impl Store for whit_sqlite::Database {
+    type Error = Error;
+    fn read<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> SqlResult<T> {
+        self.read(f)
+    }
+    fn write<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> SqlResult<T> {
+        self.write(|tx| f(tx))
+    }
+}
+
+fn encode<R: Serialize>(value: &R) -> SqlResult<String> {
+    serde_json::to_string(value).map_err(|_| Error::Invalid("cannot encode operation"))
+}
+
+/// K must have a stable, lossless SQLite representation. R is a persisted wire
+/// format. Version numbers are local to the queue, independent of SQLite schema versions.
+pub struct Outbox<K, R> {
+    name: &'static str,
+    version: i64,
+    decode: fn(i64, &[u8]) -> Option<R>,
+    marker: PhantomData<fn(K) -> R>,
+}
+
+impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            version: 1,
+            decode: |version, bytes| match version {
+                1 => serde_json::from_slice(bytes).ok(),
+                _ => None,
+            },
+            marker: PhantomData,
+        }
+    }
+
+    /// New writes use the current JSON representation. Decode old versions
+    /// from the frozen bytes alone. None means corrupt *known* data.
+    /// A newer version is never passed to the decoder, rewritten or parked.
+    pub const fn with_format(self, version: i64, decode: fn(i64, &[u8]) -> Option<R>) -> Self {
+        assert!(version > 0);
+        Self {
+            version,
+            decode,
+            ..self
+        }
+    }
+
+    /// Coalesce unfinished changes. Never replace a request already on the wire.
+    pub fn schedule(&self, tx: &Session<'_>, key: K, owner: &str) -> SqlResult<()> {
+        let changed = tx.execute(
+            "INSERT INTO sync_outbox(queue,target,owner) VALUES(?1,?2,?3)
+            ON CONFLICT(queue,target) DO UPDATE SET revision=revision+1
+            WHERE immutable=0 AND owner=excluded.owner",
+            params![self.name, key, owner],
+        )?;
+        if changed == 0 {
+            return Err(Error::Invalid("immutable operation or owner mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Capture a command now. Duplicate operation IDs fail instead of overwriting work.
+    pub fn enqueue(&self, tx: &Session<'_>, key: K, owner: &str, request: &R) -> SqlResult<()> {
+        let payload = encode(request)?;
+        tx.execute(
+            "INSERT INTO sync_outbox(queue,target,owner,frozen,payload,immutable,payload_version)
+            VALUES(?1,?2,?3,1,?4,1,?5)",
+            params![self.name, key, owner, payload, self.version],
+        )?;
+        Ok(())
+    }
+
+    /// Cancellation is safe only while no remote effect is possible.
+    pub fn cancel_pending(&self, tx: &Session<'_>, key: K) -> SqlResult<bool> {
+        Ok(tx.execute(
+            "DELETE FROM sync_outbox WHERE queue=?1 AND target=?2 AND frozen IS NULL",
+            params![self.name, key],
+        )? == 1)
+    }
+
+    #[cfg(test)]
+    pub fn keys(&self, tx: &Session<'_>) -> SqlResult<Vec<K>> {
+        tx.query(
+            "SELECT target FROM sync_outbox WHERE queue=?1 ORDER BY seq",
+            params![self.name],
+            |r| r.get(0),
+        )
+    }
+
+    fn reserve<P: Push<K, R>>(
+        &self,
+        tx: &Session<'_>,
+        key: &K,
+        push: &P,
+    ) -> Result<Reservation<R>, P::Error> {
+        let row = tx.optional(
+            "SELECT seq, revision, frozen, owner, CAST(payload AS BLOB),
+                    CASE WHEN typeof(payload_version)='integer' THEN payload_version ELSE 0 END
+             FROM sync_outbox WHERE queue=?1 AND target=?2",
+            params![self.name, key],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )?;
+        let Some((seq, revision, frozen, owner, payload, version)) = row else {
+            return Ok(Reservation::Skipped);
+        };
+        if owner.as_deref() != Some(push.owner()) {
+            return Err(Error::Invalid("operation belongs to a different owner").into());
+        }
+        if let (Some(revision), Some(bytes)) = (frozen, payload) {
+            if version > self.version {
+                return Ok(Reservation::Unsupported(seq, revision));
+            }
+            let Some(request) = (self.decode)(version, &bytes) else {
+                // Ownership and transaction errors still fail closed. Only an
+                // individual wire-format error can move to quarantine.
+                tx.execute(
+                    "INSERT INTO sync_quarantine
+                    (seq,queue,target,owner,revision,frozen,payload,immutable,payload_version,checkpoint,checkpoint_version)
+                    SELECT seq,queue,target,owner,revision,frozen,CAST(payload AS BLOB),immutable,payload_version,checkpoint,checkpoint_version
+                    FROM sync_outbox WHERE seq=?1",
+                    [seq],
+                )?;
+                tx.execute("DELETE FROM sync_outbox WHERE seq=?1", [seq])?;
+                push.quarantined(tx, key)?;
+                return Ok(Reservation::Quarantined);
+            };
+            return Ok(Reservation::Ready(Attempt {
+                seq,
+                revision,
+                request,
+            }));
+        }
+        let Some(request) = push.prepare(tx, key)? else {
+            tx.execute(
+                "DELETE FROM sync_outbox WHERE seq=?1 AND frozen IS NULL",
+                params![seq],
+            )?;
+            return Ok(Reservation::Skipped);
+        };
+        tx.execute(
+            "UPDATE sync_outbox SET frozen=revision, owner=?2, payload=?3, payload_version=?4 WHERE seq=?1",
+            params![seq, push.owner(), encode(&request)?, self.version],
+        )?;
+        Ok(Reservation::Ready(Attempt {
+            seq,
+            revision,
+            request,
+        }))
+    }
+
+    fn settle<P: Push<K, R>>(
+        &self,
+        tx: &Session<'_>,
+        key: &K,
+        attempt: &Attempt<R>,
+        reply: P::Reply,
+        push: &P,
+    ) -> Result<Decision<P::Error>, P::Error> {
+        let (revision, immutable) = tx.one(
+            "SELECT revision=frozen, immutable FROM sync_outbox WHERE seq=?1 AND frozen=?2",
+            params![attempt.seq, attempt.revision],
+            |r| {
+                Ok((
+                    if r.get::<_, bool>(0)? {
+                        Revision::Current
+                    } else {
+                        Revision::Superseded
+                    },
+                    r.get::<_, bool>(1)?,
+                ))
+            },
+        )?;
+        let decision = push.apply(tx, key, &attempt.request, reply, revision)?;
+        match decision {
+            Decision::Retry | Decision::Stop(_) => {}
+            Decision::Done | Decision::Rejected if !immutable => {
+                // An apply callback can itself schedule more work in this transaction.
+                if tx.execute(
+                    "DELETE FROM sync_outbox WHERE seq=?1 AND revision=frozen",
+                    params![attempt.seq],
+                )? == 1
+                {
+                    return Ok(decision);
+                }
+                tx.execute(
+                    "UPDATE sync_outbox SET frozen=NULL,payload=NULL,checkpoint=NULL,checkpoint_version=NULL WHERE seq=?1",
+                    params![attempt.seq],
+                )?;
+            }
+            _ => {
+                tx.execute("DELETE FROM sync_outbox WHERE seq=?1", params![attempt.seq])?;
+            }
+        }
+        Ok(decision)
+    }
+
+    /// No transaction or storage session escapes next() or settle().
+    /// The caller chooses how to send each request, including awaiting I/O.
+    pub fn deliveries<'a, S: Store, P: Push<K, R, Error = S::Error>>(
+        &'a self,
+        store: &'a S,
+        push: &'a P,
+        batch: &'a mut Batch,
+    ) -> Deliveries<'a, K, R, S, P> {
+        Deliveries {
+            queue: self,
+            store,
+            push,
+            batch,
+            work: Vec::new().into_iter(),
+            after: 0,
+            through: 0,
+            rescan: false,
+        }
+    }
+}
+
+/// Scan once per round so one busy key cannot starve the other keys.
+/// A new round picks up edits scheduled during the previous round.
+pub struct Deliveries<'a, K, R, S, P> {
+    queue: &'a Outbox<K, R>,
+    store: &'a S,
+    push: &'a P,
+    batch: &'a mut Batch,
+    work: std::vec::IntoIter<(i64, K, i64)>,
+    after: i64,
+    through: i64,
+    rescan: bool,
+}
+
+impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R, Error = S::Error>>
+    Deliveries<'_, K, R, S, P>
+{
+    /// The returned delivery borrows this scan until settled or dropped.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "Iterator cannot lend its mutable borrow to each delivery"
+    )]
+    pub fn next(&mut self) -> Result<Option<Delivery<'_, Self, K, R>>, S::Error> {
+        loop {
+            for (seq, key, revision) in self.work.by_ref() {
+                if self.batch.blocked.contains(&(seq, revision)) {
+                    continue;
+                }
+                let attempt = match self
+                    .store
+                    .write(|tx| self.queue.reserve(tx, &key, self.push))?
+                {
+                    Reservation::Ready(a) => a,
+                    Reservation::Skipped => continue,
+                    Reservation::Unsupported(seq, revision) => {
+                        self.batch.blocked.insert((seq, revision));
+                        self.batch.unsupported += 1;
+                        continue;
+                    }
+                    Reservation::Quarantined => {
+                        self.batch.failed += 1;
+                        continue;
+                    }
+                };
+                self.rescan = true;
+                // An abandoned delivery must not spin in the same run.
+                self.batch.blocked.insert((attempt.seq, attempt.revision));
+                return Ok(Some(Delivery {
+                    pending: self,
+                    key,
+                    attempt,
+                }));
+            }
+            // Freeze the scan boundary too: a busy producer can keep adding
+            // new keys while the transport is suspended.
+            if self.after == 0 {
+                if let Some(left) = &mut self.batch.scans_left {
+                    if *left == 0 {
+                        return Ok(None);
+                    }
+                    *left -= 1;
+                }
+                self.through = self.store.read(|tx| {
+                    tx.one(
+                        "SELECT coalesce(max(seq),0) FROM sync_outbox WHERE queue=?1",
+                        [self.queue.name],
+                        |r| r.get(0),
+                    )
+                })?;
+            }
+            // Keyset pagination also bounds the memory used by a cold-start backlog.
+            let rows = self.store.read(|tx| {
+                tx.query(
+                    "SELECT seq,target,coalesce(frozen,revision) FROM sync_outbox
+                     WHERE queue=?1 AND seq>?2 AND seq<=?3 ORDER BY seq LIMIT 64",
+                    params![self.queue.name, self.after, self.through],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })?;
+            if let Some((last, _, _)) = rows.last() {
+                self.after = *last;
+                self.work = rows.into_iter();
+            } else if self.rescan {
+                self.after = 0;
+                self.rescan = false;
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// A receipt is tied to the frozen request and its original store. Borrowing
+/// the batch exclusively prevents the next delivery until this one is done.
+/// Cancellation leaves the frozen payload in SQLite for the next run.
+#[must_use = "settle the reply or leave the request frozen for replay"]
+pub struct Delivery<'a, D, K, R> {
+    pending: &'a mut D,
+    key: K,
+    attempt: Attempt<R>,
+}
+
+impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R, Error = S::Error>>
+    Delivery<'_, Deliveries<'_, K, R, S, P>, K, R>
+{
+    /// The key can identify an immutable command. A coalesced target
+    /// needs its own per-operation identity in the request.
+    pub fn request(&self) -> (&K, &R) {
+        (&self.key, &self.attempt.request)
+    }
+
+    /// Resume an app-defined, versioned checkpoint for this exact frozen
+    /// request. An unknown or malformed checkpoint is an error, never a
+    /// reason to restart the operation as if it had no remote effects.
+    pub fn load_checkpoint<T: DeserializeOwned>(
+        &self,
+        version: i64,
+    ) -> Result<Option<T>, S::Error> {
+        let (format, bytes) = self.pending.store.read(|tx| {
+            tx.one(
+                "SELECT checkpoint_version, CAST(checkpoint AS BLOB) FROM sync_outbox WHERE seq=?1 AND frozen=?2 AND owner=?3",
+                params![self.attempt.seq, self.attempt.revision, self.pending.push.owner()],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+        })?;
+        match (format, bytes) {
+            (None, None) => Ok(None),
+            (Some(actual), Some(bytes)) if actual == version && version > 0 => {
+                serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|_| Error::Invalid("invalid delivery checkpoint").into())
+            }
+            _ => Err(Error::Invalid("unsupported delivery checkpoint").into()),
+        }
+    }
+
+    /// Persist progress and any associated domain receipt atomically.
+    /// No transaction is held across transport. A newer scheduled revision
+    /// does not replace the checkpoint until this delivery is settled.
+    pub fn checkpoint<T: Serialize>(
+        &self,
+        version: i64,
+        value: &T,
+        apply: impl FnOnce(&Session<'_>) -> Result<(), S::Error>,
+    ) -> Result<(), S::Error> {
+        if version <= 0 {
+            return Err(Error::Invalid("invalid checkpoint version").into());
+        }
+        let bytes =
+            serde_json::to_vec(value).map_err(|_| Error::Invalid("cannot encode checkpoint"))?;
+        self.pending.store.write(|tx| {
+            let changed = tx.execute(
+                "UPDATE sync_outbox SET checkpoint=?1,checkpoint_version=?2
+                 WHERE seq=?3 AND frozen=?4 AND owner=?5
+                 AND (checkpoint_version IS NULL OR checkpoint_version=?2)",
+                params![
+                    bytes,
+                    version,
+                    self.attempt.seq,
+                    self.attempt.revision,
+                    self.pending.push.owner()
+                ],
+            )?;
+            if changed != 1 {
+                return Err(Error::Invalid("stale or unsupported checkpoint").into());
+            }
+            apply(tx)
+        })
+    }
+
+    pub fn settle(self, reply: P::Reply) -> Result<(), S::Error> {
+        let pending = self.pending;
+        let decision = pending.store.write(|tx| {
+            pending
+                .queue
+                .settle(tx, &self.key, &self.attempt, reply, pending.push)
+        })?;
+        let batch = &mut pending.batch;
+        if !matches!(decision, Decision::Retry | Decision::Stop(_)) {
+            batch
+                .blocked
+                .remove(&(self.attempt.seq, self.attempt.revision));
+        }
+        match decision {
+            Decision::Done => batch.sent += 1,
+            Decision::Park => batch.parked += 1,
+            Decision::Retry | Decision::Rejected => batch.failed += 1,
+            Decision::Stop(e) => return Err(e),
+        }
+        Ok(())
+    }
+}
+
+enum Reservation<R> {
+    Ready(Attempt<R>),
+    Skipped,
+    Quarantined,
+    Unsupported(i64, i64),
+}
+
+struct Attempt<R> {
+    seq: i64,
+    revision: i64,
+    request: R,
+}
+
+#[derive(Default)]
+pub struct Batch {
+    blocked: HashSet<(i64, i64)>,
+    pub sent: u32,
+    pub failed: u32,
+    pub parked: u32,
+    /// Frozen requests that need a newer decoder. They remain in the queue.
+    pub unsupported: u32,
+    scans_left: Option<u32>,
+}
+
+pub enum Decision<E> {
+    Done,
+    /// The app stored a conflict or otherwise took ownership of the latest intent.
+    Park,
+    /// Definite rejection. Persist failure in apply, consume just that
+    /// revision and allow a newer scheduled edit to proceed.
+    Rejected,
+    /// Unknown outcome. Keep the exact request for a future run.
+    Retry,
+    /// Persist failure state before propagating a session-wide failure.
+    Stop(E),
+}
+
+/// Whether a local change followed the snapshot being acknowledged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Revision {
+    Current,
+    Superseded,
+}
+
+/// prepare and apply run inside write transactions. Both must be local.
+/// The transport belongs to the caller and may repeat after interruption.
+pub trait Push<K, R> {
+    type Error: From<Error>;
+    type Reply;
+    fn owner(&self) -> &str;
+    /// Runs atomically with moving an unreadable frozen request out of the active queue.
+    fn quarantined(&self, _tx: &Session<'_>, _key: &K) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// None consumes a target with no remaining work.
+    fn prepare(&self, tx: &Session<'_>, key: &K) -> Result<Option<R>, Self::Error>;
+    /// For Superseded, preserve newer edits while advancing remote metadata.
+    fn apply(
+        &self,
+        tx: &Session<'_>,
+        key: &K,
+        request: &R,
+        reply: Self::Reply,
+        revision: Revision,
+    ) -> Result<Decision<Self::Error>, Self::Error>;
+}
+
+#[derive(Default)]
+pub struct Runner(AtomicU8);
+
+/// Coalesce concurrent wakes, including those arriving during the pull phase.
+impl Runner {
+    /// A committed edit during pull needs another push, even without a UI wake.
+    pub fn notify(&self) {
+        let _ = self
+            .0
+            .compare_exchange(RUNNING, REQUESTED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn start(&self) -> Run<'_> {
+        // Retry if the owner finished between observing it and requesting
+        // another pass. In that case this caller can acquire the idle runner.
+        let mut state = self.0.load(Ordering::Acquire);
+        let acquired = loop {
+            let next = if state == IDLE { RUNNING } else { REQUESTED };
+            match self
+                .0
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(previous) => break previous == IDLE,
+                Err(observed) => state = observed,
+            }
+        };
+        Run {
+            owner: acquired.then_some(&self.0),
+            phase: Phase::Start,
+            batch: Batch::default(),
+        }
+    }
+}
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const REQUESTED: u8 = 2;
+
+/// Lives across the whole pass including any await points and optional pull.
+/// A concurrent start only requests another pass and gets an empty run.
+pub struct Run<'a> {
+    owner: Option<&'a AtomicU8>,
+    phase: Phase,
+    pub batch: Batch,
+}
+
+enum Phase {
+    Start,
+    Pull,
+    Drain,
+}
+
+/// One full sync pushes, pulls once, then drains wakes received in either phase.
+pub enum Step<'a> {
+    Push(&'a mut Batch),
+    Pull,
+}
+
+impl Run<'_> {
+    /// This run owns the account's sync (a concurrent start does not).
+    pub fn owns(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    /// Bound work across all scans of this run. Unsent edits stay durable.
+    pub fn limit_scans(&mut self, limit: u32) {
+        self.batch.scans_left = Some(limit);
+    }
+
+    /// A recoverable pull error can be returned after draining the remaining steps.
+    pub fn next_step(&mut self) -> Option<Step<'_>> {
+        if matches!(self.phase, Phase::Pull) {
+            self.phase = Phase::Drain;
+            return Some(Step::Pull);
+        }
+        self.next_push().map(Step::Push)
+    }
+
+    /// Push-only clients can drive the same wake protocol without a pull.
+    pub fn next_push(&mut self) -> Option<&mut Batch> {
+        let owner = self.owner?;
+        if matches!(self.phase, Phase::Start) {
+            self.phase = Phase::Pull;
+        } else {
+            self.phase = Phase::Drain;
+            if self.batch.scans_left == Some(0) {
+                owner.store(IDLE, Ordering::Release);
+                self.owner = None;
+                return None;
+            }
+            // A concurrent wake either acquires IDLE or requests this pass.
+            if owner
+                .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.owner = None;
+                return None;
+            }
+            owner.store(RUNNING, Ordering::Release);
+        }
+        Some(&mut self.batch)
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner {
+            owner.store(IDLE, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

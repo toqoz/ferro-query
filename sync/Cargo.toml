@@ -1,0 +1,17 @@
+[package]
+name = "whit-sync"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+description = "Durable outbox, replayable deliveries and pull checkpoints for Whit SQLite"
+repository = "https://github.com/toqoz/whit"
+publish = false
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+whit-sqlite = { path = "../sqlite" }
+
+[dev-dependencies]
+tempfile = "3"

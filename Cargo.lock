@@ -1011,6 +1011,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "whit-sync"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "whit-sqlite",
+]
+
+[[package]]
 name = "whit-tracing"
 version = "0.1.0"
 dependencies = [

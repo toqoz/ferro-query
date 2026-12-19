@@ -7,7 +7,7 @@ A toolkit for building local-first apps with shared Rust logic and platform-nati
 Use Whit Query to share Rust data across SwiftUI and Jetpack Compose views. Use Whit SQLite on its own or connect it to Whit Query to refresh views after a write. Use Whit Restore to restore native navigation and screen state, with no Rust dependency.
 
 The repository is organized by feature: [Query](query), [Restore](restore),
-[SQLite](sqlite), [Tracing](tracing), and the [Whit CLI](cli). Cargo and Swift Package Manager
+[SQLite](sqlite), [Sync](sync), [Tracing](tracing), and the [Whit CLI](cli). Cargo and Swift Package Manager
 entry points remain at the repository root.
 
 ## Whit Build
@@ -34,6 +34,12 @@ saved state to a session and supports custom containers and Navigation 3.
 On both platforms a window restores after the system ends the app and starts
 over after the user closes it. Neither library depends on Rust. Try the
 [iOS restoration sample](examples/restore/ios) or the [Android editor](examples/catalog/mobile#try-android-restoration).
+
+## Whit Sync
+
+[Whit Sync](sync) stores outgoing changes and pull cursors in the same SQLite
+database as application data. Drive deliveries with your own transport and
+choose how to apply replies, retry ambiguous requests and handle conflicts.
 
 ## Whit Tracing
 

@@ -6,6 +6,7 @@ members = [
     "query/rust/whit-query-uniffi",
     "query/rust/whit-query-bindgen",
     "sqlite",
+    "sync",
     "query/rust/whit-query-sqlite",
 ]
 resolver = "3"
