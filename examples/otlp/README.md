@@ -16,8 +16,9 @@ cargo run --locked --manifest-path examples/otlp/Cargo.toml
 [The example](src/main.rs) creates a native task named `demo.refresh`
 and a child HTTP client attempt named `catalog.list` using a synthetic
 200 response. Only the export goes over the network. Look for service
-`whit-demo`, span names `native.task` and `http.client`, and the
-`operation` attribute.
+`whit-demo` and span names `demo.refresh` and `http.client`. The native
+task records its operation as `otel.name`, which replaces the fixed
+`native.task` name in OpenTelemetry.
 
 This workspace keeps the SDK and transport outside the mobile dependency
 graph. To integrate it, install the layer instead of calling

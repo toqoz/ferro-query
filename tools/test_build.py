@@ -1,5 +1,6 @@
 """Exercise real Cargo and UniFFI artifacts, including a target-dependent API."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -93,6 +94,41 @@ pub fn another() {}
     assert snapshot == {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
 
 
+def check_tracing(directory):
+    """A component with only whit_tracing::export!() gets the native helpers."""
+    src = directory / "src"
+    src.mkdir()
+    (directory / "Cargo.toml").write_text(f"""
+[workspace]
+[package]
+name = "trace-test"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+uniffi = "0.33"
+whit-tracing = {{ path = "{(ROOT / 'tracing').as_posix()}" }}
+""")
+    (src / "lib.rs").write_text("""uniffi::setup_scaffolding!();
+whit_tracing::export!();
+#[uniffi::export]
+pub fn save(parent: Option<std::sync::Arc<WhitTrace>>) -> u32 {
+    WhitTrace::scope(parent.as_deref(), || 1)
+}
+""")
+    out = directory / "generated"
+    for args in (["--query"], []):
+        shutil.rmtree(out, ignore_errors=True)
+        build(directory, "host", *args, case="tracing " + " ".join(args))
+        swift = (out / "swift/WhitModels.swift").read_text()
+        kotlin = (out / "kotlin/WhitModels.kt").read_text()
+        assert "enum WhitTracing" in swift
+        assert "fun currentWhitTrace" in kotlin
+        assert "import whit.query" not in kotlin
+        assert not (out / "kotlin/WhitCompose.kt").exists()
+
+
 if __name__ == "__main__":
     # Use the checkout's Cargo configuration and reuse its target cache.
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
@@ -100,3 +136,6 @@ if __name__ == "__main__":
     target.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=target, prefix="whit fixture ") as tmp:
         check(Path(tmp), "android" if "--android" in sys.argv else "host")
+    if "--android" not in sys.argv:
+        with tempfile.TemporaryDirectory(dir=target, prefix="whit fixture ") as tmp:
+            check_tracing(Path(tmp))

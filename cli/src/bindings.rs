@@ -87,10 +87,17 @@ pub fn generate(
         whit_query_bindgen::render(metadata, project.settings.component.as_deref(), languages)?
     } else {
         // UniFFI rejects empty metadata itself. Only compare across slices here.
-        if !single_plain {
-            validate(libraries)?;
-        }
-        Vec::new()
+        let metadata = if single_plain {
+            extract_from_library(&libraries[0]).unwrap_or_default()
+        } else {
+            validate(libraries)?
+        };
+        // whit_tracing::export!() gets its helpers even without query models.
+        whit_query_bindgen::render_tracing(
+            metadata,
+            project.settings.component.as_deref(),
+            languages,
+        )?
     };
     for &language in languages {
         let mut paths = BindgenPaths::default();

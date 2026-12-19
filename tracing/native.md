@@ -17,9 +17,11 @@ fn rename_product(input: Rename) -> Result<(), WriteFailure> {
 }
 ```
 
-Regenerate the bindings and models together with Whit Build. The model
-generator emits the task helpers whenever the component exports
-`WhitTrace`, with or without traced commands. See the
+Regenerate the bindings and models together with Whit Build. It emits
+the task helpers in `WhitModels.swift` and `WhitModels.kt` whenever the
+component exports `WhitTrace`, with or without queries, commands or the
+`query` setting. A component without queries gets no `WhitCompose.kt` and
+no WhitQuery import. See the
 [Catalog component](../examples/catalog/src/lib.rs) and
 [command](../examples/catalog/src/writes.rs).
 
