@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -187,7 +187,7 @@ fn commits_start_pushes_without_application_calls() {
     );
     let sent = Arc::new(Mutex::new(Vec::new()));
     let (pushed, pushes) = mpsc::channel();
-    let flaky = Arc::new(AtomicUsize::new(1));
+    let flaky = Arc::new(AtomicBool::new(true));
     let (store, sink) = (db.clone(), Sink(sent.clone()));
     let worker = Worker::spawn(
         Arc::new(Runner::new(backoff())),
@@ -198,9 +198,7 @@ fn commits_start_pushes_without_application_calls() {
                 let mut pending = NOTES.deliveries(&*store, &sink, batch);
                 while let Some(delivery) = pending.next().unwrap() {
                     // The first attempt fails once and is retried by deadline.
-                    let accepted = flaky
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_err();
+                    let accepted = !flaky.swap(false, Ordering::SeqCst);
                     delivery.settle(accepted).unwrap();
                 }
             }
