@@ -1,21 +1,34 @@
-//! A standard executor for [`Driver`]: one thread per account, woken by
-//! events or by the next deadline. Applications that use their own async
-//! runtime can drive [`Driver`] directly instead.
-use crate::{Backoff, Driver, Event, Failure, Next, Report, Runner};
+//! The standard way to run sync: one thread per account that owns the
+//! [`Runner`] and the [`Driver`]. The application writes only the push and
+//! pull steps. Applications with their own async runtime can drive
+//! [`Driver`] and [`Runner`] directly instead.
+use crate::{Backoff, Clock, Driver, Event, Failure, Next, Report, Runner, Step, SystemClock};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::JoinHandle,
-    time::Instant,
 };
 
-/// The job the application runs for the worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Work {
-    /// Drain the outboxes with [`Run::next_push`](crate::Run::next_push).
-    Push,
-    /// Push, pull and drain with [`Run::next_step`](crate::Run::next_step).
-    Sync,
+/// Settings for an [`Engine`].
+#[derive(Clone)]
+pub struct Options {
+    /// Spacing of retries, for failed deliveries and for failed jobs.
+    pub backoff: Backoff,
+    /// Scans per queue in one job. A job that runs out continues at once
+    /// while it makes progress. `None` scans without a limit.
+    pub scan_limit: Option<u32>,
+    /// The time source for every deadline.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            backoff: Backoff::default(),
+            scan_limit: Some(8),
+            clock: Arc::new(SystemClock),
+        }
+    }
 }
 
 struct State {
@@ -27,7 +40,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    runner: Arc<Runner>,
+    runner: Runner,
+    options: Options,
 }
 
 impl Shared {
@@ -36,84 +50,142 @@ impl Shared {
     }
 
     fn send(&self, event: Event) {
-        // Completions come only from the worker's own jobs.
-        if matches!(event, Event::Completed(..)) {
-            return;
-        }
-        if event == Event::Resumed {
-            self.runner.retry_now();
-        }
         let mut state = self.lock();
-        state.driver.on_event(event, Instant::now());
+        state.driver.on_event(event, self.options.clock.now());
         drop(state);
         self.changed.notify_one();
     }
-}
 
-/// Sends events to a [`Worker`] from any thread, including a
-/// [`Database::on_signal`](whit_sqlite::Database::on_signal) handler. Sending
-/// never waits for a job: the worker holds no lock while a job runs.
-#[derive(Clone)]
-pub struct Handle(Arc<Shared>);
-
-impl Handle {
-    /// Pass `Scheduled`, `Wake`, `Resumed`, `Refresh` or `Authorized`.
-    /// `Resumed` also makes failed deliveries due. `Completed` is ignored.
-    pub fn send(&self, event: Event) {
-        self.0.send(event);
+    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
     }
 }
 
-/// Owns the sync thread of one account. The application supplies only the
-/// job: its transport, error classification and conflict rules.
+/// An account's sync before its thread starts. Create it before the
+/// database, so commit signals reach it from the first write.
 ///
-/// Stopping, including by drop, waits for a running job to return and
-/// starts no other. Whit does not interrupt the transport: cancel it from
-/// the application if needed. An unsettled delivery stays frozen and is
-/// replayed by the next worker, so stop before closing the database, for
-/// example on sign-out.
-pub struct Worker {
+/// ```
+/// # use whit_sqlite::{Config, Database};
+/// # use whit_sync::{Engine, OutboxScheduled, SCHEMA};
+/// # fn main() -> whit_sqlite::Result<()> {
+/// # let dir = tempfile::tempdir().unwrap();
+/// let engine = Engine::default();
+/// let db = Database::open(dir.path().join("app.db"), Config::default(), &[SCHEMA])?
+///     .on_signal::<OutboxScheduled>(engine.waker());
+/// # Ok(())
+/// # }
+/// ```
+pub struct Engine {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
-impl Worker {
-    /// Start the thread and request a first push, which recovers work left
-    /// by an earlier process. `run` receives each job with the runner and
-    /// the time to pass to [`Runner::start`]. A panic in `run` counts as
-    /// [`Failure::Transient`].
-    pub fn spawn(
-        runner: Arc<Runner>,
-        backoff: Backoff,
-        mut run: impl FnMut(Work, &Runner, Instant) -> Report + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let mut driver = Driver::new(backoff);
-        driver.on_event(Event::Resumed, Instant::now());
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                driver,
-                paused: false,
-                stopped: false,
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new(Options::default())
+    }
+}
+
+impl Engine {
+    /// The first job pushes, to recover work left by an earlier process.
+    pub fn new(options: Options) -> Self {
+        let mut driver = Driver::new(options.backoff);
+        driver.on_event(Event::Resumed, options.clock.now());
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    driver,
+                    paused: false,
+                    stopped: false,
+                }),
+                changed: Condvar::new(),
+                runner: Runner::with_clock(options.backoff, options.clock.clone()),
+                options,
             }),
-            changed: Condvar::new(),
-            runner,
-        });
-        let inner = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("whit-sync".into())
-            .spawn(move || work(&inner, &mut run))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
+        }
+    }
+
+    /// Requests a push. Pass it to `Database::on_signal::<OutboxScheduled>`.
+    /// It never waits for a running job.
+    pub fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let handle = self.handle();
+        move || handle.wake()
     }
 
     pub fn handle(&self) -> Handle {
         Handle(self.shared.clone())
     }
 
-    pub fn send(&self, event: Event) {
-        self.shared.send(event);
+    /// Start the account's thread. `step` runs every push and pull: drain
+    /// the outboxes into `Step::Push` and import into `Step::Pull`. Return
+    /// a [`Failure`] to end the job early. A panic counts as
+    /// [`Failure::Transient`].
+    pub fn spawn(
+        self,
+        mut step: impl FnMut(Step<'_>) -> Result<(), Failure> + Send + 'static,
+    ) -> std::io::Result<Worker> {
+        let shared = self.shared;
+        let inner = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("whit-sync".into())
+            .spawn(move || work(&inner, &mut step))?;
+        Ok(Worker {
+            shared,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// Requests work from any thread. Each call only records the request and
+/// never waits for a running job.
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+impl Handle {
+    /// Push now. Commit signals do this. Call it also from cross-process
+    /// notifications when another process writes the same database.
+    pub fn wake(&self) {
+        self.0.send(Event::Scheduled);
+    }
+
+    /// Push, pull once, then push anything scheduled meanwhile.
+    pub fn refresh(&self) {
+        self.0.send(Event::Refresh);
+    }
+
+    /// New credentials are in place: resume after an authorization failure.
+    pub fn authorized(&self) {
+        self.0.send(Event::Authorized);
+    }
+}
+
+/// The running sync thread of one account.
+///
+/// Stopping, including by drop, waits for a running job to return and
+/// starts no other. Whit does not interrupt the transport: cancel it from
+/// the application when stopping must be quick. An unsettled delivery stays
+/// frozen and is replayed later, so stop before closing the database, for
+/// example on sign-out. Dropping the worker on its own thread, inside a
+/// step, stops it after that step without waiting.
+pub struct Worker {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn handle(&self) -> Handle {
+        Handle(self.shared.clone())
+    }
+
+    pub fn wake(&self) {
+        self.handle().wake();
+    }
+
+    pub fn refresh(&self) {
+        self.handle().refresh();
+    }
+
+    pub fn authorized(&self) {
+        self.handle().authorized();
     }
 
     /// A job is running. Memory-only, for the UI.
@@ -121,19 +193,21 @@ impl Worker {
         self.shared.lock().driver.is_syncing()
     }
 
-    /// Waiting for [`Event::Authorized`].
+    /// Waiting for [`Self::authorized`].
     pub fn is_unauthorized(&self) -> bool {
         self.shared.lock().driver.is_unauthorized()
     }
 
     /// Start no new job, for example while the OS restricts background
-    /// work. A running job finishes. Events are still recorded.
+    /// work. A running job finishes. Requests are still recorded.
     pub fn pause(&self) {
         self.shared.lock().paused = true;
     }
 
-    /// Undo [`Self::pause`] and send [`Event::Resumed`].
+    /// Undo [`Self::pause`]. Also call it on foreground or reconnect: it
+    /// pushes now and makes every failed delivery and job due.
     pub fn resume(&self) {
+        self.shared.runner.retry_now();
         self.shared.lock().paused = false;
         self.shared.send(Event::Resumed);
     }
@@ -146,7 +220,9 @@ impl Worker {
     fn shutdown(&mut self) {
         self.shared.lock().stopped = true;
         self.shared.changed.notify_one();
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
             let _ = thread.join();
         }
     }
@@ -158,45 +234,73 @@ impl Drop for Worker {
     }
 }
 
-fn work(shared: &Shared, run: &mut impl FnMut(Work, &Runner, Instant) -> Report) {
+fn run_job(
+    shared: &Shared,
+    sync: bool,
+    step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>,
+) -> Report {
+    let mut run = shared.runner.start();
+    if !run.owns() {
+        // Only this thread starts the private runner.
+        return Report::default().failed(Failure::Interrupted);
+    }
+    if let Some(limit) = shared.options.scan_limit {
+        run.limit_scans(limit);
+    }
+    let mut failure = None;
+    loop {
+        let next = if sync {
+            run.next_step()
+        } else {
+            run.next_push().map(Step::Push)
+        };
+        let Some(next) = next else { break };
+        if let Err(f) = step(next) {
+            failure = Some(f);
+            break;
+        }
+    }
+    let report = Report::from_batch(&run.batch);
+    match failure {
+        Some(f) => report.failed(f),
+        None => report,
+    }
+}
+
+fn work(shared: &Shared, step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>) {
     let mut state = shared.lock();
     loop {
         if state.stopped {
             return;
         }
         if state.paused {
-            state = shared
-                .changed
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+            state = shared.wait(state);
             continue;
         }
-        let now = Instant::now();
-        let (job, kind) = match state.driver.poll(now) {
-            Next::Push(job) => (job, Work::Push),
-            Next::Sync(job) => (job, Work::Sync),
+        let now = shared.options.clock.now();
+        let (job, sync) = match state.driver.poll(now) {
+            Next::Push(job) => (job, false),
+            Next::Sync(job) => (job, true),
             Next::WaitUntil(at) => {
+                let timeout = at.saturating_duration_since(now);
                 state = shared
                     .changed
-                    .wait_timeout(state, at.saturating_duration_since(now))
+                    .wait_timeout(state, timeout)
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
             }
             Next::Idle => {
-                state = shared
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
+                state = shared.wait(state);
                 continue;
             }
         };
         drop(state);
-        let report = catch_unwind(AssertUnwindSafe(|| run(kind, &shared.runner, now)))
+        let report = catch_unwind(AssertUnwindSafe(|| run_job(shared, sync, step)))
             .unwrap_or_else(|_| Report::default().failed(Failure::Transient));
         state = shared.lock();
         state
             .driver
-            .on_event(Event::Completed(job, report), Instant::now());
+            .on_event(Event::Completed(job, report), shared.options.clock.now());
     }
 }

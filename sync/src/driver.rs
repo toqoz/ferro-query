@@ -9,6 +9,27 @@
 //! their own retry deadline, which new work does not move.
 use crate::Batch;
 use std::time::{Duration, Instant};
+
+/// The time source for retry deadlines. Replace it to test with simulated time.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// [`Instant::now`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+impl<F: Fn() -> Instant + Send + Sync> Clock for F {
+    fn now(&self) -> Instant {
+        self()
+    }
+}
 use whit_sqlite::Error;
 
 /// Something that can change what the driver should do next.
@@ -148,12 +169,14 @@ impl Backoff {
 
     /// The deadline after `failures` consecutive failures, counted from 1.
     pub fn after(&self, now: Instant, failures: u32) -> Instant {
-        let shift = failures.saturating_sub(1).min(31);
-        let delay = self
-            .initial
-            .checked_mul(1 << shift)
-            .map_or(self.max, |d| d.min(self.max));
-        now + delay
+        let mut delay = self.initial;
+        for _ in 1..failures {
+            if delay >= self.max {
+                break;
+            }
+            delay = delay.saturating_mul(2);
+        }
+        now + delay.min(self.max)
     }
 }
 

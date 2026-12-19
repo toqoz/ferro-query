@@ -49,11 +49,12 @@ let db = Database::open(dir.path().join("jobs.db"), Config::default(), &[
     SCHEMA, "CREATE TABLE jobs(id TEXT PRIMARY KEY, sent INTEGER DEFAULT 0)",
 ])?;
 let runner = Runner::default();
-db.write(|tx| {
+// The job and its delivery commit together, or not at all.
+SUBMIT.enqueue_with(&db, "account", "job-1".into(), |tx| {
     tx.execute("INSERT INTO jobs(id) VALUES(?1)", ["job-1"])?;
-    SUBMIT.enqueue(tx, "job-1".into(), "account", &"print".into())
+    Ok(((), "print".to_string()))
 })?;
-let mut run = runner.start(std::time::Instant::now());
+let mut run = runner.start();
 run.limit_scans(8);
 while let Some(batch) = run.next_push() {
     let mut pending = SUBMIT.deliveries(&db, &Client, batch);
@@ -77,6 +78,13 @@ idempotent operation or a stable server-side deduplication key.
 
 ## State updates and recovery
 
+- `schedule_with` and `enqueue_with` run a local write and register its
+  delivery in one transaction. The closure returns its result together
+  with the key to schedule or the request to enqueue. Use `schedule`,
+  `enqueue` and `cancel_pending` directly inside `Database::write` when
+  one operation needs several of them or a condition between them.
+  Funnel every write to a synced table through these paths, since no
+  trigger schedules a missed write.
 - Use `schedule` for mutable state. Repeated edits coalesce until
   `Push::prepare` freezes a request. A later edit survives acknowledgement
   of that request. Check `Revision::Superseded` before applying remote data.
@@ -119,10 +127,126 @@ is distinguishable with `completed`.
 Custom `Store` implementations must roll back all writes on closure failure.
 Keep transport outside `prepare`, `apply` and all transaction callbacks.
 
-## Starting sync automatically
+## Starting a push after commit
 
-`Driver` decides when to push, when to sync and how long to wait. It is
-a deterministic state machine: give it events and the current time, then
+Every successful `schedule` and `enqueue` raises the `OutboxScheduled`
+signal of [whit-sqlite](../sqlite), including calls from `Push::apply`.
+Preparing, checkpointing and acknowledging deliveries also write to
+`sync_outbox` but do not signal, and neither does `cancel_pending`. The
+handler runs once per committed transaction, after the writer is released.
+A rollback signals nothing.
+
+```rust
+# use whit_sqlite::{Config, Database};
+# fn main() -> whit_sqlite::Result<()> {
+# let dir = tempfile::tempdir().unwrap();
+let db = Database::open(dir.path().join("app.db"), Config::default(), &[whit_sync::SCHEMA])?
+    .on_signal::<whit_sync::OutboxScheduled>(|| {
+        // Wake the sync worker, for example by sending it an event.
+    });
+# Ok(())
+# }
+```
+
+Writes from other processes do not reach this handler. Rescan on launch
+and foreground, and from the platform's own cross-process notification.
+
+## Running sync on a thread
+
+`Engine` is the standard way to run an account's sync. It owns the
+`Runner` and the `Driver`, starts jobs, builds their reports, keeps the
+backoffs and the scan budget, and runs everything on one thread. The
+application writes only the push and pull steps, plus its transport,
+error classification and conflict rules. Nothing else can start the
+engine's runner, so a refresh always pulls.
+
+Create the engine before the database, so commit signals reach it from
+the first write. The first job pushes to recover work left by an earlier
+process.
+
+```rust
+use std::sync::Arc;
+use whit_sqlite::{Config, Database, Error, Session};
+use whit_sync::{
+    Decision, Engine, Failure, Outbox, OutboxScheduled, Push, Revision, SCHEMA, Step,
+};
+
+const NOTES: Outbox<String, String> = Outbox::new("notes");
+# struct Client;
+# impl Push<String, String> for Client {
+#     type Reply = bool;
+#     type Error = Error;
+#     fn owner(&self) -> &str { "account" }
+#     fn prepare(&self, _: &Session<'_>, key: &String) -> Result<Option<String>, Error> { Ok(Some(key.clone())) }
+#     fn apply(&self, _: &Session<'_>, _: &String, _: &String, ok: bool, _: Revision) -> Result<Decision<Error>, Error> {
+#         Ok(if ok { Decision::Done } else { Decision::Retry })
+#     }
+# }
+# fn send(_: &str, _: &str) -> bool { true }
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let dir = tempfile::tempdir()?;
+let engine = Engine::default();
+let db = Arc::new(
+    Database::open(dir.path().join("app.db"), Config::default(), &[SCHEMA])?
+        .on_signal::<OutboxScheduled>(engine.waker()),
+);
+let store = db.clone();
+let worker = engine.spawn(move |step| {
+    match step {
+        Step::Push(batch) => {
+            let mut pending = NOTES.deliveries(&*store, &Client, batch);
+            while let Some(delivery) = pending.next().map_err(|_| Failure::Transient)? {
+                let (key, body) = delivery.request();
+                let reply = send(key, body);
+                delivery.settle(reply).map_err(|_| Failure::Transient)?;
+            }
+        }
+        // Fetch outside the transaction, then import with Pull::commit.
+        // The batch holds the pushes so far.
+        Step::Pull(_pushed) => {}
+    }
+    Ok(())
+})?;
+
+db.write(|tx| NOTES.schedule(tx, "note-1".into(), "account"))?; // pushes by itself
+worker.refresh();    // pull-to-refresh
+worker.pause();      // background restrictions
+worker.resume();     // foreground or reconnect: retry failures now
+worker.authorized(); // after replacing credentials
+worker.stop();       // sign-out: before closing the database
+# Ok(())
+# }
+```
+
+Return a `Failure` from a step to end the job early: `Transient` retries
+that job later, `Outage` holds back all work, `Unauthorized` waits for
+`authorized`. A failed delivery returns `Decision::Retry` from `apply`
+instead, and only that delivery waits. A panicking step counts as
+`Transient`. `Options` sets the backoff, the scan budget and the clock.
+
+`Handle` (from `engine.handle()` or `worker.handle()`) offers `wake`,
+`refresh` and `authorized` to other threads. Each call only records the
+request and never waits for a running job. Call `wake` from a
+cross-process notification when another process writes the database.
+
+`stop`, including by drop, waits for the running job to return and starts
+no other. Whit does not interrupt the transport, so cancel it from the
+application when stopping must be quick. A delivery that was not settled
+stays frozen and is replayed later. Stop the worker before closing its
+database. Dropping the worker from inside a step, for example by
+releasing the last reference to an account on the sync thread, stops it
+after that step without waiting for itself.
+
+Applications with their own async runtime can drive `Driver` and
+`Runner` directly, as in the next section. Then that code is the
+only owner of the runner: do not also start it elsewhere.
+
+## Driving sync yourself
+
+For a custom runtime, `Driver` decides when to push, when to sync and
+how long to wait. It is a deterministic state machine: give it events
+and the current time, then
 ask `poll` for the next job. It never spawns threads, sleeps, reads the
 clock or touches the network. The host's executor owns all of that, so
 progress can be tested with a simulated clock, as in
@@ -142,7 +266,7 @@ waits behind a failure and never resends one early.
 
 | Failure | Retry | New work |
 | --- | --- | --- |
-| `Decision::Retry` for one delivery | That delivery, after its own backoff in the `Runner`. | Pushes at once and skips it. |
+| `Decision::Retry` for one delivery | That delivery, after its own backoff in the `Runner`, counted from the reply. | Pushes at once and skips it. |
 | `Failure::Transient` for a push or sync | That job kind, after its backoff. A failed pull is retried by a sync only. | Pushes at once. |
 | `Failure::Outage` | Everything, after the backoff or `Resumed`. | Waits too. |
 | `Failure::Unauthorized` | After `Authorized`. A job that started with older credentials does not stop the driver. | Waits too. |
@@ -159,7 +283,7 @@ use whit_sync::{Driver, Event, Next, Report, Runner};
 
 # fn push(_: &Runner, _: Instant) -> Report { Report::default() }
 # fn sync(_: &Runner, _: Instant) -> Report { Report::default() }
-// `push` drains the outboxes with `runner.start(now)` and `next_push`,
+// `push` drains the outboxes with `runner.start()` and `next_push`,
 // `sync` uses `next_step` to push, pull and drain, as above. Both return
 // `Report::from_batch(&run.batch)`, with a `Failure` if they ended early.
 fn work(runner: &Runner, events: Receiver<Event>) {
@@ -203,49 +327,11 @@ Always report completion, including on cancellation: the driver treats
 the job as running until then. `is_syncing` exposes that memory-only
 state to the UI. Pending deliveries and conflicts belong in the database.
 Per-delivery deadlines also live in memory, so a new process retries at once.
+`Runner::with_clock` replaces the time source for those deadlines, for
+example with simulated time in tests.
 
-## Running the driver on a thread
-
-`Worker` runs a `Driver` on one thread per account, so the application
-supplies only the job: its transport, error classification and conflict
-rules. The thread waits on a condition variable for the next event or
-deadline. No async runtime is required. Applications with their own
-runtime can drive `Driver` directly as above.
-
-```rust
-use std::sync::Arc;
-use whit_sync::{Backoff, Event, Failure, Report, Runner, Work, Worker};
-
-# fn main() -> std::io::Result<()> {
-let worker = Worker::spawn(Arc::new(Runner::default()), Backoff::default(), |work, runner, now| {
-    let mut run = runner.start(now);
-    // Drain the outboxes with run.next_push(), or for Work::Sync push, pull
-    // and drain with run.next_step(), as in the first example.
-    # let _ = (work, &mut run);
-    Report::from_batch(&run.batch)
-})?;
-// From Database::on_signal, platform notifications and lifecycle hooks:
-let handle = worker.handle();
-handle.send(Event::Scheduled);
-worker.pause();  // background restrictions
-worker.resume(); // foreground or reconnect: also makes failed deliveries due
-worker.send(Event::Authorized); // after replacing credentials
-worker.stop();   // sign-out: before closing the database
-# Ok(())
-# }
-```
-
-`spawn` requests a first push to recover work left by an earlier process.
-`Handle::send` takes the driver's lock only to record the event and never
-waits for a job, so it is safe in a commit signal handler. No lock is held
-while the job runs. `pause` starts no new job until `resume`, while events
-are still recorded. A panicking job counts as `Failure::Transient`.
-
-`stop`, including by drop, waits for the running job to return and starts
-no other. Whit does not interrupt the transport, so cancel it from the
-application when stopping must be quick. A delivery that was not settled
-stays frozen and is replayed by the next worker. Stop the worker before
-closing its database, for example on sign-out.
+`Run::next_step` passes the batch so far to `Step::Pull`, so a pull can
+wait while a request in an unsupported format is still queued.
 
 ## Trace a sync run
 

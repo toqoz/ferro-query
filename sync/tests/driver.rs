@@ -195,6 +195,15 @@ fn an_outage_holds_back_new_work_until_resumed() {
 }
 
 #[test]
+fn backoff_doubles_up_to_its_maximum() {
+    let t = Instant::now();
+    let backoff = Backoff::new(Duration::from_nanos(1), Duration::from_secs(300)).unwrap();
+    assert_eq!(backoff.after(t, 3), t + Duration::from_nanos(4));
+    assert_eq!(backoff.after(t, 64), t + Duration::from_secs(300));
+    assert_eq!(backoff.after(t, u32::MAX), t + Duration::from_secs(300));
+}
+
+#[test]
 fn backoff_rejects_settings_that_spin_or_overflow() {
     assert!(Backoff::new(Duration::ZERO, SECOND).is_err());
     assert!(Backoff::new(2 * SECOND, SECOND).is_err());
@@ -239,17 +248,25 @@ struct Host {
     runner: Runner,
     driver: Driver,
     start: Instant,
+    clock: std::sync::Arc<std::sync::Mutex<Instant>>,
     sent: Vec<(String, Duration)>,
     attempts: Vec<(String, Duration)>,
 }
 
 impl Host {
     fn new(dir: &tempfile::TempDir) -> Self {
+        let start = Instant::now();
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(start));
+        let time = clock.clone();
         Self {
             db: Database::open(dir.path().join("test.db"), Config::default(), &[SCHEMA]).unwrap(),
-            runner: Runner::default(),
+            runner: Runner::with_clock(
+                Backoff::default(),
+                std::sync::Arc::new(move || *time.lock().unwrap()),
+            ),
             driver: Driver::default(),
-            start: Instant::now(),
+            start,
+            clock,
             sent: Vec::new(),
             attempts: Vec::new(),
         }
@@ -265,12 +282,13 @@ impl Host {
     /// Run jobs until the driver waits, with `accept` deciding each reply.
     fn settle(&mut self, at: Duration, accept: impl Fn(&str) -> bool) -> Next {
         let now = self.start + at;
+        *self.clock.lock().unwrap() = now;
         loop {
             let job = match self.driver.poll(now) {
                 Next::Push(job) => job,
                 next => return next,
             };
-            let mut run = self.runner.start(now);
+            let mut run = self.runner.start();
             while let Some(batch) = run.next_push() {
                 let mut pending = NOTES.deliveries(&self.db, &Sink, batch);
                 while let Some(delivery) = pending.next().unwrap() {
@@ -318,6 +336,40 @@ fn new_writes_do_not_resend_a_failing_delivery() {
     assert_eq!(host.sent.last().unwrap(), &("a".into(), 2 * SECOND));
     let a = host.attempts.iter().filter(|(k, _)| k == "a").count();
     assert_eq!(a, 3);
+}
+
+#[test]
+fn a_retry_deadline_counts_from_its_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(&dir);
+    host.runner = Runner::with_clock(Backoff::new(300 * MS, SECOND).unwrap(), {
+        let time = host.clock.clone();
+        std::sync::Arc::new(move || *time.lock().unwrap())
+    });
+    host.db
+        .write(|tx| {
+            NOTES.schedule(tx, "a".into(), "user")?;
+            NOTES.schedule(tx, "b".into(), "user")
+        })
+        .unwrap();
+    let mut run = host.runner.start();
+    let batch = run.next_push().unwrap();
+    let mut pending = NOTES.deliveries(&host.db, &Sink, batch);
+    while let Some(delivery) = pending.next().unwrap() {
+        if delivery.request().0 == "a" {
+            // A slow first delivery: half a second passes before it settles.
+            *host.clock.lock().unwrap() += 500 * MS;
+            delivery.settle(true).unwrap();
+        } else {
+            delivery.settle(false).unwrap();
+        }
+    }
+    drop(pending);
+    assert_eq!(
+        run.batch.next_retry(),
+        Some(host.start + 800 * MS),
+        "the deadline must follow the failure, not the start of the run"
+    );
 }
 
 /// xorshift64*, so every seed replays exactly.
