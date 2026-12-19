@@ -6,14 +6,25 @@ pub const SCHEMA: &str = include_str!("../schema.sql");
 
 #[cfg(feature = "tracing")]
 mod diagnostics;
+mod driver;
 mod pull;
+mod worker;
+use driver::{Alarm, Failures, NotBefore};
+pub use driver::{
+    Backoff, Clock, Driver, Event, Failure, Job, Next, PushReport, Report, StepFailure, SystemClock,
+};
 pub use pull::Pull;
+pub use worker::{Engine, Handle, Options, Worker};
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
     marker::PhantomData,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Instant,
 };
 use whit_sqlite::{
     Error, Result as SqlResult, Session,
@@ -42,6 +53,13 @@ impl Store for whit_sqlite::Database {
         self.write(|tx| f(tx))
     }
 }
+
+/// Signalled by every successful [`Outbox::schedule`] and [`Outbox::enqueue`],
+/// including calls from `Push::apply`. Preparing, checkpointing and settling
+/// deliveries do not signal. Register a handler with
+/// [`Database::on_signal`](whit_sqlite::Database::on_signal) to start a push
+/// after the write commits.
+pub struct OutboxScheduled;
 
 fn encode<R: Serialize>(value: &R) -> SqlResult<String> {
     serde_json::to_string(value).map_err(|_| Error::Invalid("cannot encode operation"))
@@ -94,7 +112,23 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
         if changed == 0 {
             return Err(Error::Invalid("immutable operation or owner mismatch"));
         }
+        tx.signal::<OutboxScheduled>();
         Ok(())
+    }
+
+    /// Run a local write and schedule the key it returns in the same
+    /// transaction. The closure returns its result and the key to sync.
+    pub fn schedule_with<S: Store, T>(
+        &self,
+        store: &S,
+        owner: &str,
+        write: impl FnOnce(&Session<'_>) -> Result<(T, K), S::Error>,
+    ) -> Result<T, S::Error> {
+        store.write(|tx| {
+            let (value, key) = write(tx)?;
+            self.schedule(tx, key, owner)?;
+            Ok(value)
+        })
     }
 
     /// Capture a command now. Duplicate operation IDs fail instead of overwriting work.
@@ -107,7 +141,25 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
             VALUES(?1,?2,?3,1,?4,1,?5)",
             params![self.name, key, owner, payload, self.version],
         )?;
+        tx.signal::<OutboxScheduled>();
         Ok(())
+    }
+
+    /// Run a local write and enqueue the request it returns under
+    /// `operation` in the same transaction. The closure must produce a
+    /// request, so a command cannot commit without its delivery.
+    pub fn enqueue_with<S: Store, T>(
+        &self,
+        store: &S,
+        owner: &str,
+        operation: K,
+        write: impl FnOnce(&Session<'_>) -> Result<(T, R), S::Error>,
+    ) -> Result<T, S::Error> {
+        store.write(|tx| {
+            let (value, request) = write(tx)?;
+            self.enqueue(tx, operation, owner, &request)?;
+            Ok(value)
+        })
     }
 
     /// Cancellation is safe only while no remote effect is possible.
@@ -262,6 +314,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
             after: 0,
             through: 0,
             rescan: false,
+            unseen: HashSet::new(),
         }
     }
 }
@@ -277,6 +330,9 @@ pub struct Deliveries<'a, K, R, S, P> {
     after: i64,
     through: i64,
     rescan: bool,
+    /// Retries of this queue at the start of the round that the round has
+    /// not read yet. Those left at its end are for removed rows.
+    unseen: HashSet<(i64, i64)>,
 }
 
 impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R, Error = S::Error>>
@@ -292,7 +348,9 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         let _phase = self.batch.span().entered();
         loop {
             for (seq, key, revision) in self.work.by_ref() {
-                if self.batch.blocked.contains(&(seq, revision)) {
+                if self.batch.blocked.contains(&(seq, revision))
+                    || self.batch.deferred(seq, revision)
+                {
                     continue;
                 }
                 let attempt = match self
@@ -300,7 +358,10 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                     .write(|tx| self.queue.reserve(tx, &key, self.push))?
                 {
                     Reservation::Ready(a) => a,
-                    Reservation::Skipped => continue,
+                    Reservation::Skipped => {
+                        self.batch.forget((seq, revision));
+                        continue;
+                    }
                     Reservation::Unsupported(seq, revision) => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: "whit_sync", "sync.unsupported");
@@ -309,15 +370,18 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                         continue;
                     }
                     Reservation::Quarantined => {
+                        self.batch.forget((seq, revision));
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: "whit_sync", "sync.quarantined");
-                        self.batch.failed += 1;
+                        self.batch.quarantined += 1;
                         continue;
                     }
                 };
                 self.rescan = true;
                 // An abandoned delivery must not spin in the same run.
                 self.batch.blocked.insert((attempt.seq, attempt.revision));
+                // This attempt is what the delivery's alarm was for.
+                self.batch.take_alarm((attempt.seq, attempt.revision));
                 return Ok(Some(Delivery {
                     #[cfg(feature = "tracing")]
                     trace: diagnostics::Attempt::new(),
@@ -332,6 +396,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                 if !self.batch.begin_scan(self.queue.name) {
                     return Ok(None);
                 }
+                self.unseen = self.batch.retries_of(self.queue.name);
                 self.through = self.store.read(|tx| {
                     tx.one(
                         "SELECT coalesce(max(seq),0) FROM sync_outbox WHERE queue=?1",
@@ -351,8 +416,19 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
             })?;
             if let Some((last, _, _)) = rows.last() {
                 self.after = *last;
+                for (seq, _, revision) in &rows {
+                    self.unseen.remove(&(*seq, *revision));
+                }
                 self.work = rows.into_iter();
-            } else if self.rescan {
+                continue;
+            }
+            // The round read every row up to its boundary, and a retried
+            // row is never newer than that: the rest are gone, for example
+            // removed by a pull. A long-lived runner must not keep them.
+            for id in std::mem::take(&mut self.unseen) {
+                self.batch.forget(id);
+            }
+            if self.rescan {
                 self.after = 0;
                 self.rescan = false;
             } else {
@@ -469,15 +545,23 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         trace.settled(&decision);
         let decision = decision?;
         let batch = &mut pending.batch;
-        if !matches!(decision, Decision::Retry | Decision::Stop(_)) {
-            batch
-                .blocked
-                .remove(&(self.attempt.seq, self.attempt.revision));
+        let id = (self.attempt.seq, self.attempt.revision);
+        match decision {
+            Decision::Retry => batch.back_off(pending.queue.name, id),
+            // A session-wide failure. The host classifies it as a
+            // `Failure`, which decides when the job runs again. The
+            // delivery itself keeps its count and gets no deadline here.
+            Decision::Stop(_) => {}
+            _ => {
+                batch.blocked.remove(&id);
+                batch.forget(id);
+            }
         }
         match decision {
             Decision::Done => batch.sent += 1,
             Decision::Park => batch.parked += 1,
-            Decision::Retry | Decision::Rejected => batch.failed += 1,
+            Decision::Retry => batch.retried += 1,
+            Decision::Rejected => batch.rejected += 1,
             Decision::Stop(e) => return Err(e),
         }
         Ok(())
@@ -503,13 +587,39 @@ pub struct Batch {
     phase: Option<tracing::Span>,
     blocked: HashSet<(i64, i64)>,
     pub sent: u32,
-    pub failed: u32,
+    /// Unknown outcomes kept for a later run ([`Decision::Retry`]).
+    pub retried: u32,
+    /// Definite rejections that consumed their revision ([`Decision::Rejected`]).
+    pub rejected: u32,
     pub parked: u32,
+    /// Undecodable requests moved to `sync_quarantine`.
+    pub quarantined: u32,
     /// Frozen requests that need a newer decoder. They remain in the queue.
     pub unsupported: u32,
     scan_limit: Option<u32>,
     scans: HashMap<&'static str, u32>,
     exhausted: bool,
+    clock: Option<Deadlines>,
+}
+
+/// Retry state that outlives a run, keyed by `(seq, frozen revision)`.
+#[derive(Clone, Default)]
+struct Retries(Arc<Mutex<HashMap<(i64, i64), Retry>>>);
+
+/// Three separate things with separate lifetimes. `failures` lasts until
+/// the delivery succeeds. `not_before` holds attempts back until the
+/// backoff ends. `alarm` asks for one job and is gone once a job takes it.
+struct Retry {
+    queue: &'static str,
+    failures: Failures,
+    not_before: NotBefore,
+    alarm: Alarm,
+}
+
+struct Deadlines {
+    time: Arc<dyn Clock>,
+    backoff: Backoff,
+    retries: Retries,
 }
 
 impl Batch {
@@ -517,6 +627,91 @@ impl Batch {
     /// fresh run after the driver finishes. This does not guarantee backlog.
     pub fn exhausted(&self) -> bool {
         self.exhausted
+    }
+
+    /// The earliest alarm the runner holds for a failed delivery,
+    /// including deliveries this run did not reach. An alarm belongs to
+    /// one job: a push pass takes every alarm that is due when it starts,
+    /// and an attempt takes its delivery's alarm. So this is in the past
+    /// only for a delivery that became due after the job started. Only
+    /// batches from a [`Runner`] track deadlines.
+    pub fn next_retry(&self) -> Option<Instant> {
+        let clock = self.clock.as_ref()?;
+        let retries = clock.retries.0.lock().unwrap();
+        retries.values().filter_map(|retry| retry.alarm.at()).min()
+    }
+
+    /// A delivery that failed earlier waits for its own backoff, so new
+    /// work does not resend it.
+    fn deferred(&mut self, seq: i64, revision: i64) -> bool {
+        let Some(clock) = &self.clock else {
+            return false;
+        };
+        let now = clock.time.now();
+        matches!(
+            clock.retries.0.lock().unwrap().get(&(seq, revision)),
+            Some(retry) if !retry.not_before.allows(now)
+        )
+    }
+
+    fn back_off(&mut self, queue: &'static str, id: (i64, i64)) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        // Count from the settlement, not from the start of the run: an
+        // earlier delivery in the same run can take a long time.
+        let now = clock.time.now();
+        let mut retries = clock.retries.0.lock().unwrap();
+        let retry = retries.entry(id).or_insert_with(|| Retry {
+            queue,
+            failures: Failures::default(),
+            not_before: NotBefore::now(now),
+            alarm: Alarm::default(),
+        });
+        retry.not_before = retry.failures.record(&clock.backoff, now);
+        retry.alarm = retry.not_before.alarm();
+    }
+
+    fn forget(&mut self, id: (i64, i64)) {
+        if let Some(clock) = &self.clock {
+            clock.retries.0.lock().unwrap().remove(&id);
+        }
+    }
+
+    fn take_alarm(&mut self, id: (i64, i64)) {
+        if let Some(clock) = &self.clock
+            && let Some(retry) = clock.retries.0.lock().unwrap().get_mut(&id)
+        {
+            retry.alarm.take();
+        }
+    }
+
+    /// A push pass starts now. It scans every delivery whose backoff has
+    /// ended, or ends early and the job's report asks for another job.
+    /// Either way the alarms that are due have done their part, except
+    /// for deliveries this run already attempted: it will not attempt
+    /// them again, so their alarms are left for the next job.
+    fn take_due_alarms(&mut self) {
+        if let Some(clock) = &self.clock {
+            let now = clock.time.now();
+            for (id, retry) in clock.retries.0.lock().unwrap().iter_mut() {
+                if !self.blocked.contains(id) {
+                    retry.alarm.take_due(now);
+                }
+            }
+        }
+    }
+
+    fn retries_of(&self, queue: &'static str) -> HashSet<(i64, i64)> {
+        let Some(clock) = &self.clock else {
+            return HashSet::new();
+        };
+        let retries = clock.retries.0.lock().unwrap();
+        retries
+            .iter()
+            .filter(|(_, retry)| retry.queue == queue)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     fn begin_scan(&mut self, queue: &'static str) -> bool {
@@ -549,6 +744,9 @@ pub enum Decision<E> {
     /// Unknown outcome. Keep the exact request for a future run.
     Retry,
     /// Persist failure state before propagating a session-wide failure.
+    /// The runner does not back off this delivery: the host classifies
+    /// the error, for example as a [`Failure`], and that decides when the
+    /// job runs again.
     Stop(E),
 }
 
@@ -582,38 +780,87 @@ pub trait Push<K, R> {
     ) -> Result<Decision<Self::Error>, Self::Error>;
 }
 
-#[derive(Default)]
-pub struct Runner(AtomicU8);
+/// One per account. Besides coalescing runs, it remembers when each
+/// delivery that returned [`Decision::Retry`] may be attempted again.
+/// The deadlines live in memory: a new process retries at once.
+pub struct Runner {
+    state: AtomicU8,
+    backoff: Backoff,
+    retries: Retries,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Self::new(Backoff::default())
+    }
+}
 
 /// Coalesce concurrent wakes, including those arriving during the pull phase.
 impl Runner {
-    /// A committed edit during pull needs another push, even without a UI wake.
-    pub fn notify(&self) {
-        let _ = self
-            .0
-            .compare_exchange(RUNNING, REQUESTED, Ordering::AcqRel, Ordering::Acquire);
+    /// Space out retries of each failing delivery with `backoff`.
+    pub fn new(backoff: Backoff) -> Self {
+        Self::with_clock(backoff, Arc::new(SystemClock))
     }
 
+    /// Read retry deadlines from `clock`, for example a simulated one in tests.
+    pub fn with_clock(backoff: Backoff, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            state: AtomicU8::new(IDLE),
+            backoff,
+            retries: Retries::default(),
+            clock,
+        }
+    }
+
+    /// Make every failing delivery due now, for example when the app
+    /// returns to the foreground or regains connectivity. The failure
+    /// counts start again.
+    pub fn retry_now(&self) {
+        self.retries.0.lock().unwrap().clear();
+    }
+
+    /// A committed edit during pull needs another push, even without a UI wake.
+    pub fn notify(&self) {
+        let _ =
+            self.state
+                .compare_exchange(RUNNING, REQUESTED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// A concurrent start only requests another pass. The runner's clock
+    /// decides which failed deliveries are due.
     pub fn start(&self) -> Run<'_> {
         // Retry if the owner finished between observing it and requesting
         // another pass. In that case this caller can acquire the idle runner.
-        let mut state = self.0.load(Ordering::Acquire);
+        let mut state = self.state.load(Ordering::Acquire);
         let acquired = loop {
             let next = if state == IDLE { RUNNING } else { REQUESTED };
             match self
-                .0
+                .state
                 .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(previous) => break previous == IDLE,
                 Err(observed) => state = observed,
             }
         };
+        let mut batch = Batch {
+            clock: Some(Deadlines {
+                time: self.clock.clone(),
+                backoff: self.backoff,
+                retries: self.retries.clone(),
+            }),
+            ..Batch::default()
+        };
+        if acquired {
+            // Even if the job fails before its first pass.
+            batch.take_due_alarms();
+        }
         Run {
             #[cfg(feature = "tracing")]
             root: diagnostics::start(acquired),
-            owner: acquired.then_some(&self.0),
+            owner: acquired.then_some(&self.state),
             phase: Phase::Start,
-            batch: Batch::default(),
+            batch,
         }
     }
 }
@@ -640,7 +887,9 @@ enum Phase {
 /// One full sync pushes, pulls once, then drains wakes received in either phase.
 pub enum Step<'a> {
     Push(&'a mut Batch),
-    Pull,
+    /// The pushes so far, for example to hold back a pull while a
+    /// request in an unsupported format is still queued.
+    Pull(&'a Batch),
 }
 
 impl Run<'_> {
@@ -665,7 +914,7 @@ impl Run<'_> {
                     tracing::info_span!(target: "whit_sync", parent: self.root.as_ref().and_then(tracing::Span::id), "sync.pull"),
                 );
             }
-            return Some(Step::Pull);
+            return Some(Step::Pull(&self.batch));
         }
         self.next_push().map(Step::Push)
     }
@@ -709,6 +958,7 @@ impl Run<'_> {
                 "sync.push", trigger = if initial { "start" } else { "wake" }),
             );
         }
+        self.batch.take_due_alarms();
         Some(&mut self.batch)
     }
 }

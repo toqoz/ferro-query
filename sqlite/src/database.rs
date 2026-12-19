@@ -1,6 +1,7 @@
 use crate::{Access, Error, ForeignKeyViolation, Result, Session, tracking::Worker};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig};
 use std::{
+    any::TypeId,
     cell::RefCell,
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -187,9 +188,10 @@ impl Drop for Active {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 type Handler = Box<dyn Fn(&Access) + Send + Sync>;
+type SignalHandler = (TypeId, Box<dyn Fn() + Send + Sync>);
 /// One instance per file in a process. Opening a file that is already open
 /// returns [`Error::AlreadyOpen`] until [`Database::close`] or drop.
-/// Commit handlers run after releasing the writer.
+/// Commit and signal handlers run after releasing the writer.
 pub struct Database {
     id: u64,
     writer: Mutex<Option<Worker>>,
@@ -197,6 +199,7 @@ pub struct Database {
     config: Config,
     metrics: Mutex<Metrics>,
     handlers: Vec<Handler>,
+    signals: Vec<SignalHandler>,
     // Dropped last, after every connection above has closed.
     registration: Mutex<Option<Registration>>,
 }
@@ -383,6 +386,7 @@ impl Database {
             config,
             metrics: Mutex::default(),
             handlers: Vec::new(),
+            signals: Vec::new(),
             pool: Pool {
                 idle: Mutex::new(Idle {
                     workers: readers,
@@ -397,6 +401,14 @@ impl Database {
 
     pub fn on_commit(mut self, handler: impl Fn(&Access) + Send + Sync + 'static) -> Self {
         self.handlers.push(Box::new(handler));
+        self
+    }
+    /// Run `handler` once after each committed write that called
+    /// [`Session::signal`] for `T`, after the commit handlers. Handlers for
+    /// different types run in the order the transaction first signalled them.
+    /// Keep handlers short and non-panicking, as with commit handlers.
+    pub fn on_signal<T: 'static>(mut self, handler: impl Fn() + Send + Sync + 'static) -> Self {
+        self.signals.push((TypeId::of::<T>(), Box::new(handler)));
         self
     }
     pub fn readers(&self) -> usize {
@@ -517,7 +529,7 @@ impl Database {
         #[cfg(feature = "tracing")] span: &mut crate::diagnostics::Operation,
         f: impl FnOnce(&mut Session<'_>) -> Result<T>,
     ) -> Result<T> {
-        let (value, access) = {
+        let (value, access, signals) = {
             let _active = self.enter()?;
             #[cfg(feature = "tracing")]
             let start = Instant::now();
@@ -534,13 +546,19 @@ impl Database {
             if worker.conn.total_changes() == before {
                 access.writes.clear();
             }
+            let signals = session.take_signals();
             tx.commit()?;
             self.metrics.lock().unwrap().commits += 1;
-            (value, access)
+            (value, access, signals)
         };
         if !access.writes.is_empty() {
             for handler in &self.handlers {
                 handler(&access);
+            }
+        }
+        for id in signals {
+            for (_, handler) in self.signals.iter().filter(|(t, _)| *t == id) {
+                handler();
             }
         }
         Ok(value)
