@@ -161,17 +161,19 @@ and foreground, and from the platform's own cross-process notification.
 backoffs and the scan budget, and runs everything on one thread. The
 application writes only the push and pull steps, plus its transport,
 error classification and conflict rules. Nothing else can start the
-engine's runner, so a refresh always pulls.
+engine's runner. A refresh requests both steps even when a push is running.
 
 Create the engine before the database, so commit signals reach it from
 the first write. The first job pushes to recover work left by an earlier
-process.
+process. When credentials arrive later, set `Options::start_paused` to
+`true`. Queue a refresh before `resume()` to recover and pull in one job.
 
 ```rust
 use std::sync::Arc;
 use whit_sqlite::{Config, Database, Error, Session};
 use whit_sync::{
-    Decision, Engine, Failure, Outbox, OutboxScheduled, Push, Revision, SCHEMA, Step,
+    Batch, Decision, Engine, Failure, Handler, JobKind, Outbox, OutboxScheduled,
+    PullOutcome, Push, Report, Revision, SCHEMA,
 };
 
 const NOTES: Outbox<String, String> = Outbox::new("notes");
@@ -194,23 +196,35 @@ let db = Arc::new(
     Database::open(dir.path().join("app.db"), Config::default(), &[SCHEMA])?
         .on_signal::<OutboxScheduled>(engine.waker()),
 );
-let store = db.clone();
-let worker = engine.spawn(move |step| {
-    match step {
-        Step::Push(batch) => {
-            let mut pending = NOTES.deliveries(&*store, &Client, batch);
-            while let Some(delivery) = pending.next().map_err(|_| Failure::Transient)? {
-                let (key, body) = delivery.request();
-                let reply = send(key, body);
-                delivery.settle(reply).map_err(|_| Failure::Transient)?;
-            }
+struct Notes(Arc<Database>);
+impl Handler for Notes {
+    fn started(&mut self, kind: JobKind) {
+        // Publish progress for this job.
+    }
+
+    fn push(&mut self, batch: &mut Batch) -> Result<(), Failure> {
+        let mut pending = NOTES.deliveries(&*self.0, &Client, batch);
+        while let Some(delivery) = pending.next().map_err(|_| Failure::Transient)? {
+            let (key, body) = delivery.request();
+            let reply = send(key, body);
+            delivery.settle(reply).map_err(|_| Failure::Transient)?;
+        }
+        Ok(())
+    }
+
+    fn pull(&mut self, batch: &Batch) -> Result<PullOutcome, Failure> {
+        if batch.unsupported > 0 {
+            return Ok(PullOutcome::Deferred);
         }
         // Fetch outside the transaction, then import with Pull::commit.
-        // The batch holds the pushes so far.
-        Step::Pull(_pushed) => {}
+        Ok(PullOutcome::Committed)
     }
-    Ok(())
-})?;
+
+    fn finished(&mut self, report: Report, batch: &Batch) {
+        // Publish the result, including batch.sent and report.failure.
+    }
+}
+let worker = engine.spawn(Notes(db.clone()))?;
 
 db.write(|tx| NOTES.schedule(tx, "note-1".into(), "account"))?; // pushes by itself
 worker.refresh();    // pull-to-refresh
@@ -221,6 +235,20 @@ worker.stop();       // sign-out: before closing the database
 # Ok(())
 # }
 ```
+
+The optional `started` and `finished` hooks bracket **one job**. They run
+on the worker thread outside the engine lock, so a hook can call the
+handle. The handler can keep a download count or a session token across
+steps without sharing it with other threads. `finished` sees the final
+batch after the driver records the result, including errors. A deferred
+pull reports `pulled == false` and waits for another refresh.
+
+Refreshes received before a job starts share that sync. Refreshes during
+it request one follow-up sync. For a pull-to-refresh control, call
+`worker.refresh_and_wait()` off the UI thread. It waits through the
+applicable `finished` hook, including a failed attempt. It returns
+without waiting for a pause, outage or credential block to clear.
+Subsequent retries have their own start and finish.
 
 Return a `Failure` from a step to end the job early. The engine records
 which phase failed, so a failed pull does not hold back pushes: a
