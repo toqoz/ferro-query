@@ -14,6 +14,7 @@ pub struct Args {
     policy: Ident,
     key: Option<syn::Path>,
     item: Option<syn::Path>,
+    trace: Option<syn::Path>,
 }
 
 impl Parse for Args {
@@ -30,10 +31,12 @@ impl Parse for Args {
         let mut external = false;
         let mut policy = None;
         let mut lane = None;
+        let mut trace = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             match key.to_string().as_str() {
+                "trace" if trace.is_none() => trace = Some(input.parse()?),
                 "key" if lane.is_none() => lane = Some(input.parse()?),
                 "item" if item.is_none() => item = Some(input.parse()?),
                 "notify" if !external => {
@@ -90,6 +93,7 @@ impl Parse for Args {
             },
             policy: policy.unwrap_or_else(|| format_ident!("Serial")),
             key: lane,
+            trace,
             item,
         })
     }
@@ -159,6 +163,11 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             quote!(Ok(value) => #outcome::Success{value}),
         )
     };
+    let traced = args.trace.map(|trace| quote! {
+        pub fn run_command_traced(&self, input: #input, parent: ::std::sync::Arc<#trace>) -> #outcome {
+            parent.in_scope(|| self.run_command(input))
+        }
+    });
     Ok(quote! {
         #function
 
@@ -199,14 +208,14 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
         #[::uniffi::export]
         impl #command {
+            #traced
             pub fn rejects_overlap(&self)->bool {#reject && #reject_all}
             pub fn allows_parallel(&self) -> bool { #parallel }
 
             /// Blocking call. Native applications should use the generated async model.
             pub fn run_command(&self, input: #input) -> #outcome {
-                match ::whit_query::__private::run(
+                match ::whit_query::__private::command(
                     stringify!(#command), || self.inner.execute(input),
-                    ::whit_query::__private::command_outcome,
                 ) {
                     #ok,
                     Err(::whit_query::command::CommandError::Busy) => #outcome::Busy,

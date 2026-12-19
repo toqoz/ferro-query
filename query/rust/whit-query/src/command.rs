@@ -133,6 +133,8 @@ impl<I, O, E> Command<I, O, E> {
     }
 
     pub fn execute(&self, input: I) -> Result<O, CommandError<E>> {
+        #[cfg(feature = "tracing")]
+        let wait = tracing::debug_span!(target: "whit_query", "command.gate").entered();
         let _permit = match self.policy {
             Concurrency::Parallel => None,
             policy => Some(
@@ -141,6 +143,8 @@ impl<I, O, E> Command<I, O, E> {
                     .ok_or(CommandError::Busy)?,
             ),
         };
+        #[cfg(feature = "tracing")]
+        drop(wait);
         self.bus.commit(|changes| {
             match self.mark {
                 Mark::All(mark) => mark(changes),

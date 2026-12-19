@@ -192,7 +192,7 @@ macro_rules! statement_span {
     ($name:literal, $work:expr $(, $field:literal, $count:expr)?) => {{
         #[cfg(feature = "tracing")]
         let mut span = crate::diagnostics::Operation::enter(tracing::debug_span!(
-            target: "whit_sqlite", $name, outcome = tracing::field::Empty
+            target: "whit_sqlite", $name, otel.status_code = tracing::field::Empty, outcome = tracing::field::Empty
             $(, $field = tracing::field::Empty)?
         ));
         let result = $work;

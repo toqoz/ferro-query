@@ -91,6 +91,14 @@ fn nested_timings_exclude_user_data() {
         let pages = PageStore::new(1);
         let _page = pages.observe(0);
         assert!(pages.run_one());
+        let cached = NotesStore::new(2);
+        assert!(cached.prefetch("private".into()));
+        assert!(cached.run_one());
+        let _cached_observer = cached.observe("private".into(), 0, false);
+        assert!(!cached.run_one());
+        cached.refresh();
+        assert!(cached.run_one());
+        assert_eq!(cached.take_changed().len(), 1);
         let panic_store = NotesStore::with_reader(1, |_| panic!("private-panic"));
         let _watch = panic_store.observe("private".into(), 0, false);
         assert!(panic_store.run_one());
@@ -121,14 +129,21 @@ fn nested_timings_exclude_user_data() {
             "{log}"
         );
     }
+    assert!(log.lines().any(|line| line.contains("sqlite.write")
+        && line.contains("wait_us=")
+        && line.contains(r#"outcome="failed""#)));
     for (span, field) in [
         ("SaveNoteCommand", r#"outcome="busy""#),
         ("SaveNoteCommand", r#"outcome="failed""#),
         ("NotesStore", r#"outcome="panicked""#),
         ("NotesStore", r#"outcome="failed""#),
         ("sqlite.read", r#"outcome="cancelled""#),
-        ("sqlite.write{outcome", r#"outcome="failed""#),
+        ("sqlite.write", "wait_us="),
         ("PageStore", "items=3"),
+        ("NotesStore", r#"demand="prefetch""#),
+        ("NotesStore", r#"publication="unchanged""#),
+        ("query.observe", r#"cache="hit""#),
+        ("query.take_changed", "observers=1"),
         ("sqlite.query", "returned_rows=1"),
         ("sqlite.optional", "returned_rows=0"),
         ("sqlite.execute", "affected_rows=1"),

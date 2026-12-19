@@ -23,54 +23,108 @@ pub mod __private {
     impl Drop for Run {
         fn drop(&mut self) {
             self.span.record("outcome", self.outcome);
+            if matches!(self.outcome, "failed" | "panicked") {
+                self.span.record("otel.status_code", "ERROR");
+            }
         }
     }
 
     #[inline]
-    pub fn run<T, E>(
+    pub fn command<T, E>(
         _operation: &'static str,
-        work: impl FnOnce() -> Result<T, E>,
-        _classify: impl FnOnce(&Result<T, E>) -> (&'static str, Option<usize>),
-    ) -> Result<T, E> {
+        work: impl FnOnce() -> Result<T, super::command::CommandError<E>>,
+    ) -> Result<T, super::command::CommandError<E>> {
         #[cfg(feature = "tracing")]
         let mut run = Run {
             outcome: "panicked",
             span: tracing::info_span!(
                 target: "whit_query", "query.run", operation = _operation,
-                outcome = tracing::field::Empty, items = tracing::field::Empty
+                otel.status_code = tracing::field::Empty, outcome = tracing::field::Empty
             )
             .entered(),
         };
         let result = work();
         #[cfg(feature = "tracing")]
-        if !run.span.is_disabled() {
-            let (outcome, count) = _classify(&result);
-            run.outcome = outcome;
-            if let Some(count) = count {
-                run.span.record("items", count);
-            }
+        {
+            use super::command::CommandError;
+            run.outcome = match &result {
+                Ok(_) => "ok",
+                Err(CommandError::Busy) => "busy",
+                Err(CommandError::Failed(_)) => "failed",
+            };
         }
         result
     }
 
-    pub fn reader_outcome<K, T, E>(job: &super::Job<K>, result: &Result<T, E>) -> &'static str {
-        match result {
-            Ok(_) => "ok",
-            Err(_) if job.cancellation.load(std::sync::atomic::Ordering::Acquire) => "cancelled",
-            Err(_) => "failed",
+    pub struct Completion {
+        pub(crate) current: bool,
+        #[cfg(feature = "tracing")]
+        pub(crate) outcome: &'static str,
+        #[cfg(feature = "tracing")]
+        pub(crate) publication: &'static str,
+    }
+
+    pub fn read<K, T, E>(
+        _name: &'static str,
+        job: super::Job<K>,
+        reader: impl FnOnce(&K) -> Result<T, E>,
+        _count: impl FnOnce(&T) -> Option<usize>,
+        finish: impl FnOnce(super::Job<K>, Result<T, E>) -> Completion,
+        panicked: impl FnOnce(super::Job<K>),
+    ) {
+        #[cfg(feature = "tracing")]
+        let mut run = Run {
+            outcome: "panicked",
+            span: tracing::info_span!(target: "whit_query", "query.run",
+                operation = _name, demand = job.demand, otel.status_code = tracing::field::Empty, outcome = tracing::field::Empty,
+                publication = tracing::field::Empty, items = tracing::field::Empty
+            )
+            .entered(),
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader(job.key()))) {
+            Ok(result) => {
+                #[cfg(feature = "tracing")]
+                let items = result.as_ref().ok().and_then(_count);
+                let _report = finish(job, result);
+                #[cfg(feature = "tracing")]
+                {
+                    run.outcome = _report.outcome;
+                    run.span.record("publication", _report.publication);
+                    if let Some(n) = items {
+                        run.span.record("items", n);
+                    }
+                }
+            }
+            Err(_) => panicked(job),
         }
     }
 
-    pub fn command_outcome<T, E>(
-        result: &Result<T, super::command::CommandError<E>>,
-    ) -> (&'static str, Option<usize>) {
-        use super::command::CommandError;
-        let outcome = match result {
-            Ok(_) => "ok",
-            Err(CommandError::Busy) => "busy",
-            Err(CommandError::Failed(_)) => "failed",
+    pub fn observe<K: Clone + std::hash::Hash + Eq, V: PartialEq, E>(
+        _name: &'static str,
+        store: &std::sync::Mutex<super::Store<K, V, E>>,
+        key: K,
+        options: super::Options,
+    ) -> super::Observer {
+        let mut inner = store.lock().unwrap();
+        #[cfg(feature = "tracing")]
+        let cache = match inner.entries.get(&key) {
+            Some(e) if e.data.is_some() && !e.stale => "hit",
+            Some(e) if e.data.is_some() => "stale",
+            Some(e) if e.running.is_some() => "in_flight",
+            _ => "miss",
         };
-        (outcome, None)
+        let id = inner.observe(key, options, std::time::Instant::now());
+        drop(inner);
+        #[cfg(feature = "tracing")]
+        tracing::debug!(target: "whit_query", operation = _name, cache, "query.observe");
+        id
+    }
+
+    pub fn changed(_name: &'static str, _count: usize) {
+        #[cfg(feature = "tracing")]
+        if _count != 0 {
+            tracing::debug!(target: "whit_query", operation = _name, observers = _count, "query.take_changed");
+        }
     }
 
     #[cfg(feature = "position")]
@@ -119,6 +173,8 @@ pub struct Observer(u64);
 #[must_use = "return this job to complete, even if the operation fails"]
 #[derive(Debug)]
 pub struct Job<K> {
+    #[cfg(feature = "tracing")]
+    demand: &'static str,
     owner: u64,
     started: Instant,
     key: K,
@@ -493,6 +549,8 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 (e.data.is_some(), e.waiting_since, w.due, e.last_used)
             })
             .map(|w| w.key.clone());
+        #[cfg(feature = "tracing")]
+        let prefetch = visible.is_none();
         let key = match visible {
             Some(key) => key,
             None => {
@@ -518,6 +576,14 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
             w.dirty = true;
         }
         Some(Job {
+            #[cfg(feature = "tracing")]
+            demand: if prefetch {
+                "prefetch"
+            } else if e.data.is_some() {
+                "refresh"
+            } else {
+                "input"
+            },
             owner: self.owner,
             started: now,
             key,
@@ -533,7 +599,12 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
     }
 
     pub fn complete_at(&mut self, job: Job<K>, result: Result<V, E>, now: Instant) -> bool {
-        self.finish(job, Some(result), now)
+        self.finish(job, Some(result), now).current
+    }
+
+    #[doc(hidden)]
+    pub fn complete_report(&mut self, job: Job<K>, result: Result<V, E>) -> __private::Completion {
+        self.finish(job, Some(result), Instant::now())
     }
 
     /// A failed worker releases its slot without scheduling a tight retry loop.
@@ -541,7 +612,12 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         self.finish(job, None, Instant::now());
     }
 
-    fn finish(&mut self, job: Job<K>, result: Option<Result<V, E>>, now: Instant) -> bool {
+    fn finish(
+        &mut self,
+        job: Job<K>,
+        result: Option<Result<V, E>>,
+        now: Instant,
+    ) -> __private::Completion {
         assert_eq!(self.owner, job.owner, "job returned to a different store");
         self.last_read = Some(now.saturating_duration_since(job.started));
         let e = self.entries.get_mut(&job.key).unwrap();
@@ -560,6 +636,15 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
         let sample = job.generation >= e.barrier
             && result.as_ref().is_some_and(Result::is_ok)
             && self.watches.values().any(|w| w.key == job.key);
+        #[cfg(feature = "tracing")]
+        let outcome = match &result {
+            None => "panicked",
+            Some(Ok(_)) => "ok",
+            Some(Err(_)) if cancelled_error => "cancelled",
+            Some(Err(_)) => "failed",
+        };
+        #[cfg(feature = "tracing")]
+        let previous = e.data.as_ref().map(|v| v.0);
         if current || sample {
             e.stale = !current;
             match result {
@@ -582,8 +667,26 @@ impl<K: Clone + Hash + Eq, V: PartialEq, E> Store<K, V, E> {
                 w.previous = None;
             }
         }
+        #[cfg(feature = "tracing")]
+        let publication = if !current && !sample {
+            "discarded"
+        } else if outcome != "ok" {
+            "error"
+        } else if previous == e.data.as_ref().map(|v| v.0) {
+            "unchanged"
+        } else if current {
+            "updated"
+        } else {
+            "sample"
+        };
         self.prune();
-        current
+        __private::Completion {
+            current,
+            #[cfg(feature = "tracing")]
+            outcome,
+            #[cfg(feature = "tracing")]
+            publication,
+        }
     }
 
     /// Coalesced wakeups. Fetch a fresh snapshot by ID when handled.

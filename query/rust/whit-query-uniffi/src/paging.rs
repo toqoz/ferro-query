@@ -260,19 +260,13 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 let scope = ::whit_query::changes::ReadScope::for_store::<Self>(
                     self.connection.lock().unwrap().as_ref(), job.cancellation(),
                 );
-                let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(||
-                    ::whit_query::__private::run(stringify!(#store), || {
-                        scope.run(|| (self.reader)(job.key().clone()))
-                    }, |result| (
-                        ::whit_query::__private::reader_outcome(&job, result),
-                        result.as_ref().ok().map(|page| page.items.len()),
-                    ))
-                ));
-                let mut inner = self.inner.lock().unwrap();
-                match outcome {
-                    Ok(result) => { inner.complete(job,result); }
-                    Err(_) => inner.reader_panicked(job),
-                }
+                ::whit_query::__private::read(
+                    stringify!(#store), job,
+                    |key| scope.run(|| (self.reader)(key.clone())),
+                    |page| Some(page.items.len()),
+                    |job, result| self.inner.lock().unwrap().complete_report(job, result),
+                    |job| self.inner.lock().unwrap().reader_panicked(job),
+                );
                 true
             }
             pub fn discard(&self){ self.inner.lock().unwrap().discard(::std::time::Instant::now()); }
@@ -287,10 +281,9 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             }
             pub fn take_changed(&self) -> Vec<u64> {
                 self.scheduler.lock().unwrap().clone().demand_changed();
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .take_changed()
+                let changed = self.inner.lock().unwrap().take_changed();
+                ::whit_query::__private::changed(stringify!(#store), changed.len());
+                changed
                     .into_iter()
                     .map(::whit_query::Observer::token)
                     .collect()
