@@ -155,7 +155,7 @@ fn a_wake_does_not_spin_on_the_failed_key() {
             STATUS.drain(&db, &sink, batch)
         })
         .unwrap();
-    assert_eq!((batch.sent, batch.failed), (1, 1));
+    assert_eq!((batch.sent, batch.retried), (1, 1));
     assert_eq!(*sink.sent.borrow(), ["snapshot of a", "snapshot of b"]);
     assert_eq!(
         runner
@@ -218,7 +218,7 @@ fn ambiguous_result_blocks_the_frozen_revision_even_if_a_newer_one_is_queued() {
             Ok::<_, Error>(())
         })
         .unwrap();
-    assert_eq!((batch.sent, batch.failed), (0, 1));
+    assert_eq!((batch.sent, batch.retried), (0, 1));
     assert_eq!(sink.sent.borrow().len(), 1);
     let next = runner.run(|batch| STATUS.drain(&db, &sink, batch)).unwrap();
     assert_eq!(next.sent, 2);
@@ -236,7 +236,7 @@ fn rejection_consumes_only_the_attempted_revision() {
     let batch = Runner::default()
         .run(|batch| STATUS.drain(&db, &sink, batch))
         .unwrap();
-    assert_eq!((batch.failed, batch.sent), (1, 1));
+    assert_eq!((batch.rejected, batch.sent), (1, 1));
     assert!(db.read(|tx| STATUS.keys(tx)).unwrap().is_empty());
     db.write(|tx| STATUS.schedule(tx, "b".into(), "user"))
         .unwrap();
@@ -244,7 +244,7 @@ fn rejection_consumes_only_the_attempted_revision() {
     let batch = Runner::default()
         .run(|batch| STATUS.drain(&db, &sink, batch))
         .unwrap();
-    assert_eq!((batch.failed, batch.sent), (1, 0));
+    assert_eq!((batch.rejected, batch.sent), (1, 0));
     assert!(db.read(|tx| STATUS.keys(tx)).unwrap().is_empty());
 }
 
@@ -422,7 +422,7 @@ fn a_failed_first_key_does_not_starve_later_chunks() {
     let sink = Sink::default();
     sink.retry.set(true);
     let batch = runner.run(|batch| STATUS.drain(&db, &sink, batch)).unwrap();
-    assert_eq!((batch.failed, batch.sent), (1, 169));
+    assert_eq!((batch.retried, batch.sent), (1, 169));
     assert_eq!(db.read(|tx| STATUS.keys(tx)).unwrap(), ["0"]);
 }
 
@@ -441,7 +441,7 @@ fn unknown_command_stays_frozen_until_a_compatible_reader_resumes_it() {
     let batch = Runner::default()
         .run(|batch| MESSAGES.drain(&db, &sink, batch))
         .unwrap();
-    assert_eq!((batch.unsupported, batch.sent, batch.failed), (1, 1, 0));
+    assert_eq!((batch.unsupported, batch.sent, batch.retried), (1, 1, 0));
     assert_eq!(*sink.sent.borrow(), ["known"]);
     assert!(
         db.write(|tx| MESSAGES.enqueue(tx, "a".into(), "user", &"replacement".into()))
@@ -640,7 +640,7 @@ fn corrupt_known_payload_is_isolated_without_losing_checkpoint_or_blocking_next_
     let mut batch = Batch::default();
     let sink = Sink::default();
     MESSAGES.drain(&db, &sink, &mut batch).unwrap();
-    assert_eq!((batch.sent, batch.failed), (1, 1));
+    assert_eq!((batch.sent, batch.quarantined), (1, 1));
     assert_eq!(*sink.sent.borrow(), ["b"]);
     let data = db
         .read(|tx| {

@@ -95,7 +95,7 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
                 }
             }
         }
-        assert_eq!(run.batch.failed, 1);
+        assert_eq!(run.batch.retried, 1);
         {
             let mut run = runner.start();
             let mut work = queue.deliveries(&db, &sink, run.next_push().unwrap());

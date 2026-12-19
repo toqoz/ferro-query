@@ -6,7 +6,9 @@ pub const SCHEMA: &str = include_str!("../schema.sql");
 
 #[cfg(feature = "tracing")]
 mod diagnostics;
+mod driver;
 mod pull;
+pub use driver::{Backoff, Driver, Event, Failure, Next, Report};
 pub use pull::Pull;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -311,7 +313,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                     Reservation::Quarantined => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: "whit_sync", "sync.quarantined");
-                        self.batch.failed += 1;
+                        self.batch.quarantined += 1;
                         continue;
                     }
                 };
@@ -477,7 +479,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         match decision {
             Decision::Done => batch.sent += 1,
             Decision::Park => batch.parked += 1,
-            Decision::Retry | Decision::Rejected => batch.failed += 1,
+            Decision::Retry => batch.retried += 1,
+            Decision::Rejected => batch.rejected += 1,
             Decision::Stop(e) => return Err(e),
         }
         Ok(())
@@ -503,8 +506,13 @@ pub struct Batch {
     phase: Option<tracing::Span>,
     blocked: HashSet<(i64, i64)>,
     pub sent: u32,
-    pub failed: u32,
+    /// Unknown outcomes kept for a later run ([`Decision::Retry`]).
+    pub retried: u32,
+    /// Definite rejections that consumed their revision ([`Decision::Rejected`]).
+    pub rejected: u32,
     pub parked: u32,
+    /// Undecodable requests moved to `sync_quarantine`.
+    pub quarantined: u32,
     /// Frozen requests that need a newer decoder. They remain in the queue.
     pub unsupported: u32,
     scan_limit: Option<u32>,

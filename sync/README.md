@@ -95,8 +95,9 @@ idempotent operation or a stable server-side deduplication key.
 ## Driving a session
 
 Call `start` on startup and when work is available. Concurrent starts
-request another pass. `notify` only signals an active run. The host schedules
-idle work, retries and further runs after budget exhaustion or interruption.
+request another pass. `notify` only signals an active run. Idle work,
+retries and further runs after budget exhaustion or interruption are
+scheduled by the host, usually through `Driver` (below).
 
 `limit_scans(n)` gives **each named queue** up to n scans per run. Drain
 every queue in each push step, even when an earlier queue used its budget.
@@ -118,6 +119,65 @@ is distinguishable with `completed`.
 Custom `Store` implementations must roll back all writes on closure failure.
 Keep transport outside `prepare`, `apply` and all transaction callbacks.
 
+## Starting sync automatically
+
+`Driver` decides when to push, when to sync and how long to back off. It is
+a deterministic state machine: give it events and the current time, then
+ask `poll` for the next job. It never spawns threads, sleeps, reads the
+clock or touches the network. The host's executor owns all of that, so
+progress can be tested with a simulated clock, as in
+[the driver tests](tests/driver.rs).
+
+| Event | Effect |
+| --- | --- |
+| `Scheduled` | Push now, even during a backoff. A push already running is followed by another. |
+| `Wake` | Same as `Scheduled`, for writes from another process. Call it from the platform's own notification. Whit does not poll. |
+| `Resumed` | Launch, foreground or regained connectivity. Push now and reset the backoff. |
+| `Refresh` | Push, pull once, then push anything scheduled meanwhile. |
+| `Completed(report)` | Ends the running job. |
+| `Authorized` | Resume after `Failure::Unauthorized`. |
+
+After a job, the driver continues at once if a budgeted run made progress.
+It backs off exponentially after `Decision::Retry`, a transient failure or
+a spent budget without progress. `Rejected`, `Park` and quarantine are
+final and never retried. An unauthorized account stays idle until
+`Authorized`. An interruption repeats the job without a penalty.
+
+```rust
+use std::time::Instant;
+use whit_sync::{Driver, Event, Failure, Next, Report, Runner};
+# fn push(_: &Runner) -> Result<Report, ()> { Ok(Report::default()) }
+# fn wait_until(_: Instant) {}
+# fn wait_for_event() -> Option<Event> { None }
+let runner = Runner::default();
+let mut driver = Driver::default();
+driver.on_event(Event::Resumed, Instant::now());
+loop {
+    let now = Instant::now();
+    match driver.poll(now) {
+        Next::Push | Next::Sync => {
+            // Drain the outboxes (and pull for Sync) as in the example above,
+            // then map transport errors to a Failure.
+            let report = push(&runner)
+                .unwrap_or_else(|()| Report::default().failed(Failure::Transient));
+            driver.on_event(Event::Completed(report), Instant::now());
+        }
+        // Also wake on new events while waiting.
+        Next::WaitUntil(at) => wait_until(at),
+        Next::Idle => match wait_for_event() {
+            Some(event) => driver.on_event(event, Instant::now()),
+            None => break,
+        },
+    }
+}
+```
+
+Build the report with `Report::from_batch(&run.batch)` and add a `Failure`
+when the run or pull ended early. Always report completion, including on
+cancellation: the driver treats the job as running until then.
+`is_syncing` exposes that memory-only state to the UI. Pending deliveries
+and conflicts belong in the database.
+
 ## Trace a sync run
 
 Enable the `tracing` feature on `whit-sync`. Install [Whit Tracing](../tracing)
@@ -136,7 +196,7 @@ tracing = ["whit-sync/tracing", "dep:tracing"]
 
 | Signal | Meaning |
 | --- | --- |
-| `sync.run` | Lifetime of the owning run. Reports sent, failed, parked and unsupported totals. |
+| `sync.run` | Lifetime of the owning run. Reports sent, retried, rejected, parked, quarantined and unsupported totals. |
 | `sync.coalesced` | Another caller requested work while a run was active. |
 | `sync.push` | Initial pass or wake-driven pass. |
 | `sync.delivery` | Time from reservation to settlement or abandonment, including transport wait. |
