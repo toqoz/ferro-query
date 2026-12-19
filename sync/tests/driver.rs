@@ -2,8 +2,8 @@
 use std::time::{Duration, Instant};
 use whit_sqlite::{Config, Database, Error, Session};
 use whit_sync::{
-    Backoff, Decision, Driver, Event, Failure, Job, Next, Outbox, Push, Report, Revision, Runner,
-    SCHEMA,
+    Backoff, Decision, Driver, Event, Failure, Job, Next, Outbox, Push, PushReport, Report,
+    Revision, Runner, SCHEMA, StepFailure,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -11,13 +11,22 @@ const MS: Duration = Duration::from_millis(1);
 
 fn done() -> Report {
     Report {
-        progressed: true,
+        push: PushReport {
+            progressed: true,
+            exhausted: false,
+        },
         ..Report::default()
     }
 }
 
+/// A push that ended early.
 fn failed(failure: Failure) -> Report {
-    Report::default().failed(failure)
+    Report::default().failed(StepFailure::Push(failure))
+}
+
+/// A sync whose push finished and whose pull ended early.
+fn pull_failed(failure: Failure) -> Report {
+    done().failed(StepFailure::Pull(failure))
 }
 
 #[track_caller]
@@ -89,7 +98,7 @@ fn a_failed_pull_does_not_rerun_on_new_writes() {
     let mut driver = Driver::default();
     driver.on_event(Event::Refresh, t);
     let job = sync(&mut driver, t);
-    driver.on_event(Event::Completed(job, failed(Failure::Transient)), t);
+    driver.on_event(Event::Completed(job, pull_failed(Failure::Transient)), t);
     driver.on_event(Event::Scheduled, t);
     // New work pushes only. The pull waits for its own deadline.
     let job = push(&mut driver, t);
@@ -97,14 +106,14 @@ fn a_failed_pull_does_not_rerun_on_new_writes() {
     assert_eq!(driver.poll(t), Next::WaitUntil(t + SECOND));
     let job = sync(&mut driver, t + SECOND);
     driver.on_event(
-        Event::Completed(job, failed(Failure::Transient)),
+        Event::Completed(job, pull_failed(Failure::Transient)),
         t + SECOND,
     );
     assert_eq!(driver.poll(t + SECOND), Next::WaitUntil(t + 3 * SECOND));
     // Returning to the foreground retries it now.
     driver.on_event(Event::Resumed, t + 2 * SECOND);
     let job = sync(&mut driver, t + 2 * SECOND);
-    driver.on_event(Event::Completed(job, done()), t + 2 * SECOND);
+    driver.on_event(Event::Completed(job, done().pulled()), t + 2 * SECOND);
     assert_eq!(driver.poll(t + 2 * SECOND), Next::Idle);
 }
 
@@ -160,13 +169,19 @@ fn outcomes_choose_between_continuing_and_backing_off() {
     assert_eq!(finish(done()), Next::Idle);
     // A budgeted pass that made progress continues at once.
     let budget = Report {
-        exhausted: true,
+        push: PushReport {
+            progressed: true,
+            exhausted: true,
+        },
         ..done()
     };
     assert!(matches!(finish(budget), Next::Push(_)));
     // A spent budget without progress backs off, and keeps backing off.
     let stuck = Report {
-        exhausted: true,
+        push: PushReport {
+            progressed: false,
+            exhausted: true,
+        },
         ..Report::default()
     };
     assert_eq!(finish(stuck), Next::WaitUntil(t + SECOND));
@@ -192,6 +207,43 @@ fn an_outage_holds_back_new_work_until_resumed() {
     assert_eq!(driver.poll(t + SECOND), Next::WaitUntil(t + 3 * SECOND));
     driver.on_event(Event::Resumed, t + 2 * SECOND);
     push(&mut driver, t + 2 * SECOND);
+}
+
+#[test]
+fn a_failed_pull_does_not_hold_back_unfinished_pushes() {
+    let t = Instant::now();
+    let mut driver = Driver::default();
+    driver.on_event(Event::Refresh, t);
+    let job = sync(&mut driver, t);
+    // The push ran out of budget with work left, then the pull failed.
+    let report = Report {
+        push: PushReport {
+            progressed: true,
+            exhausted: true,
+        },
+        ..Report::default()
+    }
+    .failed(StepFailure::Pull(Failure::Transient));
+    driver.on_event(Event::Completed(job, report), t);
+    let job = push(&mut driver, t);
+    driver.on_event(Event::Completed(job, done()), t);
+    // Only the pull waits for its backoff.
+    assert_eq!(driver.poll(t), Next::WaitUntil(t + SECOND));
+}
+
+#[test]
+fn an_outage_from_before_reconnecting_retries_once_at_once() {
+    let t = Instant::now();
+    let mut driver = Driver::default();
+    driver.on_event(Event::Scheduled, t);
+    let job = push(&mut driver, t);
+    driver.on_event(Event::Resumed, t);
+    driver.on_event(Event::Completed(job, failed(Failure::Outage)), t);
+    let job = push(&mut driver, t);
+    // The new connection fails too: now the outage holds.
+    driver.on_event(Event::Completed(job, failed(Failure::Outage)), t);
+    driver.on_event(Event::Scheduled, t);
+    assert_eq!(driver.poll(t), Next::WaitUntil(t + SECOND));
 }
 
 #[test]
@@ -372,6 +424,104 @@ fn a_retry_deadline_counts_from_its_settlement() {
     );
 }
 
+struct Stopper;
+impl Push<String, String> for Stopper {
+    type Error = Error;
+    type Reply = Option<bool>;
+    fn owner(&self) -> &str {
+        "user"
+    }
+    fn prepare(&self, _: &Session<'_>, key: &String) -> Result<Option<String>, Error> {
+        Ok(Some(key.clone()))
+    }
+    fn apply(
+        &self,
+        _: &Session<'_>,
+        _: &String,
+        _: &String,
+        reply: Option<bool>,
+        _: Revision,
+    ) -> Result<Decision<Error>, Error> {
+        Ok(match reply {
+            Some(true) => Decision::Done,
+            Some(false) => Decision::Retry,
+            None => Decision::Stop(Error::Invalid("stop")),
+        })
+    }
+}
+
+#[test]
+fn a_consumed_deadline_does_not_skip_the_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new(&dir);
+    let mut driver = Driver::default();
+    let (t, clock) = (host.start, host.clock.clone());
+    // Run one push. Each delivery's reply comes from `reply`, after
+    // `took` has passed on the clock.
+    let job =
+        |driver: &mut Driver, at: Duration, reply: &dyn Fn(&str) -> (Option<bool>, Duration)| {
+            *clock.lock().unwrap() = t + at;
+            let Next::Push(job) = driver.poll(t + at) else {
+                panic!("no push at {at:?}");
+            };
+            let mut run = host.runner.start();
+            let mut stopped = false;
+            'run: while let Some(batch) = run.next_push() {
+                let mut pending = NOTES.deliveries(&host.db, &Stopper, batch);
+                while let Some(delivery) = pending.next().unwrap() {
+                    let (answer, took) = reply(&delivery.request().0.clone());
+                    *clock.lock().unwrap() += took;
+                    if delivery.settle(answer).is_err() {
+                        stopped = true;
+                        break 'run;
+                    }
+                }
+            }
+            let mut report = Report::from_batch(&run.batch);
+            if stopped {
+                report = report.failed(StepFailure::Push(Failure::Transient));
+            }
+            let end = *clock.lock().unwrap();
+            driver.on_event(Event::Completed(job, report), end);
+            end
+        };
+    host.db
+        .write(|tx| NOTES.schedule(tx, "a".into(), "user"))
+        .unwrap();
+    driver.on_event(Event::Scheduled, t);
+    job(&mut driver, Duration::ZERO, &|_| {
+        (Some(false), Duration::ZERO)
+    });
+    // "a" is due at 1 s. "b" starts at 0.5 s and takes a second, so the
+    // same run reaches "a" again at 1.5 s, where it stops the job.
+    host.db
+        .write(|tx| NOTES.schedule(tx, "b".into(), "user"))
+        .unwrap();
+    driver.on_event(Event::Scheduled, t + SECOND / 2);
+    let end = job(&mut driver, SECOND / 2, &|key| match key {
+        "b" => (Some(true), SECOND),
+        _ => (None, Duration::ZERO),
+    });
+    assert_eq!(end, t + 3 * SECOND / 2);
+    // The stop counted as the second failure of "a": 2 s from 1.5 s. The
+    // failed job itself waits 1 s.
+    assert_eq!(driver.poll(end), Next::WaitUntil(end + SECOND));
+    *clock.lock().unwrap() = end + SECOND;
+    let Next::Push(retry) = driver.poll(end + SECOND) else {
+        panic!("the failed job is not retried");
+    };
+    let mut run = host.runner.start();
+    let batch = run.next_push().unwrap();
+    let mut pending = NOTES.deliveries(&host.db, &Stopper, batch);
+    assert!(pending.next().unwrap().is_none(), "\"a\" is not due yet");
+    drop(pending);
+    let report = Report::from_batch(&run.batch);
+    assert_eq!(report.next_retry, Some(end + 2 * SECOND));
+    drop(run);
+    driver.on_event(Event::Completed(retry, report), end + SECOND);
+    assert_eq!(driver.poll(end + SECOND), Next::WaitUntil(end + 2 * SECOND));
+}
+
 /// xorshift64*, so every seed replays exactly.
 struct Rng(u64);
 impl Rng {
@@ -404,6 +554,8 @@ struct World {
     delivered: usize,
     network_from: Duration,
     pull_from: Duration,
+    /// Scans per job, as with `Run::limit_scans`. None is unlimited.
+    scan_limit: Option<u32>,
     poison_attempts: Vec<Duration>,
 }
 
@@ -412,23 +564,40 @@ impl World {
         (SECOND * (1 << failures.saturating_sub(1).min(20))).min(MAX_BACKOFF)
     }
 
-    fn run(&mut self, at: Duration, sync: bool) -> (Report, bool) {
-        // Like `Deliveries`, one run visits every queued item once and
-        // skips those whose retry deadline has not come.
-        let (mut progressed, mut next_retry) = (false, None::<Duration>);
+    /// Like the runner's deadlines: every failed item, visited or not.
+    fn next_retry(&self) -> Option<Instant> {
+        let due = self
+            .pending
+            .iter()
+            .filter(|i| i.failures > 0)
+            .map(|i| i.due);
+        due.min().map(|d| START.with(|s| *s) + d)
+    }
+
+    fn run(&mut self, at: Duration, sync: bool) -> Report {
+        // Items scheduled while the job runs arrive after it, so this job
+        // never sees them. One scan visits every due item it holds, then a
+        // second scan looks for more if the first reserved anything.
+        let (mut progressed, mut reserved, mut stopped) = (false, false, false);
         let mut delivered = 0;
         for item in &mut self.pending {
             if item.due > at {
-                next_retry = Some(next_retry.map_or(item.due, |d| d.min(item.due)));
                 continue;
             }
+            reserved = true;
             if item.poison {
                 self.poison_attempts.push(at);
             }
-            if item.poison || at < item.accepted_from || at < self.network_from {
+            let offline = at < self.network_from;
+            if item.poison || at < item.accepted_from || offline {
                 item.failures += 1;
                 item.due = at + Self::delay(item.failures);
-                next_retry = Some(next_retry.map_or(item.due, |d| d.min(item.due)));
+                // Decision::Stop also backs the delivery off, then ends the
+                // job and leaves later items unscanned.
+                if offline && self.rng.below(10) == 0 {
+                    stopped = true;
+                    break;
+                }
             } else {
                 item.failures = u32::MAX;
                 progressed = true;
@@ -437,18 +606,26 @@ impl World {
         }
         self.pending.retain(|item| item.failures != u32::MAX);
         self.delivered += delivered;
-        let report = Report {
-            progressed,
-            // A deferred concurrent wake.
-            exhausted: progressed && self.rng.below(5) == 0,
-            next_retry: next_retry.map(|d| START.with(|s| *s) + d),
+        let mut report = Report {
+            push: PushReport {
+                progressed,
+                exhausted: reserved && self.scan_limit == Some(1),
+            },
+            pulled: false,
+            next_retry: self.next_retry(),
             failure: None,
         };
-        let pulled = sync && at >= self.pull_from && at >= self.network_from;
-        if sync && !pulled {
-            return (report.failed(Failure::Transient), false);
+        if stopped {
+            return report.failed(StepFailure::Push(Failure::Transient));
         }
-        (report, pulled)
+        if sync {
+            if at >= self.pull_from && at >= self.network_from {
+                report = report.pulled();
+            } else {
+                return report.failed(StepFailure::Pull(Failure::Transient));
+            }
+        }
+        report
     }
 
     fn retry_now(&mut self) {
@@ -510,6 +687,7 @@ impl Simulation {
             delivered: 0,
             network_from: Duration::from_secs(rng.below(3600)),
             pull_from: Duration::from_secs(rng.below(3600)),
+            scan_limit: [None, Some(1)][rng.below(2) as usize],
             poison_attempts: Vec::new(),
         };
         if rng.below(2) == 0 {
@@ -595,11 +773,11 @@ impl Simulation {
         };
         self.fresh = false;
         let delivered = self.world.delivered;
-        let (report, pulled) = self.world.run(now, sync);
+        let report = self.world.run(now, sync);
         if self.world.delivered > delivered {
             self.last_delivery = now;
         }
-        if pulled {
+        if report.pulled {
             self.refresh = None;
         }
         self.runs.push(now);

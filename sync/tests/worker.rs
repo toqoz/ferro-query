@@ -207,6 +207,39 @@ fn dropping_the_worker_inside_a_step_does_not_panic() {
     );
 }
 
+#[test]
+fn no_step_runs_after_the_worker_is_dropped() {
+    // Sign-out releases the last reference to the account while a
+    // refresh is pushing. The pull must not run afterwards.
+    let slot: Arc<Mutex<Option<Worker>>> = Arc::default();
+    let owner = slot.clone();
+    let (seen, steps) = mpsc::channel();
+    let engine = Engine::new(options());
+    let handle = engine.handle();
+    let (ready, started) = mpsc::channel();
+    let worker = engine
+        .spawn(move |step| {
+            record(&seen, &step);
+            if matches!(step, Step::Push(_)) {
+                let _ = ready.send(());
+                drop(owner.lock().unwrap().take());
+            }
+            Ok(())
+        })
+        .unwrap();
+    // The recovery push finds no worker in the slot yet.
+    started.recv_timeout(LONG).unwrap();
+    assert_eq!(next(&steps), Seen::Push);
+    std::thread::sleep(QUIET);
+    *slot.lock().unwrap() = Some(worker);
+    handle.refresh();
+    assert_eq!(next(&steps), Seen::Push);
+    assert_eq!(
+        steps.recv_timeout(LONG),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
 struct Sink(Arc<Mutex<Vec<String>>>);
 impl Push<String, String> for Sink {
     type Error = Error;

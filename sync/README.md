@@ -93,6 +93,7 @@ idempotent operation or a stable server-side deduplication key.
 - `Retry` preserves the frozen request. `Rejected` consumes the attempted
   revision. `Park` transfers responsibility for the entire target to the
   application. `Stop` commits local failure handling and propagates an error.
+  It also counts as a failed attempt of that delivery for its backoff.
 - `Delivery::checkpoint` saves progress and related local changes atomically.
   Checkpoint versions are independent of payload and schema versions.
 - `with_format` configures a decoder for known JSON versions. A newer
@@ -219,19 +220,22 @@ worker.stop();       // sign-out: before closing the database
 # }
 ```
 
-Return a `Failure` from a step to end the job early: `Transient` retries
-that job later, `Outage` holds back all work, `Unauthorized` waits for
-`authorized`. A failed delivery returns `Decision::Retry` from `apply`
-instead, and only that delivery waits. A panicking step counts as
-`Transient`. `Options` sets the backoff, the scan budget and the clock.
+Return a `Failure` from a step to end the job early. The engine records
+which phase failed, so a failed pull does not hold back pushes: a
+`Transient` pull is retried by a later sync while new work still pushes.
+`Outage` holds back all work, `Unauthorized` waits for `authorized`. A
+failed delivery returns `Decision::Retry` from `apply` instead, and only
+that delivery waits. A panicking step counts as `Transient` for its
+phase, and the pushes before it still count. `Options` sets the backoff,
+the scan budget (`Option<NonZeroU32>`, 8 by default) and the clock.
 
 `Handle` (from `engine.handle()` or `worker.handle()`) offers `wake`,
 `refresh` and `authorized` to other threads. Each call only records the
 request and never waits for a running job. Call `wake` from a
 cross-process notification when another process writes the database.
 
-`stop`, including by drop, waits for the running job to return and starts
-no other. Whit does not interrupt the transport, so cancel it from the
+`stop`, including by drop, waits for the running step to return and runs
+no further step, so a refresh that was pushing does not go on to pull. Whit does not interrupt the transport, so cancel it from the
 application when stopping must be quick. A delivery that was not settled
 stays frozen and is replayed later. Stop the worker before closing its
 database. Dropping the worker from inside a step, for example by
@@ -268,9 +272,16 @@ waits behind a failure and never resends one early.
 | --- | --- | --- |
 | `Decision::Retry` for one delivery | That delivery, after its own backoff in the `Runner`, counted from the reply. | Pushes at once and skips it. |
 | `Failure::Transient` for a push or sync | That job kind, after its backoff. A failed pull is retried by a sync only. | Pushes at once. |
-| `Failure::Outage` | Everything, after the backoff or `Resumed`. | Waits too. |
+| `Failure::Outage` | Everything, after the backoff or `Resumed`. A request sent before the last `Resumed` retries once at once instead. | Waits too. |
 | `Failure::Unauthorized` | After `Authorized`. A job that started with older credentials does not stop the driver. | Waits too. |
 | `Failure::Interrupted` | At once, without a penalty. | Pushes at once. |
+
+A report keeps the push and pull outcomes apart. The push outcome
+(`PushReport`) decides whether to continue, whatever the pull did, and
+`StepFailure` names the phase that ended the job. Delivery deadlines
+belong to the `Runner` alone: `Batch::next_retry` reads them at the end
+of the job, including deliveries the job did not reach, and the driver
+replaces its copy with that value.
 
 A budget-limited run that made progress continues at once. Spending the
 budget without progress backs off. `Rejected`, `Park` and quarantine are
@@ -285,7 +296,9 @@ use whit_sync::{Driver, Event, Next, Report, Runner};
 # fn sync(_: &Runner, _: Instant) -> Report { Report::default() }
 // `push` drains the outboxes with `runner.start()` and `next_push`,
 // `sync` uses `next_step` to push, pull and drain, as above. Both return
-// `Report::from_batch(&run.batch)`, with a `Failure` if they ended early.
+// `Report::from_batch(&run.batch)`, marked `.pulled()` after a pull and
+// `.failed(StepFailure::Push(..))` or `StepFailure::Pull(..)` if a phase
+// ended early.
 fn work(runner: &Runner, events: Receiver<Event>) {
     let mut driver = Driver::default();
     let mut deliver = |driver: &mut Driver, event: Event| {

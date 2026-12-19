@@ -2,8 +2,11 @@
 //! [`Runner`] and the [`Driver`]. The application writes only the push and
 //! pull steps. Applications with their own async runtime can drive
 //! [`Driver`] and [`Runner`] directly instead.
-use crate::{Backoff, Clock, Driver, Event, Failure, Next, Report, Runner, Step, SystemClock};
+use crate::{
+    Backoff, Clock, Driver, Event, Failure, Next, Report, Runner, Step, StepFailure, SystemClock,
+};
 use std::{
+    num::NonZeroU32,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::JoinHandle,
@@ -15,8 +18,9 @@ pub struct Options {
     /// Spacing of retries, for failed deliveries and for failed jobs.
     pub backoff: Backoff,
     /// Scans per queue in one job. A job that runs out continues at once
-    /// while it makes progress. `None` scans without a limit.
-    pub scan_limit: Option<u32>,
+    /// while it makes progress. `None` scans without a limit. Zero is not
+    /// allowed: no delivery could ever proceed.
+    pub scan_limit: Option<NonZeroU32>,
     /// The time source for every deadline.
     pub clock: Arc<dyn Clock>,
 }
@@ -25,7 +29,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             backoff: Backoff::default(),
-            scan_limit: Some(8),
+            scan_limit: NonZeroU32::new(8),
             clock: Arc::new(SystemClock),
         }
     }
@@ -160,8 +164,8 @@ impl Handle {
 
 /// The running sync thread of one account.
 ///
-/// Stopping, including by drop, waits for a running job to return and
-/// starts no other. Whit does not interrupt the transport: cancel it from
+/// Stopping, including by drop, waits for the running step to return and
+/// runs no further step, even within the same job. Whit does not interrupt the transport: cancel it from
 /// the application when stopping must be quick. An unsettled delivery stays
 /// frozen and is replayed later, so stop before closing the database, for
 /// example on sign-out. Dropping the worker on its own thread, inside a
@@ -242,12 +246,12 @@ fn run_job(
     let mut run = shared.runner.start();
     if !run.owns() {
         // Only this thread starts the private runner.
-        return Report::default().failed(Failure::Interrupted);
+        return Report::default().failed(StepFailure::Push(Failure::Interrupted));
     }
     if let Some(limit) = shared.options.scan_limit {
-        run.limit_scans(limit);
+        run.limit_scans(limit.get());
     }
-    let mut failure = None;
+    let (mut pulled, mut failure) = (false, None);
     loop {
         let next = if sync {
             run.next_step()
@@ -255,12 +259,34 @@ fn run_job(
             run.next_push().map(Step::Push)
         };
         let Some(next) = next else { break };
-        if let Err(f) = step(next) {
-            failure = Some(f);
+        let pull = matches!(next, Step::Pull(_));
+        let phase = |f| {
+            if pull {
+                StepFailure::Pull(f)
+            } else {
+                StepFailure::Push(f)
+            }
+        };
+        // A stopped worker runs no further step, not even within this job.
+        if shared.lock().stopped {
+            failure = Some(phase(Failure::Interrupted));
             break;
         }
+        // Catch a panic at the step, so the batch so far still reports.
+        let result =
+            catch_unwind(AssertUnwindSafe(|| step(next))).unwrap_or(Err(Failure::Transient));
+        match result {
+            Ok(()) => pulled |= pull,
+            Err(f) => {
+                failure = Some(phase(f));
+                break;
+            }
+        }
     }
-    let report = Report::from_batch(&run.batch);
+    let mut report = Report::from_batch(&run.batch);
+    if pulled {
+        report = report.pulled();
+    }
     match failure {
         Some(f) => report.failed(f),
         None => report,
@@ -297,10 +323,64 @@ fn work(shared: &Shared, step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>)
         };
         drop(state);
         let report = catch_unwind(AssertUnwindSafe(|| run_job(shared, sync, step)))
-            .unwrap_or_else(|_| Report::default().failed(Failure::Transient));
+            .unwrap_or_else(|_| Report::default().failed(StepFailure::Push(Failure::Transient)));
         state = shared.lock();
         state
             .driver
             .on_event(Event::Completed(job, report), shared.options.clock.now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Decision, Outbox, Push, Revision, SCHEMA};
+    use whit_sqlite::{Config, Database, Error, Session};
+
+    const NOTES: Outbox<String, String> = Outbox::new("notes");
+    struct Sink;
+    impl Push<String, String> for Sink {
+        type Error = Error;
+        type Reply = ();
+        fn owner(&self) -> &str {
+            "user"
+        }
+        fn prepare(&self, _: &Session<'_>, key: &String) -> Result<Option<String>, Error> {
+            Ok(Some(key.clone()))
+        }
+        fn apply(
+            &self,
+            _: &Session<'_>,
+            _: &String,
+            _: &String,
+            _: (),
+            _: Revision,
+        ) -> Result<Decision<Error>, Error> {
+            Ok(Decision::Done)
+        }
+    }
+
+    #[test]
+    fn a_panicking_pull_keeps_the_push_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db"), Config::default(), &[SCHEMA]).unwrap();
+        db.write(|tx| NOTES.schedule(tx, "a".into(), "user"))
+            .unwrap();
+        let engine = Engine::default();
+        let report = run_job(&engine.shared, true, &mut |step| {
+            match step {
+                Step::Push(batch) => {
+                    let mut pending = NOTES.deliveries(&db, &Sink, batch);
+                    while let Some(delivery) = pending.next().unwrap() {
+                        delivery.settle(()).unwrap();
+                    }
+                }
+                Step::Pull(_) => panic!("importer bug"),
+            }
+            Ok(())
+        });
+        assert!(report.push.progressed);
+        assert!(!report.pulled);
+        assert_eq!(report.failure, Some(StepFailure::Pull(Failure::Transient)));
     }
 }

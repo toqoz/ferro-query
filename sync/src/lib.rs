@@ -9,7 +9,9 @@ mod diagnostics;
 mod driver;
 mod pull;
 mod worker;
-pub use driver::{Backoff, Clock, Driver, Event, Failure, Job, Next, Report, SystemClock};
+pub use driver::{
+    Backoff, Clock, Driver, Event, Failure, Job, Next, PushReport, Report, StepFailure, SystemClock,
+};
 pub use pull::Pull;
 pub use worker::{Engine, Handle, Options, Worker};
 
@@ -351,7 +353,10 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                     .write(|tx| self.queue.reserve(tx, &key, self.push))?
                 {
                     Reservation::Ready(a) => a,
-                    Reservation::Skipped => continue,
+                    Reservation::Skipped => {
+                        self.batch.forget((seq, revision));
+                        continue;
+                    }
                     Reservation::Unsupported(seq, revision) => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: "whit_sync", "sync.unsupported");
@@ -360,6 +365,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                         continue;
                     }
                     Reservation::Quarantined => {
+                        self.batch.forget((seq, revision));
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: "whit_sync", "sync.quarantined");
                         self.batch.quarantined += 1;
@@ -522,8 +528,9 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         let batch = &mut pending.batch;
         let id = (self.attempt.seq, self.attempt.revision);
         match decision {
-            Decision::Retry => batch.back_off(id),
-            Decision::Stop(_) => {}
+            // A stopped attempt also counts as a failure of this delivery,
+            // so its deadline moves forward instead of staying consumed.
+            Decision::Retry | Decision::Stop(_) => batch.back_off(id),
             _ => {
                 batch.blocked.remove(&id);
                 batch.forget(id);
@@ -532,7 +539,7 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         match decision {
             Decision::Done => batch.sent += 1,
             Decision::Park => batch.parked += 1,
-            Decision::Retry => {}
+            Decision::Retry => batch.retried += 1,
             Decision::Rejected => batch.rejected += 1,
             Decision::Stop(e) => return Err(e),
         }
@@ -572,7 +579,6 @@ pub struct Batch {
     scans: HashMap<&'static str, u32>,
     exhausted: bool,
     clock: Option<Deadlines>,
-    next_retry: Option<Instant>,
 }
 
 /// Retry deadlines that outlive a run, keyed by `(seq, frozen revision)`.
@@ -597,15 +603,14 @@ impl Batch {
         self.exhausted
     }
 
-    /// The earliest time a delivery that returned [`Decision::Retry`] in
-    /// this or an earlier run becomes due again. Only batches from a
-    /// [`Runner`] track deadlines. A budget-limited run can miss some.
+    /// The earliest retry deadline the runner holds for any failed
+    /// delivery, including ones this run did not reach. It can be in the
+    /// past for a delivery that is due but was not attempted. Only
+    /// batches from a [`Runner`] track deadlines.
     pub fn next_retry(&self) -> Option<Instant> {
-        self.next_retry
-    }
-
-    fn note_retry(&mut self, due: Instant) {
-        self.next_retry = Some(self.next_retry.map_or(due, |at| at.min(due)));
+        let clock = self.clock.as_ref()?;
+        let retries = clock.retries.0.lock().unwrap();
+        retries.values().map(|retry| retry.due).min()
     }
 
     /// A delivery that failed earlier waits for its own deadline, so new
@@ -615,33 +620,26 @@ impl Batch {
             return false;
         };
         let now = clock.time.now();
-        let due = match clock.retries.0.lock().unwrap().get(&(seq, revision)) {
-            Some(retry) if retry.due > now => retry.due,
-            _ => return false,
-        };
-        self.note_retry(due);
-        true
+        matches!(
+            clock.retries.0.lock().unwrap().get(&(seq, revision)),
+            Some(retry) if retry.due > now
+        )
     }
 
     fn back_off(&mut self, id: (i64, i64)) {
-        self.retried += 1;
         let Some(clock) = &self.clock else {
             return;
         };
         // Count from the settlement, not from the start of the run: an
         // earlier delivery in the same run can take a long time.
         let now = clock.time.now();
-        let due = {
-            let mut retries = clock.retries.0.lock().unwrap();
-            let retry = retries.entry(id).or_insert(Retry {
-                failures: 0,
-                due: now,
-            });
-            retry.failures = retry.failures.saturating_add(1);
-            retry.due = clock.backoff.after(now, retry.failures);
-            retry.due
-        };
-        self.note_retry(due);
+        let mut retries = clock.retries.0.lock().unwrap();
+        let retry = retries.entry(id).or_insert(Retry {
+            failures: 0,
+            due: now,
+        });
+        retry.failures = retry.failures.saturating_add(1);
+        retry.due = clock.backoff.after(now, retry.failures);
     }
 
     fn forget(&mut self, id: (i64, i64)) {
