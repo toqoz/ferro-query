@@ -158,6 +158,10 @@ Kotlin actions expose `isRunning` and `error` as StateFlows and return a sealed 
 
 Commands default to `concurrency = serial`. Concurrent calls run in FIFO order of arrival at the Rust handle. Native tasks may reach Rust in a different order than the taps that created them. With `key = product_id`, the selector receives the borrowed input and each distinct ID can run independently. Use `concurrency = reject` for duplicate-submit protection or `concurrency = parallel` for unrestricted overlap. Recursive entry on the same serial lane returns Busy. Waiting occupies a worker, so keep blocking calls off the UI thread. Serialization provides no deduplication or retries. Each action tracks its own pending calls and displays the most recently started call's error. Each caller gets its own outcome.
 
+To serialize several operations on the same item, build the commands on one `whit_query::command::Lanes<K>`. Write `#[command(writes = [Drafts], key = draft_id, lanes = DraftId)]`, and `new` takes `&Lanes<DraftId>` after the bus. Calls with equal keys share one FIFO across all those commands, and each command keeps its own policy, so a `reject` autosave and a `serial` post can share a draft. A command called from inside another command on the same lane and thread returns Busy. Work handed to another thread that enters the held lane waits forever, and nested calls into different lanes can wait on each other, so keep shared logic in plain functions. A lane orders writes but does not make a late write harmless: a save queued behind a delete still runs. Lanes live in process memory only. `parallel` commands take no lanes.
+
+Add `export = false` for a command that only Rust calls. It generates the same Rust API without UniFFI, so its input and error need no UniFFI types and no native action is generated. Rust callers match `Failed { reason }` against the error type itself.
+
 See the [session implementation](examples/catalog/src/writes.rs) and the [Swift](examples/catalog/swift/Commands.swift) and [Kotlin](examples/catalog/kotlin/Commands.kt) checks for both value and unit results.
 
 ### Item dependencies

@@ -48,6 +48,36 @@ struct Lane {
     ready: Condvar,
 }
 
+/// Keyed FIFO lanes that several commands can share. Clone to share.
+/// A command entering a lane its own thread already holds gets Busy.
+pub struct Lanes<K>(Arc<Mutex<HashMap<K, Weak<Lane>>>>);
+
+impl<K> Clone for Lanes<K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K> Default for Lanes<K> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<K: Hash + Eq> Lanes<K> {
+    /// Inactive lanes are released on the next admission.
+    fn lane(&self, key: K) -> Arc<Lane> {
+        let mut lanes = self.0.lock().unwrap();
+        lanes.retain(|_, lane| lane.strong_count() > 0);
+        let slot = lanes.entry(key).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let lane = Arc::new(Lane::default());
+            *slot = Arc::downgrade(&lane);
+            lane
+        })
+    }
+}
+
 struct Permit(Arc<Lane>);
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -112,23 +142,15 @@ impl<I, O, E> Command<I, O, E> {
         }
     }
 
-    /// Equal keys share a FIFO. Inactive lanes are released on the next admission.
-    pub fn by_key<K: Hash + Eq + Send + 'static>(
+    /// Admit calls through `lanes`: equal keys share one FIFO, also across
+    /// every command built on the same `Lanes`. A parallel command ignores lanes.
+    pub fn on<K: Hash + Eq + Send + 'static>(
         mut self,
+        lanes: &Lanes<K>,
         key: impl Fn(&I) -> K + Send + Sync + 'static,
     ) -> Self {
-        let lanes = Mutex::new(HashMap::<K, Weak<Lane>>::new());
-        self.lane = Box::new(move |input| {
-            let key = key(input);
-            let mut lanes = lanes.lock().unwrap();
-            lanes.retain(|_, lane| lane.strong_count() > 0);
-            let slot = lanes.entry(key).or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let lane = Arc::new(Lane::default());
-                *slot = Arc::downgrade(&lane);
-                lane
-            })
-        });
+        let lanes = lanes.clone();
+        self.lane = Box::new(move |input| lanes.lane(key(input)));
         self
     }
 
@@ -252,7 +274,7 @@ fn serial_lanes_block_only_the_same_key_and_release_on_failure() {
             Ok(())
         },
     )
-    .by_key(|&(key, _)| key);
+    .on(&Lanes::default(), |&(key, _)| key);
     std::thread::scope(|scope| {
         let first = scope.spawn(|| cmd.execute((1, 0)));
         assert_eq!(rx.recv_timeout(timeout).unwrap(), (1, 0));
@@ -264,4 +286,54 @@ fn serial_lanes_block_only_the_same_key_and_release_on_failure() {
         assert_eq!(second.join().unwrap(), Ok(()));
         assert_eq!(rx.recv_timeout(timeout).unwrap(), (1, 1));
     });
+}
+
+#[test]
+fn commands_on_shared_lanes_queue_by_key_and_reject_nested_entry() {
+    use std::{sync::mpsc, time::Duration};
+    let timeout = Duration::from_secs(4);
+    let lanes = Lanes::<u32>::default();
+    let (started, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let save = Command::new(ChangeBus::default(), Concurrency::Serial, |_| {}, {
+        move |key: u32| {
+            started.send(key).unwrap();
+            gate.lock().unwrap().recv_timeout(timeout).unwrap();
+            Ok::<_, ()>(key)
+        }
+    })
+    .on(&lanes, |&key| key);
+    let autosave = Arc::new(
+        Command::new(
+            ChangeBus::default(),
+            Concurrency::Reject,
+            |_| {},
+            |key: u32| Ok::<_, ()>(key),
+        )
+        .on(&lanes, |&key| key),
+    );
+    let inner = autosave.clone();
+    let post = Command::new(
+        ChangeBus::default(),
+        Concurrency::Serial,
+        |_| {},
+        move |key| {
+            // Entering the lane this thread already holds is Busy, not a deadlock.
+            assert_eq!(inner.execute(key), Err(CommandError::Busy));
+            Ok::<_, ()>(key)
+        },
+    )
+    .on(&lanes, |&key| key);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| save.execute(1));
+        assert_eq!(ready.recv_timeout(timeout).unwrap(), 1);
+        assert_eq!(autosave.execute(1), Err(CommandError::Busy));
+        assert_eq!(autosave.execute(2), Ok(2));
+        let queued = scope.spawn(|| post.execute(1));
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Ok(1));
+        assert_eq!(queued.join().unwrap(), Ok(1));
+    });
+    assert_eq!(autosave.execute(1), Ok(1));
 }

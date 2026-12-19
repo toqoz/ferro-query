@@ -13,6 +13,8 @@ pub struct Args {
     external: bool,
     policy: Ident,
     key: Option<syn::Path>,
+    lanes: Option<Type>,
+    export: bool,
     item: Option<syn::Path>,
     trace: Option<syn::Path>,
 }
@@ -32,12 +34,18 @@ impl Parse for Args {
         let mut policy = None;
         let mut lane = None;
         let mut trace = None;
+        let mut lanes = None;
+        let mut export = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             match key.to_string().as_str() {
                 "trace" if trace.is_none() => trace = Some(input.parse()?),
                 "key" if lane.is_none() => lane = Some(input.parse()?),
+                "lanes" if lanes.is_none() => lanes = Some(input.parse()?),
+                "export" if export.is_none() => {
+                    export = Some(input.parse::<syn::LitBool>()?.value);
+                }
                 "item" if item.is_none() => item = Some(input.parse()?),
                 "notify" if !external => {
                     let mode: Ident = input.parse()?;
@@ -83,8 +91,13 @@ impl Parse for Args {
                 input.parse::<Token![,]>()?;
             }
         }
+        if let (Some(ty), None) = (&lanes, &lane) {
+            return Err(Error::new_spanned(ty, "lanes requires key"));
+        }
         Ok(Self {
             name,
+            lanes,
+            export: export.unwrap_or(true),
             external,
             writes: if external {
                 writes.unwrap_or_default()
@@ -154,7 +167,27 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         ));
     }
     let reject_all = args.key.is_none();
-    let key = args.key.map(|path| quote!(.by_key(#path)));
+    let (lanes, key) = match (&args.lanes, args.key) {
+        (Some(ty), Some(path)) => (
+            quote!(, lanes: &::whit_query::command::Lanes<#ty>),
+            quote!(.on(lanes, #path)),
+        ),
+        (None, Some(path)) => (
+            quote!(),
+            quote!(.on(&::whit_query::command::Lanes::default(), #path)),
+        ),
+        _ => (quote!(), quote!()),
+    };
+    let lanes_arg = args.lanes.as_ref().map(|_| quote!(lanes,));
+    let (object, outcome_derive, export) = if args.export {
+        (
+            quote!(#[derive(::uniffi::Object)]),
+            quote!(#[derive(::uniffi::Enum)]),
+            quote!(#[::uniffi::export]),
+        )
+    } else {
+        (quote!(), quote!(), quote!())
+    };
     let (success, ok) = if matches!(output,Type::Tuple(t) if t.elems.is_empty()) {
         (quote!(Success), quote!(Ok(()) => #outcome::Success))
     } else {
@@ -171,14 +204,14 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     Ok(quote! {
         #function
 
-        #[derive(::uniffi::Enum)]
+        #outcome_derive
         pub enum #outcome {
             #success,
             Failed { reason: #error },
             Busy,
         }
 
-        #[derive(::uniffi::Object)]
+        #object
         pub struct #command {
             inner: ::whit_query::command::Command<#input, #output, #error>,
         }
@@ -187,12 +220,12 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             fn writes()->Vec<::std::any::TypeId>{vec![#(::std::any::TypeId::of::<#writes>()),*]}
         }
         impl #command {
-            pub fn new(bus: &::whit_query::changes::ChangeBus #context) -> ::std::sync::Arc<Self> {
-                Self::with_writer(bus, #writer)
+            pub fn new(bus: &::whit_query::changes::ChangeBus #lanes #context) -> ::std::sync::Arc<Self> {
+                Self::with_writer(bus, #lanes_arg #writer)
             }
 
             pub fn with_writer(
-                bus: &::whit_query::changes::ChangeBus,
+                bus: &::whit_query::changes::ChangeBus #lanes,
                 writer: impl Fn(#input) -> ::std::result::Result<#output, #error> + Send + Sync + 'static,
             ) -> ::std::sync::Arc<Self> {
                 ::std::sync::Arc::new(Self {
@@ -206,7 +239,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
             }
         }
 
-        #[::uniffi::export]
+        #export
         impl #command {
             #traced
             pub fn rejects_overlap(&self)->bool {#reject && #reject_all}
@@ -237,6 +270,8 @@ mod tests {
             "writes=[A],writes=[B]",
             "writes=[A], concurrency=retry",
             "reads=[A]",
+            "writes=[A], lanes=u32",
+            "writes=[A], export=no",
         ] {
             assert!(syn::parse_str::<Args>(s).is_err(), "{s}");
         }

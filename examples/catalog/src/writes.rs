@@ -314,4 +314,50 @@ mod tests {
             ValidateOutcome::Success { .. }
         ));
     }
+
+    fn draft_key(id: &u32) -> u32 {
+        *id
+    }
+
+    #[whit_query_uniffi::command(writes = [Products], key = draft_key, lanes = u32, concurrency = reject)]
+    fn probe(id: u32) -> Result<u32, WriteFailure> {
+        Ok(id)
+    }
+
+    /// Not exported, so neither the input nor the error needs a UniFFI type.
+    #[derive(Debug, PartialEq)]
+    struct Stale(&'static str);
+
+    #[derive(Default)]
+    struct Drafts {
+        probe: std::sync::OnceLock<Arc<ProbeCommand>>,
+    }
+
+    #[whit_query_uniffi::command(writes = [Products], key = draft_key, lanes = u32, export = false)]
+    fn post(drafts: &Drafts, id: u32) -> Result<u32, Stale> {
+        match drafts.probe.get().unwrap().run_command(id) {
+            ProbeOutcome::Busy => Err(Stale("busy")),
+            _ => Ok(id),
+        }
+    }
+
+    #[test]
+    fn commands_built_on_the_same_lanes_share_each_key() {
+        let bus = ChangeBus::default();
+        let lanes = whit_query::command::Lanes::default();
+        let drafts = Arc::new(Drafts::default());
+        let probe = ProbeCommand::new(&bus, &lanes);
+        drafts.probe.set(probe.clone()).ok().unwrap();
+        let post = PostCommand::new(&bus, &lanes, drafts);
+        assert!(matches!(
+            post.run_command(1),
+            PostOutcome::Failed {
+                reason: Stale("busy")
+            }
+        ));
+        assert!(matches!(
+            probe.run_command(1),
+            ProbeOutcome::Success { value: 1 }
+        ));
+    }
 }
