@@ -313,7 +313,14 @@ pub fn render(
 ) -> Result<Vec<(Language, &'static str, String)>> {
     let mut groups = uniffi_meta::create_metadata_groups(&metadata);
     uniffi_meta::group_metadata(&mut groups, metadata)?;
+    let traces = |group: &MetadataGroup| {
+        group
+            .items
+            .iter()
+            .any(|i| matches!(i, Metadata::Object(o) if o.name == "WhitTrace"))
+    };
     let mut selected = vec![];
+    let mut bridges = vec![];
     for (name, group) in &groups {
         if component.is_some_and(|n| n != name) {
             continue;
@@ -322,14 +329,14 @@ pub fn render(
         let writes = actions(group)?;
         if !found.is_empty() || !writes.is_empty() {
             selected.push((group, found, writes));
+        } else if traces(group) {
+            bridges.push((group, found, writes));
         }
     }
-    let traces = |group: &MetadataGroup| {
-        group
-            .items
-            .iter()
-            .any(|i| matches!(i, Metadata::Object(o) if o.name == "WhitTrace"))
-    };
+    // A bridge in another crate must not displace the component with models.
+    if selected.is_empty() {
+        selected = bridges;
+    }
     ensure!(
         selected.len() == 1,
         "expected one Whit component, found {}. Check the library or specify a crate name",
@@ -386,12 +393,14 @@ fn sources(
                 files.push((language, "WhitModels.swift", swift));
             }
             Language::Kotlin => {
-                let mut kotlin = format!(
-                    "{header}package uniffi.{ns}\n\nimport whit.query.*\nimport kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.*\n"
-                );
-                let mut compose = format!(
-                    "{header}package uniffi.{ns}\n\nimport whit.query.*\nimport androidx.compose.runtime.*\nimport androidx.compose.foundation.lazy.LazyListState\nimport kotlinx.coroutines.flow.MutableStateFlow\n"
-                );
+                let mut kotlin = format!("{header}package uniffi.{ns}\n\n");
+                let mut compose = kotlin.clone();
+                if models.is_empty() && actions.is_empty() {
+                    kotlin += "import kotlinx.coroutines.*\n";
+                } else {
+                    kotlin += "import whit.query.*\nimport kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.*\n";
+                    compose += "import whit.query.*\nimport androidx.compose.runtime.*\nimport androidx.compose.foundation.lazy.LazyListState\nimport kotlinx.coroutines.flow.MutableStateFlow\n";
+                }
                 if trace {
                     kotlin += include_str!("trace.kt");
                 }
@@ -446,6 +455,40 @@ mod tests {
         assert_eq!(kotlin[1].0, "WhitCompose.kt");
         files.extend(kotlin);
         assert_eq!(files, render(&[Language::Swift, Language::Kotlin]));
+    }
+
+    #[test]
+    fn render_accepts_a_trace_bridge_without_queries_or_commands() {
+        use uniffi_meta::{NamespaceMetadata, ObjectImpl, ObjectMetadata};
+        let metadata = vec![
+            Metadata::Namespace(NamespaceMetadata {
+                crate_name: "demo".into(),
+                name: "demo".into(),
+            }),
+            Metadata::Object(ObjectMetadata {
+                module_path: "demo".into(),
+                name: "WhitTrace".into(),
+                orig_name: None,
+                remote: false,
+                imp: ObjectImpl::Struct,
+                docstring: None,
+            }),
+        ];
+        let languages = &[Language::Swift, Language::Kotlin];
+        for component in [None, Some("demo")] {
+            let files = render(metadata.clone(), component, languages).unwrap();
+            assert!(files.iter().any(|(_, _, s)| s.contains("enum WhitTracing")));
+            assert!(
+                files
+                    .iter()
+                    .any(|(_, _, s)| s.contains("fun currentWhitTrace"))
+            );
+            for (_, name, source) in files {
+                assert!(!source.contains("import whit.query."), "{name}");
+                assert!(!source.contains("import androidx.compose."), "{name}");
+            }
+        }
+        assert!(render(metadata, Some("other"), languages).is_err());
     }
 
     #[test]

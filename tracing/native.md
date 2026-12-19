@@ -1,7 +1,7 @@
 # Native tracing
 
 Add the [Rust dependencies](README.md), then export the bridge once in the
-component that owns the generated models. Annotate commands that should
+component that owns your models or custom exports. Annotate commands that should
 accept a native parent, or pass the parent to your own exports as shown
 [below](#pass-the-parent-to-your-own-exports). Existing direct command calls
 keep their signature.
@@ -17,10 +17,12 @@ fn rename_product(input: Rename) -> Result<(), WriteFailure> {
 }
 ```
 
-Regenerate the bindings and models together with Whit Build. The model
-generator emits the task helpers whenever the component exports
-`WhitTrace`, with or without traced commands. See the
-[Catalog component](../examples/catalog/src/lib.rs) and
+Regenerate bindings and helpers together with Whit Build. Enable the
+model generator with `--query` even if the component only exports
+`WhitTrace` and custom UniFFI methods. For a library with several crates,
+the generator prefers a component with queries or commands. Pass
+`--component CRATE` to `whit query generate` to select a specific crate.
+See the [Catalog component](../examples/catalog/src/lib.rs) and
 [command](../examples/catalog/src/writes.rs).
 
 ## Choose one subscriber at startup
