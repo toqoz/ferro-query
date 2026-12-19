@@ -247,6 +247,37 @@ fn an_outage_from_before_reconnecting_retries_once_at_once() {
 }
 
 #[test]
+fn resuming_during_a_pull_retry_resets_its_backoff() {
+    let t = Instant::now();
+    let mut driver = Driver::default();
+    let mut now = t;
+    driver.on_event(Event::Refresh, now);
+    for _ in 0..9 {
+        let job = match driver.poll(now) {
+            Next::Sync(job) => job,
+            Next::WaitUntil(at) => {
+                now = at;
+                sync(&mut driver, now)
+            }
+            next => panic!("expected a sync, got {next:?}"),
+        };
+        driver.on_event(Event::Completed(job, pull_failed(Failure::Transient)), now);
+    }
+    let Next::WaitUntil(at) = driver.poll(now) else {
+        panic!("the pull should back off");
+    };
+    now = at;
+    let job = sync(&mut driver, now);
+    // Reconnecting while the tenth attempt runs.
+    driver.on_event(Event::Resumed, now);
+    driver.on_event(Event::Completed(job, pull_failed(Failure::Transient)), now);
+    let job = push(&mut driver, now);
+    driver.on_event(Event::Completed(job, done()), now);
+    // The failures before reconnecting no longer count.
+    assert_eq!(driver.poll(now), Next::WaitUntil(now + SECOND));
+}
+
+#[test]
 fn backoff_doubles_up_to_its_maximum() {
     let t = Instant::now();
     let backoff = Backoff::new(Duration::from_nanos(1), Duration::from_secs(300)).unwrap();
@@ -487,6 +518,55 @@ fn a_retry_that_becomes_due_during_pull_still_runs() {
 }
 
 #[test]
+fn a_push_after_pull_in_the_same_run_keeps_an_attempted_delivery_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::new(&dir);
+    let t = host.start;
+    host.db
+        .write(|tx| NOTES.schedule(tx, "a".into(), "user"))
+        .unwrap();
+    host.driver.on_event(Event::Refresh, t);
+    let job = sync(&mut host.driver, t);
+    let mut run = host.runner.start();
+    while let Some(step) = run.next_step() {
+        match step {
+            Step::Push(batch) => {
+                let mut pending = NOTES.deliveries(&host.db, &Sink, batch);
+                while let Some(delivery) = pending.next().unwrap() {
+                    let key = delivery.request().0.clone();
+                    // "a" fails and may retry after a second. "b" succeeds.
+                    let accepted = key == "b";
+                    delivery.settle(accepted).unwrap();
+                    if accepted {
+                        host.sent.push((key, 2 * SECOND));
+                    }
+                }
+            }
+            Step::Pull(_) => {
+                // A slow pull passes the deadline of "a", and a write
+                // during it asks the same run for another push.
+                *host.clock.lock().unwrap() = t + 2 * SECOND;
+                host.db
+                    .write(|tx| NOTES.schedule(tx, "b".into(), "user"))
+                    .unwrap();
+                host.runner.notify();
+            }
+        }
+    }
+    let report = Report::from_batch(&run.batch).pulled();
+    drop(run);
+    assert_eq!(host.sent, [("b".into(), 2 * SECOND)]);
+    // "a" was blocked in that run, so its alarm still starts a job.
+    host.driver
+        .on_event(Event::Completed(job, report), t + 2 * SECOND);
+    assert_eq!(host.settle(2 * SECOND, |_| true), Next::Idle);
+    assert_eq!(
+        host.sent,
+        [("b".into(), 2 * SECOND), ("a".into(), 2 * SECOND)]
+    );
+}
+
+#[test]
 fn new_writes_do_not_resend_a_failing_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = Host::new(&dir);
@@ -710,7 +790,10 @@ struct Item {
     /// Always answered with an unknown outcome.
     poison: bool,
     failures: u32,
+    /// Attempts wait until then.
     due: Duration,
+    /// Starts one job, like the runner's alarm.
+    alarm: Option<Duration>,
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -732,13 +815,9 @@ impl World {
         (SECOND * (1 << failures.saturating_sub(1).min(20))).min(MAX_BACKOFF)
     }
 
-    /// Like the runner's deadlines: every failed item, visited or not.
+    /// Like the runner's alarms: every one not yet taken, visited or not.
     fn next_retry(&self) -> Option<Instant> {
-        let due = self
-            .pending
-            .iter()
-            .filter(|i| i.failures > 0)
-            .map(|i| i.due);
+        let due = self.pending.iter().filter_map(|i| i.alarm);
         due.min().map(|d| START.with(|s| *s) + d)
     }
 
@@ -748,24 +827,33 @@ impl World {
         // second scan looks for more if the first reserved anything.
         let (mut progressed, mut reserved, mut stopped) = (false, false, false);
         let mut delivered = 0;
+        // The pass takes every alarm that is due when it starts.
+        for item in &mut self.pending {
+            if item.alarm.is_some_and(|alarm| alarm <= at) {
+                item.alarm = None;
+            }
+        }
         for item in &mut self.pending {
             if item.due > at {
                 continue;
             }
             reserved = true;
-            if item.poison {
+            let offline = at < self.network_from;
+            // Offline, a stop hands the schedule to the job's backoff and
+            // to new work. Online, only the delivery's own backoff counts.
+            if item.poison && !offline {
                 self.poison_attempts.push(at);
             }
-            let offline = at < self.network_from;
+            if offline && self.rng.below(10) == 0 {
+                // Decision::Stop leaves the delivery's backoff alone. The
+                // job fails and leaves later items unscanned.
+                stopped = true;
+                break;
+            }
             if item.poison || at < item.accepted_from || offline {
                 item.failures += 1;
                 item.due = at + Self::delay(item.failures);
-                // Decision::Stop also backs the delivery off, then ends the
-                // job and leaves later items unscanned.
-                if offline && self.rng.below(10) == 0 {
-                    stopped = true;
-                    break;
-                }
+                item.alarm = Some(item.due);
             } else {
                 item.failures = u32::MAX;
                 progressed = true;
@@ -800,6 +888,7 @@ impl World {
         for item in &mut self.pending {
             item.failures = 0;
             item.due = Duration::ZERO;
+            item.alarm = None;
         }
     }
 }
@@ -864,6 +953,7 @@ impl Simulation {
                 poison: true,
                 failures: 0,
                 due: Duration::ZERO,
+                alarm: None,
             });
             events.push((Duration::ZERO, Event::Scheduled));
         }
@@ -898,6 +988,7 @@ impl Simulation {
                         poison: false,
                         failures: 0,
                         due: Duration::ZERO,
+                        alarm: None,
                     });
                 }
                 Event::Resumed => self.world.retry_now(),

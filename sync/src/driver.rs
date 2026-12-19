@@ -391,10 +391,11 @@ impl Driver {
                 self.push = true;
                 self.push_retry.reset();
                 self.outage.reset();
-                if self.sync_retry.alarm.is_set() {
-                    self.sync = true;
-                    self.sync_retry.reset();
-                }
+                // A pending pull retry runs now. One already running has
+                // taken its alarm, but its failures before reconnecting
+                // no longer count either.
+                self.sync |= self.sync_retry.alarm.is_set();
+                self.sync_retry.reset();
             }
             Event::Refresh => self.sync = true,
             Event::Authorized => {
