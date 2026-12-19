@@ -208,7 +208,8 @@ that value.
 A sync job that reports neither `pulled` nor a failure skipped its pull
 on purpose, for example with `Step::Pull(batch) if batch.unsupported > 0`
 while a request in a newer format is queued. The driver does not rerun
-it: the pull waits for the next `Refresh`. New work still pushes.
+it, and drops any earlier pull retry with its failure count: the pull
+waits for the next `Refresh`. New work still pushes.
 
 A budget-limited run that made progress continues at once. Spending the
 budget without progress backs off. `Rejected`, `Park` and quarantine are
