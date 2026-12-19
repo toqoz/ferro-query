@@ -1,11 +1,11 @@
 //! Read compiled metadata without executing application code.
 use anyhow::{Context, Result, bail, ensure};
-use camino::Utf8Path;
-use heck::ToUpperCamelCase;
+use camino::{Utf8Path, Utf8PathBuf};
+use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use std::fs;
 use uniffi_meta::{Metadata, MetadataGroup, Type};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Language {
     Swift,
     Kotlin,
@@ -295,9 +295,20 @@ impl Action<'_> {
 
 /// Generate the model layer for a single component from its compiled metadata.
 /// The caller chooses a fresh directory when publishing a new set of bindings.
-pub fn generate(library: &Utf8Path, out: &Utf8Path, component: Option<&str>) -> Result<()> {
+/// `config` maps a crate name to its uniffi.toml, as UniFFI resolves it.
+pub fn generate(
+    library: &Utf8Path,
+    out: &Utf8Path,
+    component: Option<&str>,
+    config: &dyn Fn(&str) -> Option<Utf8PathBuf>,
+) -> Result<()> {
     let metadata = uniffi_bindgen::macro_metadata::extract_from_library(library)?;
-    let files = render(metadata, component, &[Language::Swift, Language::Kotlin])?;
+    let files = render(
+        metadata,
+        component,
+        &[Language::Swift, Language::Kotlin],
+        config,
+    )?;
     fs::create_dir_all(out)?;
     for (_, name, contents) in files {
         fs::write(out.join(name), contents)?;
@@ -310,15 +321,10 @@ pub fn render(
     metadata: Vec<Metadata>,
     component: Option<&str>,
     languages: &[Language],
+    config: &dyn Fn(&str) -> Option<Utf8PathBuf>,
 ) -> Result<Vec<(Language, &'static str, String)>> {
     let mut groups = uniffi_meta::create_metadata_groups(&metadata);
     uniffi_meta::group_metadata(&mut groups, metadata)?;
-    let traces = |group: &MetadataGroup| {
-        group
-            .items
-            .iter()
-            .any(|i| matches!(i, Metadata::Object(o) if o.name == "WhitTrace"))
-    };
     let mut selected = vec![];
     let mut tracing_only = vec![];
     for (name, group) in &groups {
@@ -329,7 +335,7 @@ pub fn render(
         let writes = actions(group)?;
         if !found.is_empty() || !writes.is_empty() {
             selected.push((group, found, writes));
-        } else if traces(group) {
+        } else if exports_whit_trace(group) {
             tracing_only.push((group, found, writes));
         }
     }
@@ -344,13 +350,21 @@ pub fn render(
     );
     let (group, found, writes) = selected.pop().unwrap();
     let ns = &group.namespace.name;
-    let trace = traces(group);
-    if !trace && groups.values().any(traces) {
+    let trace = exports_whit_trace(group);
+    if !trace && groups.values().any(exports_whit_trace) {
         eprintln!(
             "warning: whit_tracing::export!() is in another crate. Move it next to the models to generate the native tracing helpers"
         );
     }
-    let files = sources(ns, &found, &writes, trace, languages)?;
+    let settings = Settings::read(config(&group.namespace.crate_name).as_deref())?;
+    let files = sources(ns, &settings, &found, &writes, trace, languages)?;
+    for (language, name, contents) in &files {
+        if let Some(key) = settings.conflict(*language, contents) {
+            bail!(
+                "uniffi.toml renames or excludes {key} for {language:?}, which {name} uses. Whit needs UniFFI's default names for generated models and helpers"
+            );
+        }
+    }
     println!(
         "Generated {} query models and {} actions for {ns}",
         found.len(),
@@ -361,28 +375,161 @@ pub fn render(
 
 /// Render only the native tracing helpers, for builds without query models.
 /// Returns nothing unless exactly one selected component exports WhitTrace.
+/// Helpers that a uniffi.toml rename would break are skipped with a warning.
 pub fn render_tracing(
     metadata: Vec<Metadata>,
     component: Option<&str>,
     languages: &[Language],
+    config: &dyn Fn(&str) -> Option<Utf8PathBuf>,
 ) -> Result<Vec<(Language, &'static str, String)>> {
     let mut groups = uniffi_meta::create_metadata_groups(&metadata);
     uniffi_meta::group_metadata(&mut groups, metadata)?;
-    let mut traced = groups.iter().filter(|(name, group)| {
-        component.is_none_or(|n| n == *name)
-            && group
-                .items
-                .iter()
-                .any(|i| matches!(i, Metadata::Object(o) if o.name == "WhitTrace"))
+    let mut traced = groups
+        .iter()
+        .filter(|(name, group)| component.is_none_or(|n| n == *name) && exports_whit_trace(group));
+    let (Some((_, group)), None) = (traced.next(), traced.next()) else {
+        return Ok(Vec::new());
+    };
+    let settings = Settings::read(config(&group.namespace.crate_name).as_deref())?;
+    let mut files = sources(&group.namespace.name, &settings, &[], &[], true, languages)?;
+    files.retain(|(language, name, contents)| {
+        let Some(key) = settings.conflict(*language, contents) else {
+            return true;
+        };
+        eprintln!(
+            "warning: skipping {name} because uniffi.toml renames or excludes {key} for {language:?}"
+        );
+        false
     });
-    match (traced.next(), traced.next()) {
-        (Some((_, group)), None) => sources(&group.namespace.name, &[], &[], true, languages),
-        _ => Ok(Vec::new()),
+    Ok(files)
+}
+
+/// Match the bridge from whit_tracing::export!() by the shape the helpers
+/// call, not by its name alone.
+fn exports_whit_trace(group: &MetadataGroup) -> bool {
+    let trace = |ty: &Type| matches!(ty, Type::Object { name, .. } if name == "WhitTrace");
+    let mut object = false;
+    let mut constructor = false;
+    let mut event = false;
+    let mut sink = false;
+    for item in &group.items {
+        match item {
+            Metadata::Object(o) if o.name == "WhitTrace" => object = true,
+            Metadata::Constructor(c) if c.self_name == "WhitTrace" && c.name == "new" => {
+                constructor = matches!(c.inputs.as_slice(), [operation, parent]
+                    if operation.ty == Type::String
+                        && matches!(&parent.ty, Type::Optional { inner_type } if trace(inner_type)));
+            }
+            Metadata::Method(m) if m.self_name == "WhitTrace" && m.name == "event" => {
+                event = matches!(m.inputs.as_slice(), [name] if name.ty == Type::String);
+            }
+            Metadata::TraitMethod(m) if m.trait_name == "WhitLogSink" && m.name == "write_line" => {
+                sink = matches!(m.inputs.as_slice(), [line] if line.ty == Type::String);
+            }
+            _ => {}
+        }
     }
+    object && constructor && event && sink
+}
+
+/// UniFFI settings from a component's uniffi.toml that change generated names.
+#[derive(Default)]
+struct Settings {
+    kotlin_package: Option<String>,
+    swift_overrides: Vec<String>,
+    kotlin_overrides: Vec<String>,
+}
+
+impl Settings {
+    fn read(path: Option<&Utf8Path>) -> Result<Self> {
+        let Some(path) = path.filter(|p| p.is_file()) else {
+            return Ok(Self::default());
+        };
+        let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+        Self::parse(&text).with_context(|| format!("reading {path}"))
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let table: toml::Table = text.parse()?;
+        let bindings = |language: &str| {
+            table
+                .get("bindings")
+                .and_then(|b| b.get(language))
+                .and_then(|b| b.as_table())
+        };
+        let overrides = |language: &str| {
+            let Some(config) = bindings(language) else {
+                return Vec::new();
+            };
+            let renamed = config
+                .get("rename")
+                .and_then(|r| r.as_table())
+                .into_iter()
+                .flat_map(|r| r.keys().cloned());
+            let excluded = config
+                .get("exclude")
+                .and_then(|e| e.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str().map(str::to_owned));
+            renamed.chain(excluded).collect()
+        };
+        Ok(Self {
+            kotlin_package: bindings("kotlin")
+                .and_then(|k| k.get("package_name"))
+                .map(|p| {
+                    p.as_str()
+                        .map(str::to_owned)
+                        .context("package_name must be a string")
+                })
+                .transpose()?,
+            swift_overrides: overrides("swift"),
+            kotlin_overrides: overrides("kotlin"),
+        })
+    }
+
+    /// UniFFI's Kotlin package for the component.
+    fn package(&self, ns: &str) -> String {
+        self.kotlin_package
+            .clone()
+            .unwrap_or_else(|| format!("uniffi.{ns}"))
+    }
+
+    /// A rename or exclusion of an item that the generated source names.
+    /// Keys use Rust names such as "Type.method", so every part must appear
+    /// in one of its spellings. A false match only refuses generation.
+    fn conflict(&self, language: Language, source: &str) -> Option<&str> {
+        let keys = match language {
+            Language::Swift => &self.swift_overrides,
+            Language::Kotlin => &self.kotlin_overrides,
+        };
+        keys.iter()
+            .find(|key| {
+                key.split('.').all(|part| {
+                    [
+                        part.to_owned(),
+                        part.to_lower_camel_case(),
+                        part.to_upper_camel_case(),
+                    ]
+                    .iter()
+                    .any(|name| contains_word(source, name))
+                })
+            })
+            .map(String::as_str)
+    }
+}
+
+fn contains_word(source: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    source.match_indices(word).any(|(i, _)| {
+        !source[..i].chars().next_back().is_some_and(ident)
+            && !source[i + word.len()..].chars().next().is_some_and(ident)
+    })
 }
 
 fn sources(
     ns: &str,
+    settings: &Settings,
     models: &[Model<'_>],
     actions: &[Action<'_>],
     trace: bool,
@@ -392,14 +539,16 @@ fn sources(
     let header = "// Generated by whit-query-bindgen. Regenerate after changing the Rust API.\n";
     // Without models or actions, skip the WhitQuery import and Compose file.
     let query = !models.is_empty() || !actions.is_empty();
+    let package = settings.package(ns);
     // Helpers depend only on WhitTrace, so custom exports can use them too.
     let trace = trace || actions.iter().any(|action| action.traced);
     for &language in languages {
         match language {
             Language::Swift => {
-                let mut swift = format!(
-                    "{header}import Foundation\n#if canImport(SwiftUI) || WHIT_OBSERVATION\nimport Observation\n#endif\n#if canImport(WhitQuery)\nimport WhitQuery\n#endif\n"
-                );
+                let mut swift = format!("{header}import Foundation\n");
+                if query {
+                    swift += "#if canImport(SwiftUI) || WHIT_OBSERVATION\nimport Observation\n#endif\n#if canImport(WhitQuery)\nimport WhitQuery\n#endif\n";
+                }
                 if trace {
                     swift += include_str!("trace.swift");
                 }
@@ -418,11 +567,11 @@ fn sources(
             }
             Language::Kotlin => {
                 let mut kotlin = format!(
-                    "{header}package uniffi.{ns}\n\n{}import kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.*\n",
+                    "{header}package {package}\n\n{}import kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.*\n",
                     if query { "import whit.query.*\n" } else { "" }
                 );
                 let mut compose = format!(
-                    "{header}package uniffi.{ns}\n\nimport whit.query.*\nimport androidx.compose.runtime.*\nimport androidx.compose.foundation.lazy.LazyListState\nimport kotlinx.coroutines.flow.MutableStateFlow\n"
+                    "{header}package {package}\n\nimport whit.query.*\nimport androidx.compose.runtime.*\nimport androidx.compose.foundation.lazy.LazyListState\nimport kotlinx.coroutines.flow.MutableStateFlow\n"
                 );
                 if trace {
                     kotlin += include_str!("trace.kt");
@@ -465,11 +614,18 @@ mod tests {
             position: false,
         };
         let render = |languages: &[Language]| {
-            sources("demo", std::slice::from_ref(&model), &[], false, languages)
-                .unwrap()
-                .into_iter()
-                .map(|(_, name, contents)| (name, contents))
-                .collect::<Vec<_>>()
+            sources(
+                "demo",
+                &Settings::default(),
+                std::slice::from_ref(&model),
+                &[],
+                false,
+                languages,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(_, name, contents)| (name, contents))
+            .collect::<Vec<_>>()
         };
         let mut files = render(&[Language::Swift]);
         assert_eq!(files.len(), 1);
@@ -482,8 +638,24 @@ mod tests {
         assert_eq!(files, render(&[Language::Swift, Language::Kotlin]));
     }
 
-    fn tracing_only(crate_name: &str) -> Vec<Metadata> {
-        vec![
+    fn param(name: &str, ty: Type) -> uniffi_meta::FnParamMetadata {
+        uniffi_meta::FnParamMetadata {
+            name: name.into(),
+            ty,
+            pass_by: uniffi_meta::PassBy::Value,
+            optional: false,
+            default: None,
+        }
+    }
+
+    /// The records whit_tracing::export!() produces, or only the object.
+    fn tracing_only(crate_name: &str, complete: bool) -> Vec<Metadata> {
+        let object = Type::Object {
+            module_path: crate_name.into(),
+            name: "WhitTrace".into(),
+            imp: uniffi_meta::ObjectImpl::Struct,
+        };
+        let mut items = vec![
             Metadata::Namespace(uniffi_meta::NamespaceMetadata {
                 crate_name: crate_name.into(),
                 name: crate_name.into(),
@@ -496,32 +668,155 @@ mod tests {
                 imp: uniffi_meta::ObjectImpl::Struct,
                 docstring: None,
             }),
-        ]
+        ];
+        if complete {
+            items.push(Metadata::Constructor(uniffi_meta::ConstructorMetadata {
+                module_path: crate_name.into(),
+                self_name: "WhitTrace".into(),
+                name: "new".into(),
+                orig_name: None,
+                is_async: false,
+                inputs: vec![
+                    param("operation", Type::String),
+                    param(
+                        "parent",
+                        Type::Optional {
+                            inner_type: Box::new(object),
+                        },
+                    ),
+                ],
+                throws: None,
+                checksum: None,
+                docstring: None,
+            }));
+            items.push(Metadata::Method(uniffi_meta::MethodMetadata {
+                module_path: crate_name.into(),
+                self_name: "WhitTrace".into(),
+                name: "event".into(),
+                orig_name: None,
+                is_async: false,
+                inputs: vec![param("name", Type::String)],
+                return_type: None,
+                throws: None,
+                takes_self_by_arc: false,
+                checksum: None,
+                docstring: None,
+            }));
+            items.push(Metadata::CallbackInterface(
+                uniffi_meta::CallbackInterfaceMetadata {
+                    module_path: crate_name.into(),
+                    name: "WhitLogSink".into(),
+                    docstring: None,
+                },
+            ));
+            items.push(Metadata::TraitMethod(uniffi_meta::TraitMethodMetadata {
+                module_path: crate_name.into(),
+                trait_name: "WhitLogSink".into(),
+                index: 0,
+                name: "write_line".into(),
+                orig_name: None,
+                is_async: false,
+                inputs: vec![param("line", Type::String)],
+                return_type: None,
+                throws: None,
+                takes_self_by_arc: false,
+                checksum: None,
+                docstring: None,
+            }));
+        }
+        items
+    }
+
+    fn no_config(_: &str) -> Option<Utf8PathBuf> {
+        None
     }
 
     #[test]
     fn a_component_with_only_tracing_gets_helpers() {
-        let files = render(
-            tracing_only("app"),
-            None,
-            &[Language::Swift, Language::Kotlin],
-        )
-        .unwrap();
+        let both = [Language::Swift, Language::Kotlin];
+        let files = render(tracing_only("app", true), None, &both, &no_config).unwrap();
         let names: Vec<_> = files.iter().map(|(_, name, _)| *name).collect();
         // No query models, so no Compose adapters or WhitQuery imports.
         assert_eq!(names, ["WhitModels.swift", "WhitModels.kt"]);
         assert!(files[0].2.contains("enum WhitTracing"));
+        assert!(!files[0].2.contains("WhitQuery"));
+        assert!(files[1].2.contains("package uniffi.app\n"));
         assert!(files[1].2.contains("fun currentWhitTrace"));
         assert!(!files[1].2.contains("import whit.query"));
-        let named = render(tracing_only("app"), Some("app"), &[Language::Swift]).unwrap();
-        assert_eq!(named.len(), 1);
-        let plain = render_tracing(tracing_only("app"), None, &[Language::Kotlin]).unwrap();
-        assert_eq!(plain[0].2, files[1].2);
-        assert!(
-            render_tracing(tracing_only("app"), Some("other"), &[Language::Kotlin])
-                .unwrap()
-                .is_empty()
+        let named = render(
+            tracing_only("app", true),
+            Some("app"),
+            &[Language::Swift],
+            &no_config,
         );
+        assert_eq!(named.unwrap().len(), 1);
+        let plain = render_tracing(tracing_only("app", true), None, &both, &no_config).unwrap();
+        assert_eq!(plain, files);
+        let other = render_tracing(tracing_only("app", true), Some("other"), &both, &no_config);
+        assert!(other.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_type_named_whit_trace_is_not_the_bridge() {
+        let both = [Language::Swift, Language::Kotlin];
+        assert!(render(tracing_only("app", false), None, &both, &no_config).is_err());
+        let plain = render_tracing(tracing_only("app", false), None, &both, &no_config);
+        assert!(plain.unwrap().is_empty());
+    }
+
+    #[test]
+    fn helpers_follow_the_uniffi_configuration() {
+        let dir = std::env::temp_dir().join(format!("whit-bindgen-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.join("uniffi.toml")).unwrap();
+        let config = |_: &str| Some(path.clone());
+        let both = [Language::Swift, Language::Kotlin];
+
+        fs::write(
+            &path,
+            "[bindings.kotlin]\npackage_name = \"com.example.editor\"\n",
+        )
+        .unwrap();
+        let files = render_tracing(tracing_only("app", true), None, &both, &config).unwrap();
+        assert!(
+            files[1].2.starts_with("// Generated")
+                && files[1].2.contains("\npackage com.example.editor\n")
+        );
+
+        // Renaming what the helpers call breaks them, so skip or refuse.
+        fs::write(
+            &path,
+            "[bindings.kotlin.rename]\n\"WhitTrace.event\" = \"mark\"\n",
+        )
+        .unwrap();
+        let files = render_tracing(tracing_only("app", true), None, &both, &config).unwrap();
+        assert_eq!(
+            files.iter().map(|f| f.1).collect::<Vec<_>>(),
+            ["WhitModels.swift"]
+        );
+        let error = render(tracing_only("app", true), None, &both, &config).unwrap_err();
+        assert!(error.to_string().contains("WhitTrace.event"), "{error}");
+
+        fs::write(
+            &path,
+            "[bindings.swift]\nexclude = [\"install_whit_tracing\"]\n",
+        )
+        .unwrap();
+        let files = render_tracing(tracing_only("app", true), None, &both, &config).unwrap();
+        assert_eq!(
+            files.iter().map(|f| f.1).collect::<Vec<_>>(),
+            ["WhitModels.swift", "WhitModels.kt"]
+        );
+
+        // Unrelated renames keep working.
+        fs::write(&path, "[bindings.swift.rename]\n\"Other\" = \"Renamed\"\n").unwrap();
+        assert_eq!(
+            render(tracing_only("app", true), None, &both, &config)
+                .unwrap()
+                .len(),
+            2
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -529,6 +824,7 @@ mod tests {
         let helpers = |trace| {
             sources(
                 "demo",
+                &Settings::default(),
                 &[],
                 &[],
                 trace,

@@ -95,4 +95,6 @@ jobs:
         with:
           persist-credentials: false
       - run: swift test
+      # Type-checks the Swift generated for a tracing-only component.
+      - run: python3 tools/test_build.py
       - run: CHECK_RUNS=3 bash examples/catalog/check.sh swift

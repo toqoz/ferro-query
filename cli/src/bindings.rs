@@ -82,9 +82,18 @@ pub fn generate(
         _ => &[Language::Swift, Language::Kotlin],
     };
     let single_plain = !query && libraries.len() == 1;
+    // Resolve uniffi.toml exactly as the UniFFI generator below does.
+    let mut config_paths = BindgenPaths::default();
+    config_paths.add_layer(Roots(project.roots.clone()));
+    let config = |name: &str| config_paths.get_config_path(name);
     let files = if query {
         let metadata = validate(libraries)?;
-        whit_query_bindgen::render(metadata, project.settings.component.as_deref(), languages)?
+        whit_query_bindgen::render(
+            metadata,
+            project.settings.component.as_deref(),
+            languages,
+            &config,
+        )?
     } else {
         // UniFFI rejects empty metadata itself. Only compare across slices here.
         let metadata = if single_plain {
@@ -97,6 +106,7 @@ pub fn generate(
             metadata,
             project.settings.component.as_deref(),
             languages,
+            &config,
         )?
     };
     for &language in languages {

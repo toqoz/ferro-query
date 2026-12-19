@@ -94,6 +94,39 @@ pub fn another() {}
     assert snapshot == {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
 
 
+def package(path):
+    return next(l for l in path.read_text().splitlines() if l.startswith("package "))
+
+
+def compile_kotlin(out):
+    """Compile the generated Kotlin when a compiler and its jars are available."""
+    jars = [os.environ.get("JNA_JAR"), os.environ.get("COROUTINES_JAR")]
+    if not shutil.which("kotlinc") or not all(jars):
+        print("tracing: skipping Kotlin compilation", flush=True)
+        return
+    sources = [str(p) for p in (out / "kotlin").rglob("*.kt")]
+    subprocess.run(
+        ["kotlinc", "-classpath", ":".join(jars), "-d", str(out / "kotlin.jar"), *sources],
+        check=True,
+    )
+    print("tracing: compiled Kotlin", flush=True)
+
+
+def compile_swift(out):
+    """Type-check the generated Swift when a compiler is available."""
+    if not shutil.which("swiftc"):
+        print("tracing: skipping Swift type check", flush=True)
+        return
+    swift = out / "swift"
+    maps = list(swift.glob("*.modulemap"))
+    subprocess.run(
+        ["swiftc", "-swift-version", "6", "-typecheck", *map(str, swift.glob("*.swift")),
+         *[a for m in maps for a in ("-Xcc", f"-fmodule-map-file={m}")]],
+        check=True,
+    )
+    print("tracing: type-checked Swift", flush=True)
+
+
 def check_tracing(directory):
     """A component with only whit_tracing::export!() gets the native helpers."""
     src = directory / "src"
@@ -118,16 +151,42 @@ pub fn save(parent: Option<std::sync::Arc<WhitTrace>>) -> u32 {
 }
 """)
     out = directory / "generated"
-    for args in (["--query"], []):
+    config = directory / "uniffi.toml"
+    for args, toml in [
+        (["--query"], None),
+        ([], None),
+        ([], '[bindings.kotlin]\npackage_name = "com.example.editor"\n'),
+        (["--query"], '[bindings.kotlin]\npackage_name = "com.example.editor"\n'),
+    ]:
+        if toml:
+            config.write_text(toml)
         shutil.rmtree(out, ignore_errors=True)
-        build(directory, "host", *args, case="tracing " + " ".join(args))
+        case = "tracing " + " ".join(args) + (" package" if toml else "")
+        build(directory, "host", *args, case=case)
         swift = (out / "swift/WhitModels.swift").read_text()
-        kotlin = (out / "kotlin/WhitModels.kt").read_text()
+        models = out / "kotlin/WhitModels.kt"
+        kotlin = models.read_text()
         assert "enum WhitTracing" in swift
+        assert "import WhitQuery" not in swift
         assert "fun currentWhitTrace" in kotlin
         assert "import whit.query" not in kotlin
         assert not (out / "kotlin/WhitCompose.kt").exists()
+        # The helpers must live in the package UniFFI chose for WhitTrace.
+        bindings = next((out / "kotlin").rglob("trace_test.kt"))
+        assert package(models) == package(bindings), (package(models), package(bindings))
+        compile_kotlin(out)
+        compile_swift(out)
 
+    # A type that is only named WhitTrace gets no helpers.
+    config.unlink()
+    (src / "lib.rs").write_text("""uniffi::setup_scaffolding!();
+#[derive(uniffi::Object)]
+pub struct WhitTrace;
+""")
+    shutil.rmtree(out, ignore_errors=True)
+    build(directory, "host", case="tracing lookalike")
+    assert not (out / "kotlin/WhitModels.kt").exists()
+    assert not (out / "swift/WhitModels.swift").exists()
 
 if __name__ == "__main__":
     # Use the checkout's Cargo configuration and reuse its target cache.
