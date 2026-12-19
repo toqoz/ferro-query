@@ -4,6 +4,7 @@ use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
 };
 use std::{
+    any::TypeId,
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
@@ -161,6 +162,7 @@ impl Worker {
         Session {
             worker: self,
             access: RefCell::default(),
+            signals: RefCell::default(),
             failed: Cell::new(false),
         }
     }
@@ -170,6 +172,7 @@ impl Worker {
 pub struct Session<'a> {
     worker: &'a Worker,
     access: RefCell<Access>,
+    signals: RefCell<Vec<TypeId>>,
     failed: Cell<bool>,
 }
 
@@ -210,6 +213,23 @@ macro_rules! statement_span {
 impl Session<'_> {
     pub fn access(&self) -> Access {
         self.access.borrow().clone()
+    }
+
+    /// Request the [`Database::on_signal`](crate::Database::on_signal)
+    /// handlers for `T` once this write commits. Repeated requests in one
+    /// transaction coalesce into a single call. A rollback, including a
+    /// rolled-back savepoint, discards the request. Read transactions,
+    /// migrations and connections without handlers ignore it.
+    pub fn signal<T: 'static>(&self) {
+        let id = TypeId::of::<T>();
+        let mut signals = self.signals.borrow_mut();
+        if !signals.contains(&id) {
+            signals.push(id);
+        }
+    }
+
+    pub(crate) fn take_signals(&self) -> Vec<TypeId> {
+        self.signals.take()
     }
     pub(crate) fn check(&self) -> Result<()> {
         if self.failed.get() || self.worker.conn.is_autocommit() {
@@ -388,6 +408,13 @@ impl Session<'_> {
         if result.is_err() {
             conn.execute_batch("ROLLBACK TO whit_scope")?;
             access.writes.clear();
+        } else {
+            for id in nested.take_signals() {
+                let mut signals = self.signals.borrow_mut();
+                if !signals.contains(&id) {
+                    signals.push(id);
+                }
+            }
         }
         conn.execute_batch("RELEASE whit_scope")?;
         self.access.borrow_mut().merge(&access);

@@ -133,6 +133,8 @@ The SQLite authorizer records potential reads and writes during preparation. The
 
 The write callback receives a single conservative batch after a successful commit with changes, outside the writer lock. A rollback emits nothing. A rolled-back savepoint contributes only read dependencies. A SQL program may touch fewer tables than its compiled plan. Trigger targets, foreign keys and views can therefore widen invalidation. The library makes no row-ID completeness claim. Commit handlers must be short and must not panic.
 
+`Session::signal::<T>()` asks for the `Database::on_signal::<T>` handlers to run after this write commits. Use a marker type per kind of follow-up work, such as a sync queue receiving new work, so a library can wake its worker without inspecting tables that it also updates for bookkeeping. Signals coalesce per type, so a transaction calls each handler at most once. They run after the commit handlers and outside the writer lock, independently of whether rows changed. A rollback, a commit failure or a rolled-back savepoint discards its signals. Reads and migrations ignore them.
+
 On open, SQLite identifies shadow tables through `PRAGMA main.table_list`. Accesses to FTS5 shadow tables count as accesses to the virtual table. Declare the FTS table itself. Ordinary tables with similar names stay separate.
 
 For external-content FTS5, keep the index in sync with the content table in the same transaction, for example with triggers. SQLite may cache its internal content lookup across statements. If independent changes to the content table affect the result, join it explicitly or declare dependencies on both tables.
