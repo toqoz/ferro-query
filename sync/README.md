@@ -303,6 +303,11 @@ not accumulate them.
 that came due during a slow pull, and the driver replaces its copy with
 that value.
 
+A sync job that reports neither `pulled` nor a failure skipped its pull
+on purpose, for example with `Step::Pull(batch) if batch.unsupported > 0`
+while a request in a newer format is queued. The driver does not rerun
+it: the pull waits for the next `Refresh`. New work still pushes.
+
 A budget-limited run that made progress continues at once. Spending the
 budget without progress backs off. `Rejected`, `Park` and quarantine are
 final. `Backoff::new` rejects a zero initial delay and limits above a day.

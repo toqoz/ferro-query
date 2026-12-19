@@ -86,6 +86,8 @@ struct World {
     clock: Arc<Mutex<Instant>>,
     cursor: i64,
     jobs: u32,
+    /// Hold every pull back, as for a request in a newer format.
+    hold_pulls: bool,
 }
 
 impl World {
@@ -109,6 +111,7 @@ impl World {
             clock,
             cursor: 0,
             jobs: 0,
+            hold_pulls: false,
         }
     }
 
@@ -153,6 +156,7 @@ impl World {
             5 => self.event(Event::Refresh),
             6 if self.faulty() => self.event(Event::Resumed),
             7 if self.faulty() => self.event(Event::Authorized),
+            8 if self.faulty() => self.hold_pulls = !self.hold_pulls,
             _ => {}
         }
     }
@@ -259,9 +263,13 @@ impl World {
                     }
                 }
                 Some(Step::Pull(_)) => {
-                    match self.pull() {
-                        Ok(()) => pulled = true,
-                        Err(f) => failure = Some(StepFailure::Pull(f)),
+                    // The host may also hold the pull back on purpose,
+                    // which neither pulls nor fails.
+                    if !self.hold_pulls {
+                        match self.pull() {
+                            Ok(()) => pulled = true,
+                            Err(f) => failure = Some(StepFailure::Pull(f)),
+                        }
                     }
                     if self.faulty() && self.rng.chance(30) {
                         // A write during the pull asks this run for
@@ -300,6 +308,7 @@ fn simulate(seed: u64) {
         if !renewed && !world.faulty() {
             // Faults are over. New credentials replace refused ones.
             renewed = true;
+            world.hold_pulls = false;
             world.event(Event::Authorized);
         }
         // Outside events arrive at random times between jobs.

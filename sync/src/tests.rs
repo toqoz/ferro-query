@@ -52,6 +52,20 @@ impl Push<String, String> for Sink {
 // A synchronous driver for these tests. Production has no runtime or
 // transport trait to implement.
 impl Outbox<String, String> {
+    fn drain_from<S: Store<Error = Error>>(
+        &self,
+        store: &S,
+        sink: &Sink,
+        batch: &mut Batch,
+    ) -> SqlResult<()> {
+        let mut pending = self.deliveries(store, sink, batch);
+        while let Some(delivery) = pending.next()? {
+            sink.sent.borrow_mut().push(delivery.request().1.clone());
+            delivery.settle(())?;
+        }
+        Ok(())
+    }
+
     fn drain(&self, db: &Database, sink: &Sink, batch: &mut Batch) -> SqlResult<()> {
         let mut pending = self.deliveries(db, sink, batch);
         while let Some(delivery) = pending.next()? {
@@ -899,4 +913,61 @@ fn a_scan_of_one_queue_keeps_the_retries_of_another() {
     assert_eq!(runner.retries.0.lock().unwrap().len(), 1);
     runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
     assert_eq!(runner.retries.0.lock().unwrap().len(), 1);
+}
+
+/// Counts reads, to check how much a scan asks of the database.
+struct Counting<'a> {
+    db: &'a Database,
+    reads: Cell<usize>,
+}
+
+impl Store for Counting<'_> {
+    type Error = Error;
+    fn read<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> SqlResult<T> {
+        self.reads.set(self.reads.get() + 1);
+        Store::read(self.db, f)
+    }
+    fn write<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> SqlResult<T> {
+        Store::write(self.db, f)
+    }
+}
+
+#[test]
+fn forgetting_removed_retries_does_not_query_each_one() {
+    const ROWS: usize = 512;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = runner();
+    db.write(|tx| {
+        for i in 0..ROWS {
+            MESSAGES.schedule(tx, format!("note-{i}"), "user")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    runner
+        .run(|batch| {
+            let mut pending = MESSAGES.deliveries(&db, &sink, batch);
+            while let Some(delivery) = pending.next()? {
+                sink.retry.set(true);
+                delivery.settle(())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), ROWS);
+    // A pull removes every one of them.
+    db.write(|tx| tx.execute("DELETE FROM sync_outbox", []))
+        .unwrap();
+    let store = Counting {
+        db: &db,
+        reads: Cell::new(0),
+    };
+    runner
+        .run(|b| MESSAGES.drain_from(&store, &sink, b))
+        .unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), 0);
+    // The boundary and one empty page, not one query per removed row.
+    assert!(store.reads.get() <= 2, "{} reads", store.reads.get());
 }
