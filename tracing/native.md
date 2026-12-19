@@ -21,10 +21,9 @@ Regenerate the bindings and models together with Whit Build. It emits
 the task helpers in `WhitModels.swift` and `WhitModels.kt` whenever the
 component exports `WhitTrace`, with or without queries, commands or the
 `query` setting. A component without queries gets no `WhitCompose.kt` and
-no WhitQuery import. The Kotlin helpers use the package from `uniffi.toml`
-and need kotlinx-coroutines. A build without `query` skips the helpers,
-with a warning, when `uniffi.toml` renames or excludes `WhitTrace` or a
-member they call. See the
+no WhitQuery import. The Kotlin helpers need kotlinx-coroutines. See
+[UniFFI settings](../query/README.md#uniffi-settings) for how `uniffi.toml`
+applies to them. See the
 [Catalog component](../examples/catalog/src/lib.rs) and
 [command](../examples/catalog/src/writes.rs).
 

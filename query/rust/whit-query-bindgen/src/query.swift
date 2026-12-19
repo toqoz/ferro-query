@@ -23,15 +23,15 @@ public final class @NAME@Queries {
         defaultDelay = .milliseconds(store.defaultLoadingDelayMs())
         driver = QueryDriver(parallelism: parallelism, runOne: { store.runOne() }, wakeAfterMs: { store.wakeAfterMs() },
                              takeChanged: { store.takeChanged() })
-        store.setWaker(callback: @NAME@DriverWake(driver))
+        store.setWaker(⟨callback: ⟩@NAME@DriverWake(driver))
     }
 
     public func discard() { store.discard(); driver.wake() }
     public func refresh() { store.refresh(); driver.wake() }
     public func wake() { driver.wake() }
-    public func setPaused(_ paused: Bool) { store.setPaused(paused: paused); driver.wake() }
-    public func prefetch(_ key: @KEY@) { if store.prefetch(key: key) { driver.wake() } }
-    public func invalidate(_ key: @KEY@) { store.invalidate(key: key); driver.wake() }
+    public func setPaused(_ paused: Bool) { store.setPaused(⟨paused: ⟩paused); driver.wake() }
+    public func prefetch(_ key: @KEY@) { if store.prefetch(⟨key: ⟩key) { driver.wake() } }
+    public func invalidate(_ key: @KEY@) { store.invalidate(⟨key: ⟩key); driver.wake() }
 
     public func observed(_ key: @KEY@, debounceMs: UInt32? = nil, keepPrevious: Bool? = nil,
                          placeholder: @PLACEHOLDER@ = nil, loadingDelay: Duration? = nil) -> @NAME@Model {
@@ -39,9 +39,9 @@ public final class @NAME@Queries {
         let keepPrevious = keepPrevious ?? defaultKeep
         let loadingDelay = loadingDelay ?? defaultDelay
         return @NAME@Model(key: key, placeholder: placeholder, loadingDelay: loadingDelay) { [store, driver] key in
-            let handle = store.observe(key: key, debounceMs: debounceMs, keepPrevious: keepPrevious)
+            let handle = store.observe(⟨key: ⟩key, ⟨debounceMs: ⟩debounceMs, ⟨keepPrevious: ⟩keepPrevious)
             let subscription: Subscription<@NAME@Model.Frame> = driver.observe(token: handle.token(), read: { old in
-                guard let next = handle.snapshot(applied: old?.revision) else { return nil }
+                guard let next = handle.snapshot(⟨applied: ⟩old?.revision) else { return nil }
                 let data: Optional<@VALUE@>
                 switch next.payload {
                 case .missing: data = nil
@@ -53,7 +53,7 @@ public final class @NAME@Queries {
                                   isPreviousData: next.previous, readerPanicked: next.readerPanicked)
             }, release: { handle.unsubscribe() })
             return QuerySession(subscription: subscription, setKey: { next in
-                handle.setKey(key: next)
+                handle.setKey(⟨key: ⟩next)
                 driver.wake()
             })
         }

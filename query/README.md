@@ -155,3 +155,27 @@ search restoration on both platforms.
 ## Build the JVM artifact
 
 Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p query/kotlin build` from the repository root to create the binary and sources jars under query/kotlin/build/libs. For a local consumer, `gradle -p query/kotlin publishToMavenLocal` installs dev.whit.query:whit-query:0.1.0-SNAPSHOT. The host supplies Compose runtime and foundation. The build compiles against JetBrains Compose Desktop 1.8.2 and does not bundle a UI toolkit. For Android builds that need to compile against a particular Compose BOM, include the `kotlin/src/main/kotlin` and `kotlin/src/main/compose` source directories in the Android module instead.
+
+## UniFFI settings
+
+Whit reads the component's `uniffi.toml` and applies UniFFI 0.33's own
+exclusion and rename passes to the compiled metadata. It then checks every
+type, constructor, method, field and variant that the generated files call.
+A setting that removes or renames one of them stops a query build with the
+item's name. A build without the query setting skips that language's
+tracing helpers with a warning. Your own key, value, input and error types
+are named in the generated files, so they must keep their names too.
+
+| Setting | Effect on the generated files |
+| --- | --- |
+| Kotlin `package_name` | Used for the generated files. |
+| Kotlin `external_packages` | Types from other crates are imported from their package. |
+| Swift `omit_argument_labels` | Calls and conformances omit labels to match. |
+| `rename`, `exclude` | Rejected only when they change an item the files call. |
+| Swift `module_name`, `ffi_module_name`, `ffi_module_filename`, `generate_module_map`, `link_frameworks` | None. Compile the files into the module of the Swift bindings. |
+| Kotlin `cdylib_name`, `android`, `android_cleaner`, `kotlin_target_version`, `java_8_compatible` | None. |
+| `omit_checksums`, `generate_immutable_records`, `mutable_records`, `custom_types`, Swift `omit_localized_error_conformance`, `generate_case_iterable_conformance`, `generate_codable_conformance` | None. Custom types remain type aliases with their own names. |
+
+Any other key under `[bindings.swift]` or `[bindings.kotlin]` is an error,
+so a setting from a newer UniFFI cannot change the API unnoticed. Swift
+types from other crates must be compiled into the same module.

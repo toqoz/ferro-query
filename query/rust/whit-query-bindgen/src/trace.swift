@@ -3,7 +3,7 @@ public enum WhitTracing {
     @TaskLocal public static var current: WhitTrace?
 
     public static func event(_ name: String) {
-        current?.event(name: name)
+        current?.event(⟨name: ⟩name)
     }
 
     public static func withSpan<T>(
@@ -11,7 +11,7 @@ public enum WhitTracing {
         isolation: isolated (any Actor)? = #isolation,
         _ work: () async throws -> T
     ) async rethrows -> T {
-        let span = WhitTrace(operation: name, parent: current)
+        let span = WhitTrace(⟨operation: ⟩name, ⟨parent: ⟩current)
         return try await $current.withValue(span, operation: work, isolation: isolation)
     }
 }
@@ -24,7 +24,7 @@ public final class WhitSystemLog: WhitLogSink, Sendable {
     public init(subsystem: String) {
         logger = Logger(subsystem: subsystem, category: "whit")
     }
-    public func writeLine(line: String) {
+    public func writeLine(⟪_ ⟫line: String) {
         logger.info("\(line, privacy: .private)")
     }
 }
