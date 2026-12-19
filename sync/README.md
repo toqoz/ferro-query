@@ -204,6 +204,49 @@ the job as running until then. `is_syncing` exposes that memory-only
 state to the UI. Pending deliveries and conflicts belong in the database.
 Per-delivery deadlines also live in memory, so a new process retries at once.
 
+## Running the driver on a thread
+
+`Worker` runs a `Driver` on one thread per account, so the application
+supplies only the job: its transport, error classification and conflict
+rules. The thread waits on a condition variable for the next event or
+deadline. No async runtime is required. Applications with their own
+runtime can drive `Driver` directly as above.
+
+```rust
+use std::sync::Arc;
+use whit_sync::{Backoff, Event, Failure, Report, Runner, Work, Worker};
+
+# fn main() -> std::io::Result<()> {
+let worker = Worker::spawn(Arc::new(Runner::default()), Backoff::default(), |work, runner, now| {
+    let mut run = runner.start(now);
+    // Drain the outboxes with run.next_push(), or for Work::Sync push, pull
+    // and drain with run.next_step(), as in the first example.
+    # let _ = (work, &mut run);
+    Report::from_batch(&run.batch)
+})?;
+// From Database::on_signal, platform notifications and lifecycle hooks:
+let handle = worker.handle();
+handle.send(Event::Scheduled);
+worker.pause();  // background restrictions
+worker.resume(); // foreground or reconnect: also makes failed deliveries due
+worker.send(Event::Authorized); // after replacing credentials
+worker.stop();   // sign-out: before closing the database
+# Ok(())
+# }
+```
+
+`spawn` requests a first push to recover work left by an earlier process.
+`Handle::send` takes the driver's lock only to record the event and never
+waits for a job, so it is safe in a commit signal handler. No lock is held
+while the job runs. `pause` starts no new job until `resume`, while events
+are still recorded. A panicking job counts as `Failure::Transient`.
+
+`stop`, including by drop, waits for the running job to return and starts
+no other. Whit does not interrupt the transport, so cancel it from the
+application when stopping must be quick. A delivery that was not settled
+stays frozen and is replayed by the next worker. Stop the worker before
+closing its database, for example on sign-out.
+
 ## Trace a sync run
 
 Enable the `tracing` feature on `whit-sync`. Install [Whit Tracing](../tracing)

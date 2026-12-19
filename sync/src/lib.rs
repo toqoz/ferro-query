@@ -8,8 +8,10 @@ pub const SCHEMA: &str = include_str!("../schema.sql");
 mod diagnostics;
 mod driver;
 mod pull;
+mod worker;
 pub use driver::{Backoff, Driver, Event, Failure, Job, Next, Report};
 pub use pull::Pull;
+pub use worker::{Handle, Work, Worker};
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
