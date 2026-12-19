@@ -228,25 +228,109 @@ struct Running {
     connection: u64,
 }
 
-/// A retry deadline with the number of consecutive failures behind it.
-#[derive(Clone, Copy, Debug, Default)]
-struct Retry {
-    due: Option<Instant>,
-    failures: u32,
+/// Consecutive failures of one delivery or job kind. The count lasts
+/// until that thing succeeds or is reset, and sets how long the next
+/// backoff is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Failures(u32);
+
+impl Failures {
+    /// Count one more failure and return when the next attempt may start.
+    pub(crate) fn record(&mut self, backoff: &Backoff, now: Instant) -> NotBefore {
+        self.0 = self.0.saturating_add(1);
+        NotBefore(backoff.after(now, self.0))
+    }
 }
 
-impl Retry {
+/// The earliest time an attempt may start. It gates attempts until the
+/// backoff ends, and reading it does not use it up. It never wakes anyone:
+/// that is what an [`Alarm`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotBefore(Instant);
+
+impl NotBefore {
+    pub(crate) fn now(now: Instant) -> Self {
+        Self(now)
+    }
+
+    pub(crate) fn allows(self, now: Instant) -> bool {
+        self.0 <= now
+    }
+
+    pub(crate) fn alarm(self) -> Alarm {
+        Alarm(Some(self.0))
+    }
+
+    fn until(self, now: Instant) -> Option<Instant> {
+        (!self.allows(now)).then_some(self.0)
+    }
+}
+
+/// When to start a job for a retry. It fires once: the job that acts on
+/// it takes it, so a deadline in the past cannot start jobs repeatedly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Alarm(Option<Instant>);
+
+impl Alarm {
+    pub(crate) fn at(self) -> Option<Instant> {
+        self.0
+    }
+
+    pub(crate) fn is_set(self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn is_due(self, now: Instant) -> bool {
+        self.0.is_some_and(|at| at <= now)
+    }
+
+    /// Take the alarm if it went off by `now`.
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.is_due(now);
+        if due {
+            self.0 = None;
+        }
+        due
+    }
+
+    pub(crate) fn take(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// A job kind that failed as a whole: its failure count and the alarm
+/// that starts its retry.
+#[derive(Clone, Copy, Debug, Default)]
+struct JobRetry {
+    failures: Failures,
+    alarm: Alarm,
+}
+
+impl JobRetry {
     fn fail(&mut self, backoff: &Backoff, now: Instant) {
-        self.failures = self.failures.saturating_add(1);
-        self.due = Some(backoff.after(now, self.failures));
+        self.alarm = self.failures.record(backoff, now).alarm();
     }
 
     fn reset(&mut self) {
         *self = Self::default();
     }
+}
 
-    fn ready(&self, now: Instant) -> bool {
-        self.due.is_some_and(|due| due <= now)
+/// Every request is failing. New work waits too, until `until` passes or
+/// the connection is resumed.
+#[derive(Clone, Copy, Debug, Default)]
+struct Outage {
+    failures: Failures,
+    until: Option<NotBefore>,
+}
+
+impl Outage {
+    fn fail(&mut self, backoff: &Backoff, now: Instant) {
+        self.until = Some(self.failures.record(backoff, now));
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -266,13 +350,13 @@ pub struct Driver {
     push: bool,
     /// A requested sync that has not started yet.
     sync: bool,
-    /// When the earliest failed delivery becomes due.
-    deliveries: Option<Instant>,
+    /// The runner's earliest alarm for a failed delivery.
+    deliveries: Alarm,
     /// A push that failed as a whole, or spent its budget without progress.
-    push_retry: Retry,
+    push_retry: JobRetry,
     /// A sync that failed as a whole, usually its pull.
-    sync_retry: Retry,
-    outage: Retry,
+    sync_retry: JobRetry,
+    outage: Outage,
     running: Option<Running>,
     next_job: u64,
     credentials: u64,
@@ -307,7 +391,7 @@ impl Driver {
                 self.push = true;
                 self.push_retry.reset();
                 self.outage.reset();
-                if self.sync_retry.due.is_some() {
+                if self.sync_retry.alarm.is_set() {
                     self.sync = true;
                     self.sync_retry.reset();
                 }
@@ -327,9 +411,9 @@ impl Driver {
             return;
         };
         self.running = None;
-        // The runner owns delivery deadlines. Its report replaces any
-        // earlier one, including a deadline this job already consumed.
-        self.deliveries = report.next_retry;
+        // The runner owns delivery alarms and reports the earliest one it
+        // still holds. Alarms this job took are not in it.
+        self.deliveries = Alarm(report.next_retry);
         let failure = report.failure.map(StepFailure::failure);
         if failure != Some(Failure::Outage) {
             self.outage.reset();
@@ -395,35 +479,35 @@ impl Driver {
         }
         let pending = self.push
             || self.sync
-            || self.deliveries.is_some()
-            || self.push_retry.due.is_some()
-            || self.sync_retry.due.is_some();
+            || self.deliveries.is_set()
+            || self.push_retry.alarm.is_set()
+            || self.sync_retry.alarm.is_set();
         if !pending {
             return Next::Idle;
         }
-        if let Some(until) = self.outage.due.filter(|due| now < *due) {
+        if let Some(until) = self.outage.until.and_then(|u| u.until(now)) {
             return Next::WaitUntil(until);
         }
-        let deliveries_due = self.deliveries.is_some_and(|due| due <= now);
-        let kind = if self.sync || self.sync_retry.ready(now) {
+        let kind = if self.sync || self.sync_retry.alarm.is_due(now) {
             Kind::Sync
-        } else if self.push || self.push_retry.ready(now) || deliveries_due {
+        } else if self.push || self.push_retry.alarm.is_due(now) || self.deliveries.is_due(now) {
             Kind::Push
         } else {
             let due = earliest(
-                earliest(self.sync_retry.due, self.push_retry.due),
-                self.deliveries,
+                earliest(self.sync_retry.alarm.at(), self.push_retry.alarm.at()),
+                self.deliveries.at(),
             );
             return due.map_or(Next::Idle, Next::WaitUntil);
         };
-        // A sync pushes first, so it also takes any pending push. Deadlines
-        // of failed jobs stay until a job of that kind succeeds.
+        // A sync pushes first, so it also takes any pending push and every
+        // push alarm that went off. Each alarm starts one job: the job's
+        // report decides whether another follows.
         self.push = false;
+        self.push_retry.alarm.take_due(now);
+        self.deliveries.take_due(now);
         if kind == Kind::Sync {
             self.sync = false;
-        }
-        if deliveries_due {
-            self.deliveries = None;
+            self.sync_retry.alarm.take_due(now);
         }
         self.next_job += 1;
         let job = Job(self.next_job);

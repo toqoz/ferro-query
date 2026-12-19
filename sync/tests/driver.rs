@@ -626,7 +626,7 @@ fn a_late_refusal_does_not_delay_the_delivery_with_new_credentials() {
 }
 
 #[test]
-fn a_consumed_deadline_does_not_skip_the_backoff() {
+fn a_stop_after_the_deadline_follows_the_job_backoff() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new(&dir);
     let mut driver = Driver::default();
@@ -678,23 +678,16 @@ fn a_consumed_deadline_does_not_skip_the_backoff() {
         _ => (None, Duration::ZERO),
     });
     assert_eq!(end, t + 3 * SECOND / 2);
-    // The stop counted as the second failure of "a": 2 s from 1.5 s. The
-    // failed job itself waits 1 s.
+    // The run reached "a" at 1.5 s, which used up its alarm. The host
+    // classified the stop as transient, so the failed job waits 1 s
+    // instead of rerunning for the deadline that already passed.
     assert_eq!(driver.poll(end), Next::WaitUntil(end + SECOND));
-    *clock.lock().unwrap() = end + SECOND;
-    let Next::Push(retry) = driver.poll(end + SECOND) else {
-        panic!("the failed job is not retried");
-    };
-    let mut run = host.runner.start();
-    let batch = run.next_push().unwrap();
-    let mut pending = NOTES.deliveries(&host.db, &Stopper, batch);
-    assert!(pending.next().unwrap().is_none(), "\"a\" is not due yet");
-    drop(pending);
-    let report = Report::from_batch(&run.batch);
-    assert_eq!(report.next_retry, Some(end + 2 * SECOND));
-    drop(run);
-    driver.on_event(Event::Completed(retry, report), end + SECOND);
-    assert_eq!(driver.poll(end + SECOND), Next::WaitUntil(end + 2 * SECOND));
+    // A stop leaves the backoff to that classification: the retry of the
+    // job sends "a" again.
+    let end = job(&mut driver, Duration::from_millis(2500), &|_| {
+        (Some(true), Duration::ZERO)
+    });
+    assert_eq!(driver.poll(end), Next::Idle);
 }
 
 /// xorshift64*, so every seed replays exactly.
