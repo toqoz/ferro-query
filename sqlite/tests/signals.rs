@@ -18,7 +18,8 @@ fn open(path: &std::path::Path, log: Arc<Mutex<Vec<&'static str>>>) -> Database 
             readers: 1,
             ..Config::default()
         },
-        &["CREATE TABLE items(id INTEGER PRIMARY KEY)"],
+        &["CREATE TABLE items(id INTEGER PRIMARY KEY);
+           CREATE TABLE child(item INTEGER REFERENCES items DEFERRABLE INITIALLY DEFERRED);"],
     )
     .unwrap()
     .on_commit(move |_| commits.lock().unwrap().push("commit"))
@@ -62,14 +63,18 @@ fn rollbacks_discard_signals() -> Result<()> {
         Err::<(), _>(Error::Invalid("cancel"))
     });
     assert!(failed.is_err());
-    // A commit failure after the closure also discards the request.
+    // The deferred constraint passes every statement and fails COMMIT itself.
+    let mut closure_finished = false;
     assert!(
         db.write(|tx| {
+            tx.execute("INSERT INTO child VALUES(404)", [])?;
             tx.signal::<Scheduled>();
-            tx.execute("INSERT INTO items VALUES('not an integer')", [])
+            closure_finished = true;
+            Ok(())
         })
         .is_err()
     );
+    assert!(closure_finished);
     db.read(|tx| {
         tx.signal::<Scheduled>();
         Ok(())
