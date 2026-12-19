@@ -9,7 +9,8 @@ pub(crate) fn start(acquired: bool) -> Option<Span> {
         return None;
     }
     Some(tracing::info_span!(target: "whit_sync", "sync.run",
-        end = Empty, sent = Empty, failed = Empty, parked = Empty, unsupported = Empty))
+        end = Empty, sent = Empty, retried = Empty, rejected = Empty, parked = Empty,
+        quarantined = Empty, unsupported = Empty))
 }
 
 impl Run<'_> {
@@ -36,8 +37,10 @@ impl Run<'_> {
         if let Some(span) = self.root.take() {
             span.record("end", end)
                 .record("sent", self.batch.sent)
-                .record("failed", self.batch.failed)
+                .record("retried", self.batch.retried)
+                .record("rejected", self.batch.rejected)
                 .record("parked", self.batch.parked)
+                .record("quarantined", self.batch.quarantined)
                 .record("unsupported", self.batch.unsupported);
         }
     }

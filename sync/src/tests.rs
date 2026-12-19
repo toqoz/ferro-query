@@ -52,6 +52,20 @@ impl Push<String, String> for Sink {
 // A synchronous driver for these tests. Production has no runtime or
 // transport trait to implement.
 impl Outbox<String, String> {
+    fn drain_from<S: Store<Error = Error>>(
+        &self,
+        store: &S,
+        sink: &Sink,
+        batch: &mut Batch,
+    ) -> SqlResult<()> {
+        let mut pending = self.deliveries(store, sink, batch);
+        while let Some(delivery) = pending.next()? {
+            sink.sent.borrow_mut().push(delivery.request().1.clone());
+            delivery.settle(())?;
+        }
+        Ok(())
+    }
+
     fn drain(&self, db: &Database, sink: &Sink, batch: &mut Batch) -> SqlResult<()> {
         let mut pending = self.deliveries(db, sink, batch);
         while let Some(delivery) = pending.next()? {
@@ -103,7 +117,7 @@ fn independent_commands_and_coalesced_state_survive_restart() {
     drop(db);
     let db = open(&dir);
     let sink = Sink::default();
-    let batch = Runner::default()
+    let batch = runner()
         .run(|batch| {
             MESSAGES.drain(&db, &sink, batch)?;
             STATUS.drain(&db, &sink, batch)
@@ -121,7 +135,7 @@ fn failed_apply_rolls_back_both_receipt_and_ack() {
     db.write(|tx| MESSAGES.enqueue(tx, "a".into(), "user", &"once".into()))
         .unwrap();
     sink.fail_apply.set(true);
-    let runner = Runner::default();
+    let runner = runner();
     let run = || runner.run(|batch| MESSAGES.drain(&db, &sink, batch));
     assert!(run().is_err());
     assert_eq!(
@@ -143,7 +157,7 @@ fn a_wake_does_not_spin_on_the_failed_key() {
         STATUS.schedule(tx, "b".into(), "user")
     })
     .unwrap();
-    let runner = Runner::default();
+    let runner = runner();
     let sink = Sink::default();
     sink.retry.set(true);
     let mut wake = true;
@@ -155,7 +169,7 @@ fn a_wake_does_not_spin_on_the_failed_key() {
             STATUS.drain(&db, &sink, batch)
         })
         .unwrap();
-    assert_eq!((batch.sent, batch.failed), (1, 1));
+    assert_eq!((batch.sent, batch.retried), (1, 1));
     assert_eq!(*sink.sent.borrow(), ["snapshot of a", "snapshot of b"]);
     assert_eq!(
         runner
@@ -174,7 +188,7 @@ fn schedule_inside_apply_survives_acknowledgement() {
     sink.reschedule.set(true);
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
-    let batch = Runner::default()
+    let batch = runner()
         .run(|batch| STATUS.drain(&db, &sink, batch))
         .unwrap();
     assert_eq!(batch.sent, 2);
@@ -203,7 +217,7 @@ fn ambiguous_result_blocks_the_frozen_revision_even_if_a_newer_one_is_queued() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
     sink.retry.set(true);
@@ -218,7 +232,7 @@ fn ambiguous_result_blocks_the_frozen_revision_even_if_a_newer_one_is_queued() {
             Ok::<_, Error>(())
         })
         .unwrap();
-    assert_eq!((batch.sent, batch.failed), (0, 1));
+    assert_eq!((batch.sent, batch.retried), (0, 1));
     assert_eq!(sink.sent.borrow().len(), 1);
     let next = runner.run(|batch| STATUS.drain(&db, &sink, batch)).unwrap();
     assert_eq!(next.sent, 2);
@@ -233,18 +247,18 @@ fn rejection_consumes_only_the_attempted_revision() {
         .unwrap();
     sink.reject.set(true);
     sink.reschedule.set(true);
-    let batch = Runner::default()
+    let batch = runner()
         .run(|batch| STATUS.drain(&db, &sink, batch))
         .unwrap();
-    assert_eq!((batch.failed, batch.sent), (1, 1));
+    assert_eq!((batch.rejected, batch.sent), (1, 1));
     assert!(db.read(|tx| STATUS.keys(tx)).unwrap().is_empty());
     db.write(|tx| STATUS.schedule(tx, "b".into(), "user"))
         .unwrap();
     sink.reject.set(true);
-    let batch = Runner::default()
+    let batch = runner()
         .run(|batch| STATUS.drain(&db, &sink, batch))
         .unwrap();
-    assert_eq!((batch.failed, batch.sent), (1, 0));
+    assert_eq!((batch.rejected, batch.sent), (1, 0));
     assert!(db.read(|tx| STATUS.keys(tx)).unwrap().is_empty());
 }
 
@@ -257,7 +271,7 @@ fn a_suspended_transport_holds_no_transaction_and_cancellation_replays() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
     let mut task = Box::pin(async {
@@ -298,7 +312,7 @@ fn an_abandoned_delivery_does_not_spin_or_block_other_keys() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     db.write(|tx| {
         STATUS.schedule(tx, "a".into(), "user")?;
         STATUS.schedule(tx, "b".into(), "user")
@@ -338,7 +352,7 @@ fn async_reply_settles_the_frozen_request_before_a_new_revision() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
     let ready = Cell::new(false);
@@ -418,11 +432,11 @@ fn a_failed_first_key_does_not_starve_later_chunks() {
         Ok(())
     })
     .unwrap();
-    let runner = Runner::default();
+    let runner = runner();
     let sink = Sink::default();
     sink.retry.set(true);
     let batch = runner.run(|batch| STATUS.drain(&db, &sink, batch)).unwrap();
-    assert_eq!((batch.failed, batch.sent), (1, 169));
+    assert_eq!((batch.retried, batch.sent), (1, 169));
     assert_eq!(db.read(|tx| STATUS.keys(tx)).unwrap(), ["0"]);
 }
 
@@ -438,10 +452,10 @@ fn unknown_command_stays_frozen_until_a_compatible_reader_resumes_it() {
     })
     .unwrap();
     let sink = Sink::default();
-    let batch = Runner::default()
+    let batch = runner()
         .run(|batch| MESSAGES.drain(&db, &sink, batch))
         .unwrap();
-    assert_eq!((batch.unsupported, batch.sent, batch.failed), (1, 1, 0));
+    assert_eq!((batch.unsupported, batch.sent, batch.retried), (1, 1, 0));
     assert_eq!(*sink.sent.borrow(), ["known"]);
     assert!(
         db.write(|tx| MESSAGES.enqueue(tx, "a".into(), "user", &"replacement".into()))
@@ -453,9 +467,7 @@ fn unknown_command_stays_frozen_until_a_compatible_reader_resumes_it() {
     );
     drop(db);
     let db = open(&dir);
-    let batch = Runner::default()
-        .run(|batch| NEW.drain(&db, &sink, batch))
-        .unwrap();
+    let batch = runner().run(|batch| NEW.drain(&db, &sink, batch)).unwrap();
     assert_eq!((batch.unsupported, batch.sent), (0, 1));
     assert_eq!(*sink.sent.borrow(), ["known", "future"]);
 }
@@ -469,7 +481,7 @@ fn asynchronous_pull_drains_concurrent_wakes_once_even_after_failure() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     let attempts = Cell::new(0);
     let reads = Cell::new(0);
     let ready = Cell::new(false);
@@ -482,7 +494,7 @@ fn asynchronous_pull_drains_concurrent_wakes_once_even_after_failure() {
                     attempts.set(attempts.get() + 1);
                     STATUS.drain(&db, &sink, batch).unwrap();
                 }
-                Step::Pull => {
+                Step::Pull(_) => {
                     reads.set(reads.get() + 1);
                     result = poll_fn(|_| {
                         if ready.get() {
@@ -518,7 +530,7 @@ fn a_wake_during_pull_can_use_only_the_remaining_scans() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(&dir);
         let sink = Sink::default();
-        let runner = Runner::default();
+        let runner = runner();
         let mut run = runner.start();
         run.limit_scans(limit);
 
@@ -527,7 +539,7 @@ fn a_wake_during_pull_can_use_only_the_remaining_scans() {
             panic!("missing initial push");
         };
         STATUS.drain(&db, &sink, batch).unwrap();
-        assert!(matches!(run.next_step(), Some(Step::Pull)));
+        assert!(matches!(run.next_step(), Some(Step::Pull(_))));
         db.write(|tx| STATUS.schedule(tx, "edit".into(), "user"))
             .unwrap();
         runner.notify();
@@ -553,7 +565,7 @@ fn scan_limit_bounds_an_ever_growing_queue_and_preserves_the_tail() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     let enqueue = |n: usize| {
         db.write(|tx| MESSAGES.enqueue(tx, n.to_string(), "user", &n.to_string()))
             .unwrap()
@@ -640,7 +652,7 @@ fn corrupt_known_payload_is_isolated_without_losing_checkpoint_or_blocking_next_
     let mut batch = Batch::default();
     let sink = Sink::default();
     MESSAGES.drain(&db, &sink, &mut batch).unwrap();
-    assert_eq!((batch.sent, batch.failed), (1, 1));
+    assert_eq!((batch.sent, batch.quarantined), (1, 1));
     assert_eq!(*sink.sent.borrow(), ["b"]);
     let data = db
         .read(|tx| {
@@ -659,7 +671,7 @@ fn a_continuously_growing_first_queue_cannot_starve_the_second() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     let enqueue = |n: usize| {
         db.write(|tx| MESSAGES.enqueue(tx, n.to_string(), "user", &n.to_string()))
             .unwrap()
@@ -693,7 +705,7 @@ fn an_exact_empty_scan_is_drained_unless_a_wake_is_pending() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     let sink = Sink::default();
-    let runner = Runner::default();
+    let runner = runner();
     for wake in [false, true] {
         let mut run = runner.start();
         run.limit_scans(1);
@@ -712,7 +724,7 @@ fn an_exact_empty_scan_is_drained_unless_a_wake_is_pending() {
 fn reopening_a_scan_cannot_reset_the_budget() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
-    let runner = Runner::default();
+    let runner = runner();
     for limit in [0, 1] {
         let mut run = runner.start();
         run.limit_scans(limit);
@@ -725,4 +737,237 @@ fn reopening_a_scan_cannot_reset_the_budget() {
             .unwrap();
         assert!(batch.exhausted());
     }
+}
+
+/// Every reading of this clock is an hour after the previous one, so a
+/// retry is always due by the next run.
+fn tick() -> std::time::Instant {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HOURS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let hours = HOURS.fetch_add(1, Ordering::Relaxed);
+    *START.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(3600 * hours)
+}
+
+fn runner() -> Runner {
+    Runner::with_clock(Default::default(), std::sync::Arc::new(tick))
+}
+
+fn counted(dir: &tempfile::TempDir) -> (Database, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = count.clone();
+    let db = open(dir).on_signal::<OutboxScheduled>(move || {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    (db, count)
+}
+
+fn signals(count: &std::sync::atomic::AtomicUsize) -> usize {
+    count.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn schedule_with_commits_the_write_and_its_sync_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, count) = counted(&dir);
+    let id = STATUS
+        .schedule_with(&db, "user", |tx| {
+            tx.execute("INSERT INTO receipts(id) VALUES('a')", [])?;
+            Ok(("a".len(), "a".to_string()))
+        })
+        .unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(signals(&count), 1);
+    // A failing write schedules nothing, and a failing schedule undoes the write.
+    assert!(
+        STATUS
+            .schedule_with(&db, "user", |tx| {
+                tx.execute("INSERT INTO receipts(id) VALUES('b')", [])?;
+                Err::<((), String), _>(Error::Invalid("cancel"))
+            })
+            .is_err()
+    );
+    assert!(
+        STATUS
+            .schedule_with(&db, "other", |tx| {
+                tx.execute("INSERT INTO receipts(id) VALUES('c')", [])?;
+                Ok(((), "a".to_string()))
+            })
+            .is_err()
+    );
+    assert_eq!(signals(&count), 0);
+    db.read(|tx| {
+        assert_eq!(STATUS.keys(tx)?, ["a"]);
+        let ids: Vec<String> = tx.query("SELECT id FROM receipts", [], |r| r.get(0))?;
+        assert_eq!(ids, ["a"]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn enqueue_with_requires_a_request_and_rejects_duplicate_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, count) = counted(&dir);
+    MESSAGES
+        .enqueue_with(&db, "user", "op-1".into(), |tx| {
+            tx.execute("INSERT INTO receipts(id) VALUES('invite')", [])?;
+            Ok(((), "send invite".to_string()))
+        })
+        .unwrap();
+    assert!(
+        MESSAGES
+            .enqueue_with(&db, "user", "op-1".into(), |tx| {
+                tx.execute("INSERT INTO receipts(id) VALUES('duplicate')", [])?;
+                Ok(((), "send again".to_string()))
+            })
+            .is_err()
+    );
+    assert_eq!(signals(&count), 1);
+    let sink = Sink::default();
+    let batch = runner()
+        .run(|batch| MESSAGES.drain(&db, &sink, batch))
+        .unwrap();
+    assert_eq!(batch.sent, 1);
+    assert_eq!(*sink.sent.borrow(), ["send invite"]);
+    let ids: Vec<String> = db
+        .read(|tx| tx.query("SELECT id FROM receipts ORDER BY rowid", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(ids, ["invite", "op-1"]);
+}
+
+#[test]
+fn only_new_work_signals_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, count) = counted(&dir);
+    db.write(|tx| {
+        for i in 0..100 {
+            STATUS.schedule(tx, i.to_string(), "user")?;
+        }
+        MESSAGES.enqueue(tx, "m".into(), "user", &"hello".into())
+    })
+    .unwrap();
+    assert_eq!(signals(&count), 1);
+    db.write(|tx| STATUS.cancel_pending(tx, "0".into()))
+        .unwrap();
+    assert_eq!(signals(&count), 0);
+
+    // Preparing, checkpointing and acknowledging also write sync_outbox.
+    let sink = Sink::default();
+    let mut batch = Batch::default();
+    let mut pending = MESSAGES.deliveries(&db, &sink, &mut batch);
+    let delivery = pending.next().unwrap().unwrap();
+    delivery.checkpoint(1, &"halfway", |_| Ok(())).unwrap();
+    delivery.settle(()).unwrap();
+    drop(pending);
+    let batch = runner()
+        .run(|batch| STATUS.drain(&db, &sink, batch))
+        .unwrap();
+    assert_eq!(batch.sent, 99);
+    assert_eq!(signals(&count), 0);
+
+    // New work registered while applying a reply does signal.
+    db.write(|tx| MESSAGES.enqueue(tx, "n".into(), "user", &"again".into()))
+        .unwrap();
+    signals(&count);
+    sink.reschedule.set(true);
+    runner()
+        .run(|batch| MESSAGES.drain(&db, &sink, batch))
+        .unwrap();
+    assert_eq!(signals(&count), 1);
+}
+
+#[test]
+fn a_delivery_removed_by_a_pull_leaves_no_retry_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = runner();
+    let retries = || runner.retries.0.lock().unwrap().len();
+    for round in 0..100 {
+        let key = format!("note-{round}");
+        db.write(|tx| MESSAGES.schedule(tx, key.clone(), "user"))
+            .unwrap();
+        sink.retry.set(true);
+        runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
+        assert_eq!(retries(), 1, "round {round}");
+        // The server removed it, and a pull imports that.
+        db.write(|tx| tx.execute("DELETE FROM sync_outbox WHERE target=?1", params![key]))
+            .unwrap();
+        // The next full scan of the queue no longer sees it.
+        runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
+        assert_eq!(retries(), 0, "round {round}");
+    }
+}
+
+#[test]
+fn a_scan_of_one_queue_keeps_the_retries_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = runner();
+    db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
+        .unwrap();
+    sink.retry.set(true);
+    runner.run(|b| STATUS.drain(&db, &sink, b)).unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), 1);
+    runner.run(|b| MESSAGES.drain(&db, &sink, b)).unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), 1);
+}
+
+/// Counts reads, to check how much a scan asks of the database.
+struct Counting<'a> {
+    db: &'a Database,
+    reads: Cell<usize>,
+}
+
+impl Store for Counting<'_> {
+    type Error = Error;
+    fn read<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> SqlResult<T> {
+        self.reads.set(self.reads.get() + 1);
+        Store::read(self.db, f)
+    }
+    fn write<T>(&self, f: impl FnOnce(&Session<'_>) -> SqlResult<T>) -> SqlResult<T> {
+        Store::write(self.db, f)
+    }
+}
+
+#[test]
+fn forgetting_removed_retries_does_not_query_each_one() {
+    const ROWS: usize = 512;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = runner();
+    db.write(|tx| {
+        for i in 0..ROWS {
+            MESSAGES.schedule(tx, format!("note-{i}"), "user")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    runner
+        .run(|batch| {
+            let mut pending = MESSAGES.deliveries(&db, &sink, batch);
+            while let Some(delivery) = pending.next()? {
+                sink.retry.set(true);
+                delivery.settle(())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), ROWS);
+    // A pull removes every one of them.
+    db.write(|tx| tx.execute("DELETE FROM sync_outbox", []))
+        .unwrap();
+    let store = Counting {
+        db: &db,
+        reads: Cell::new(0),
+    };
+    runner
+        .run(|b| MESSAGES.drain_from(&store, &sink, b))
+        .unwrap();
+    assert_eq!(runner.retries.0.lock().unwrap().len(), 0);
+    // The boundary and one empty page, not one query per removed row.
+    assert!(store.reads.get() <= 2, "{} reads", store.reads.get());
 }
