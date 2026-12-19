@@ -95,30 +95,64 @@ pub enum Failure {
     Unauthorized,
 }
 
-/// The outcome of one job, built from its [`Batch`]. The host maps its own
-/// errors, including `Decision::Stop` values, to a [`Failure`].
+/// Which phase of a job ended it early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepFailure {
+    Push(Failure),
+    Pull(Failure),
+}
+
+impl StepFailure {
+    pub fn failure(self) -> Failure {
+        match self {
+            Self::Push(f) | Self::Pull(f) => f,
+        }
+    }
+}
+
+/// What the push phases of a job did. Independent of how a pull ended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Report {
+pub struct PushReport {
     /// A delivery reached a final decision: sent, rejected, parked or quarantined.
     pub progressed: bool,
-    /// The scan budget deferred work ([`Batch::exhausted`]).
+    /// The scan budget left work behind ([`Batch::exhausted`]).
     pub exhausted: bool,
-    /// When the earliest failed delivery becomes due ([`Batch::next_retry`]).
+}
+
+/// The outcome of one job. The host maps its own errors, including
+/// `Decision::Stop` values, to a [`Failure`] of the phase that ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub push: PushReport,
+    /// A sync job committed its pull.
+    pub pulled: bool,
+    /// The runner's earliest retry deadline for a failed delivery at the
+    /// end of the job ([`Batch::next_retry`]). The driver follows it as is.
     pub next_retry: Option<Instant>,
-    pub failure: Option<Failure>,
+    pub failure: Option<StepFailure>,
 }
 
 impl Report {
     pub fn from_batch(batch: &Batch) -> Self {
         Self {
-            progressed: batch.sent + batch.rejected + batch.parked + batch.quarantined > 0,
-            exhausted: batch.exhausted(),
+            push: PushReport {
+                progressed: batch.sent + batch.rejected + batch.parked + batch.quarantined > 0,
+                exhausted: batch.exhausted(),
+            },
+            pulled: false,
             next_retry: batch.next_retry(),
             failure: None,
         }
     }
 
-    pub fn failed(self, failure: Failure) -> Self {
+    pub fn pulled(self) -> Self {
+        Self {
+            pulled: true,
+            ..self
+        }
+    }
+
+    pub fn failed(self, failure: StepFailure) -> Self {
         Self {
             failure: Some(failure),
             ..self
@@ -191,6 +225,7 @@ struct Running {
     job: Job,
     kind: Kind,
     credentials: u64,
+    connection: u64,
 }
 
 /// A retry deadline with the number of consecutive failures behind it.
@@ -241,6 +276,7 @@ pub struct Driver {
     running: Option<Running>,
     next_job: u64,
     credentials: u64,
+    connection: u64,
     unauthorized: bool,
 }
 
@@ -267,6 +303,7 @@ impl Driver {
         match event {
             Event::Scheduled | Event::Wake => self.push = true,
             Event::Resumed => {
+                self.connection += 1;
                 self.push = true;
                 self.push_retry.reset();
                 self.outage.reset();
@@ -290,46 +327,61 @@ impl Driver {
             return;
         };
         self.running = None;
-        let Some(failure) = report.failure else {
-            // A finished push saw every failed delivery that it did not send.
-            self.deliveries = report.next_retry;
+        // The runner owns delivery deadlines. Its report replaces any
+        // earlier one, including a deadline this job already consumed.
+        self.deliveries = report.next_retry;
+        let failure = report.failure.map(StepFailure::failure);
+        if failure != Some(Failure::Outage) {
             self.outage.reset();
-            if running.kind == Kind::Sync {
-                self.sync_retry.reset();
+        }
+        let again = failure.is_some_and(|f| self.failed(f, running, now));
+        // The push outcome does not depend on how a later pull ended.
+        match report.failure {
+            Some(StepFailure::Push(f)) => {
+                if f == Failure::Transient {
+                    self.push_retry.fail(&self.backoff, now);
+                }
+                self.push |= again;
             }
-            if report.exhausted && !report.progressed {
+            _ if report.push.exhausted && !report.push.progressed => {
                 // Spending the budget without progress must not spin.
                 self.push_retry.fail(&self.backoff, now);
-            } else {
-                self.push_retry.reset();
-                self.push |= report.exhausted;
             }
-            return;
-        };
-        // Deadlines that were not due at the start are still pending.
-        self.deliveries = earliest(self.deliveries, report.next_retry);
-        let again = match failure {
-            Failure::Interrupted | Failure::Outage => true,
-            Failure::Transient => {
-                match running.kind {
-                    Kind::Push => self.push_retry.fail(&self.backoff, now),
-                    Kind::Sync => self.sync_retry.fail(&self.backoff, now),
+            _ => {
+                self.push_retry.reset();
+                self.push |= report.push.exhausted;
+            }
+        }
+        if running.kind == Kind::Sync {
+            if report.pulled {
+                self.sync_retry.reset();
+            } else if failure == Some(Failure::Transient) {
+                self.sync_retry.fail(&self.backoff, now);
+            } else {
+                // Interrupted, held back, or ended without a pull step.
+                self.sync = true;
+            }
+        }
+    }
+
+    /// Record a failure that affects every job. True if the failed job
+    /// should run again as soon as nothing else holds it back.
+    fn failed(&mut self, failure: Failure, running: Running, now: Instant) -> bool {
+        match failure {
+            Failure::Interrupted => true,
+            Failure::Transient => false,
+            Failure::Outage => {
+                // A request sent before reconnecting says nothing about
+                // the new connection: retry once at once.
+                if running.connection == self.connection {
+                    self.outage.fail(&self.backoff, now);
                 }
-                false
+                true
             }
             Failure::Unauthorized => {
                 // Credentials replaced during the job are not known to be bad.
                 self.unauthorized |= running.credentials == self.credentials;
                 true
-            }
-        };
-        if failure == Failure::Outage {
-            self.outage.fail(&self.backoff, now);
-        }
-        if again {
-            match running.kind {
-                Kind::Push => self.push = true,
-                Kind::Sync => self.sync = true,
             }
         }
     }
@@ -379,6 +431,7 @@ impl Driver {
             job,
             kind,
             credentials: self.credentials,
+            connection: self.connection,
         });
         match kind {
             Kind::Push => Next::Push(job),
