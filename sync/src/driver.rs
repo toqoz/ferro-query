@@ -3,8 +3,13 @@
 //! next job. It never spawns, sleeps, reads a clock or performs I/O. The
 //! host's executor runs each job with [`Runner`](crate::Runner) and reports
 //! the result back with [`Event::Completed`].
+//!
+//! New work and earlier failures are tracked separately. New work starts a
+//! push at once. A failed delivery, a failed pull and a failed job each keep
+//! their own retry deadline, which new work does not move.
 use crate::Batch;
 use std::time::{Duration, Instant};
+use whit_sqlite::Error;
 
 /// Something that can change what the driver should do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,25 +21,33 @@ pub enum Event {
     /// their own cross-process notification. Whit does not poll.
     Wake,
     /// The app launched, returned to the foreground or regained
-    /// connectivity. Recover pending deliveries now and reset the backoff.
+    /// connectivity. Push now and forget job and outage backoffs. Call
+    /// [`Runner::retry_now`](crate::Runner::retry_now) as well to make
+    /// failed deliveries due.
     Resumed,
     /// The user asked for fresh data: push, pull once, then push again
     /// if anything was scheduled meanwhile.
     Refresh,
-    /// Credentials are valid again after [`Failure::Unauthorized`].
+    /// New credentials are in place. A job started with older credentials
+    /// that reports [`Failure::Unauthorized`] no longer stops the driver.
     Authorized,
-    /// The job last returned by [`Driver::poll`] ended.
-    Completed(Report),
+    /// A job returned by [`Driver::poll`] ended. Reports for any other job,
+    /// such as a duplicate or a late one, are ignored.
+    Completed(Job, Report),
 }
+
+/// Identifies one started job. Pass it back in [`Event::Completed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Job(u64);
 
 /// The job to start, or why there is none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     /// Drain the outboxes with [`Run::next_push`](crate::Run::next_push).
-    Push,
+    Push(Job),
     /// Push, pull and drain with [`Run::next_step`](crate::Run::next_step).
-    Sync,
-    /// Work is pending behind a backoff. Poll again at this instant, or
+    Sync(Job),
+    /// Work is pending behind a deadline. Poll again at this instant, or
     /// earlier if another event arrives.
     WaitUntil(Instant),
     /// Nothing to start: no work, a job is still running, or the driver is
@@ -46,12 +59,18 @@ pub enum Next {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The host stopped the job, for example when the OS suspended the app.
-    /// The work is requested again without backoff.
+    /// The job is requested again without backoff.
     Interrupted,
-    /// The transport or a pull failed in a way that may succeed later.
+    /// This job failed as a whole and may succeed later, such as a pull
+    /// that timed out. The job retries after a backoff. New work still
+    /// pushes at once. Report a single failed delivery as
+    /// `Decision::Retry` instead.
     Transient,
-    /// The account needs new credentials. Nothing runs until
-    /// [`Event::Authorized`].
+    /// The service or network is unavailable for every request. Nothing
+    /// runs until the backoff ends or [`Event::Resumed`], new work included.
+    Outage,
+    /// The credentials this job started with were refused. Nothing runs
+    /// until [`Event::Authorized`], unless newer credentials already arrived.
     Unauthorized,
 }
 
@@ -61,10 +80,10 @@ pub enum Failure {
 pub struct Report {
     /// A delivery reached a final decision: sent, rejected, parked or quarantined.
     pub progressed: bool,
-    /// A delivery returned `Decision::Retry` and remains queued.
-    pub retried: bool,
     /// The scan budget deferred work ([`Batch::exhausted`]).
     pub exhausted: bool,
+    /// When the earliest failed delivery becomes due ([`Batch::next_retry`]).
+    pub next_retry: Option<Instant>,
     pub failure: Option<Failure>,
 }
 
@@ -72,8 +91,8 @@ impl Report {
     pub fn from_batch(batch: &Batch) -> Self {
         Self {
             progressed: batch.sent + batch.rejected + batch.parked + batch.quarantined > 0,
-            retried: batch.retried > 0,
             exhausted: batch.exhausted(),
+            next_retry: batch.next_retry(),
             failure: None,
         }
     }
@@ -90,11 +109,12 @@ impl Report {
 /// `initial`, each consecutive failure doubles it, up to `max`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backoff {
-    pub initial: Duration,
-    pub max: Duration,
+    initial: Duration,
+    max: Duration,
 }
 
 impl Default for Backoff {
+    /// One second, doubling up to five minutes.
     fn default() -> Self {
         Self {
             initial: Duration::from_secs(1),
@@ -104,18 +124,79 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    fn delay(&self, failures: u32) -> Duration {
-        let shift = failures.saturating_sub(1).min(31);
+    /// The longest accepted `max`.
+    pub const LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Requires `0 < initial <= max <= LIMIT`, so retries never spin and
+    /// deadlines never overflow.
+    pub fn new(initial: Duration, max: Duration) -> Result<Self, Error> {
+        if initial.is_zero() || initial > max || max > Self::LIMIT {
+            return Err(Error::Invalid(
+                "backoff requires 0 < initial <= max <= 1 day",
+            ));
+        }
+        Ok(Self { initial, max })
+    }
+
+    pub fn initial(&self) -> Duration {
         self.initial
+    }
+
+    pub fn max(&self) -> Duration {
+        self.max
+    }
+
+    /// The deadline after `failures` consecutive failures, counted from 1.
+    pub fn after(&self, now: Instant, failures: u32) -> Instant {
+        let shift = failures.saturating_sub(1).min(31);
+        let delay = self
+            .initial
             .checked_mul(1 << shift)
-            .map_or(self.max, |d| d.min(self.max))
+            .map_or(self.max, |d| d.min(self.max));
+        now + delay
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Job {
+enum Kind {
     Push,
     Sync,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Running {
+    job: Job,
+    kind: Kind,
+    credentials: u64,
+}
+
+/// A retry deadline with the number of consecutive failures behind it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Retry {
+    due: Option<Instant>,
+    failures: u32,
+}
+
+impl Retry {
+    fn fail(&mut self, backoff: &Backoff, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.due = Some(backoff.after(now, self.failures));
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| due <= now)
+    }
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// One per account, next to its [`Runner`](crate::Runner). Not thread-safe
@@ -123,11 +204,20 @@ enum Job {
 #[derive(Debug, Default)]
 pub struct Driver {
     backoff: Backoff,
+    /// New work that has not been pushed yet.
     push: bool,
+    /// A requested sync that has not started yet.
     sync: bool,
-    running: Option<Job>,
-    retry_at: Option<Instant>,
-    failures: u32,
+    /// When the earliest failed delivery becomes due.
+    deliveries: Option<Instant>,
+    /// A push that failed as a whole, or spent its budget without progress.
+    push_retry: Retry,
+    /// A sync that failed as a whole, usually its pull.
+    sync_retry: Retry,
+    outage: Retry,
+    running: Option<Running>,
+    next_job: u64,
+    credentials: u64,
     unauthorized: bool,
 }
 
@@ -152,93 +242,124 @@ impl Driver {
 
     pub fn on_event(&mut self, event: Event, now: Instant) {
         match event {
-            // New intent never waits for an earlier failure's backoff. The
-            // failure count is kept, so a repeat failure backs off further.
-            Event::Scheduled | Event::Wake => {
-                self.push = true;
-                self.retry_at = None;
-            }
+            Event::Scheduled | Event::Wake => self.push = true,
             Event::Resumed => {
                 self.push = true;
-                self.retry_at = None;
-                self.failures = 0;
+                self.push_retry.reset();
+                self.outage.reset();
+                if self.sync_retry.due.is_some() {
+                    self.sync = true;
+                    self.sync_retry.reset();
+                }
             }
-            Event::Refresh => {
-                self.sync = true;
-                self.retry_at = None;
-            }
+            Event::Refresh => self.sync = true,
             Event::Authorized => {
+                self.credentials += 1;
                 self.unauthorized = false;
                 self.push = true;
-                self.retry_at = None;
-                self.failures = 0;
             }
-            Event::Completed(report) => self.complete(report, now),
+            Event::Completed(job, report) => self.complete(job, report, now),
         }
     }
 
-    fn complete(&mut self, report: Report, now: Instant) {
-        // A late or duplicate report has no job to finish.
-        let Some(job) = self.running.take() else {
+    fn complete(&mut self, job: Job, report: Report, now: Instant) {
+        let Some(running) = self.running.filter(|r| r.job == job) else {
             return;
         };
-        let backoff = match report.failure {
-            Some(failure) => {
-                // The job did not finish, so request it again.
-                match job {
-                    Job::Push => self.push = true,
-                    Job::Sync => self.sync = true,
-                }
-                match failure {
-                    Failure::Interrupted => false,
-                    Failure::Transient => true,
-                    Failure::Unauthorized => {
-                        self.unauthorized = true;
-                        false
-                    }
-                }
+        self.running = None;
+        let Some(failure) = report.failure else {
+            // A finished push saw every failed delivery that it did not send.
+            self.deliveries = report.next_retry;
+            self.outage.reset();
+            if running.kind == Kind::Sync {
+                self.sync_retry.reset();
             }
-            None if report.exhausted || report.retried => {
-                self.push = true;
-                if report.progressed && !report.retried {
-                    self.failures = 0;
-                }
-                // Continue at once only while a budgeted pass makes progress.
-                // Otherwise an always-failing delivery would spin.
-                !(report.exhausted && report.progressed)
+            if report.exhausted && !report.progressed {
+                // Spending the budget without progress must not spin.
+                self.push_retry.fail(&self.backoff, now);
+            } else {
+                self.push_retry.reset();
+                self.push |= report.exhausted;
             }
-            None => {
-                self.failures = 0;
+            return;
+        };
+        // Deadlines that were not due at the start are still pending.
+        self.deliveries = earliest(self.deliveries, report.next_retry);
+        let again = match failure {
+            Failure::Interrupted | Failure::Outage => true,
+            Failure::Transient => {
+                match running.kind {
+                    Kind::Push => self.push_retry.fail(&self.backoff, now),
+                    Kind::Sync => self.sync_retry.fail(&self.backoff, now),
+                }
                 false
             }
+            Failure::Unauthorized => {
+                // Credentials replaced during the job are not known to be bad.
+                self.unauthorized |= running.credentials == self.credentials;
+                true
+            }
         };
-        if backoff {
-            self.failures = self.failures.saturating_add(1);
-            self.retry_at = Some(now + self.backoff.delay(self.failures));
+        if failure == Failure::Outage {
+            self.outage.fail(&self.backoff, now);
+        }
+        if again {
+            match running.kind {
+                Kind::Push => self.push = true,
+                Kind::Sync => self.sync = true,
+            }
         }
     }
 
-    /// Start the next job, if any. A returned `Push` or `Sync` is marked as
-    /// running until [`Event::Completed`]. Always report completion,
-    /// including on cancellation, or the driver stays busy.
+    /// Start the next job, if any. A returned job is running until its
+    /// [`Event::Completed`]. Always report completion, including on
+    /// cancellation, or the driver stays busy.
     pub fn poll(&mut self, now: Instant) -> Next {
-        if self.running.is_some() || self.unauthorized || !(self.push || self.sync) {
+        if self.running.is_some() || self.unauthorized {
             return Next::Idle;
         }
-        if let Some(at) = self.retry_at {
-            if now < at {
-                return Next::WaitUntil(at);
-            }
-            self.retry_at = None;
+        let pending = self.push
+            || self.sync
+            || self.deliveries.is_some()
+            || self.push_retry.due.is_some()
+            || self.sync_retry.due.is_some();
+        if !pending {
+            return Next::Idle;
         }
-        // A sync pushes first, so it also satisfies a pending push.
-        let job = if self.sync { Job::Sync } else { Job::Push };
+        if let Some(until) = self.outage.due.filter(|due| now < *due) {
+            return Next::WaitUntil(until);
+        }
+        let deliveries_due = self.deliveries.is_some_and(|due| due <= now);
+        let kind = if self.sync || self.sync_retry.ready(now) {
+            Kind::Sync
+        } else if self.push || self.push_retry.ready(now) || deliveries_due {
+            Kind::Push
+        } else {
+            let due = earliest(
+                earliest(self.sync_retry.due, self.push_retry.due),
+                self.deliveries,
+            );
+            return due.map_or(Next::Idle, Next::WaitUntil);
+        };
+        // A sync pushes first, so it also takes any pending push. Deadlines
+        // of failed jobs stay until a job of that kind succeeds.
         self.push = false;
-        self.sync = false;
-        self.running = Some(job);
-        match job {
-            Job::Push => Next::Push,
-            Job::Sync => Next::Sync,
+        if kind == Kind::Sync {
+            self.sync = false;
+        }
+        if deliveries_due {
+            self.deliveries = None;
+        }
+        self.next_job += 1;
+        let job = Job(self.next_job);
+        self.running = Some(Running {
+            job,
+            kind,
+            credentials: self.credentials,
+        });
+        match kind {
+            Kind::Push => Next::Push(job),
+            Kind::Sync => Next::Sync(job),
         }
     }
 }

@@ -69,8 +69,8 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
             )
         })
         .unwrap();
-        let mut run = runner.start();
-        assert!(!runner.start().owns());
+        let mut run = runner.start(tick());
+        assert!(!runner.start(tick()).owns());
         while let Some(step) = run.next_step() {
             match step {
                 Step::Push(batch) => {
@@ -97,11 +97,11 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
         }
         assert_eq!(run.batch.retried, 1);
         {
-            let mut run = runner.start();
+            let mut run = runner.start(tick());
             let mut work = queue.deliveries(&db, &sink, run.next_push().unwrap());
             let _abandoned = work.next().unwrap().unwrap();
         }
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         while let Some(batch) = run.next_push() {
             let mut work = queue.deliveries(&db, &sink, batch);
             while let Some(delivery) = work.next().unwrap() {
@@ -110,7 +110,7 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
         }
         assert_eq!(run.batch.sent, 1);
         for wake in [false, true] {
-            let mut limited = runner.start();
+            let mut limited = runner.start(tick());
             limited.limit_scans(1);
             let batch = limited.next_push().unwrap();
             assert!(
@@ -149,4 +149,13 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
         );
     }
     assert!(!log.contains("private"), "{log}");
+}
+
+/// Each run starts an hour after the previous one, so earlier retries are due.
+fn tick() -> std::time::Instant {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HOURS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let hours = HOURS.fetch_add(1, Ordering::Relaxed);
+    *START.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(3600 * hours)
 }

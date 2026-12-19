@@ -64,7 +64,7 @@ impl Outbox<String, String> {
 
 impl Runner {
     fn run(&self, mut pass: impl FnMut(&mut Batch) -> SqlResult<()>) -> SqlResult<Batch> {
-        let mut run = self.start();
+        let mut run = self.start(tick());
         while let Some(batch) = run.next_push() {
             pass(batch)?;
         }
@@ -261,7 +261,7 @@ fn a_suspended_transport_holds_no_transaction_and_cancellation_replays() {
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
     let mut task = Box::pin(async {
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         let batch = run.next_push().unwrap();
         let mut pending_writes = STATUS.deliveries(&db, &sink, batch);
         let delivery = pending_writes.next()?.unwrap();
@@ -276,7 +276,7 @@ fn a_suspended_transport_holds_no_transaction_and_cancellation_replays() {
     );
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
-    assert!(runner.start().next_push().is_none());
+    assert!(runner.start(tick()).next_push().is_none());
     drop(task);
     drop(db);
     let db = open(&dir);
@@ -343,7 +343,7 @@ fn async_reply_settles_the_frozen_request_before_a_new_revision() {
         .unwrap();
     let ready = Cell::new(false);
     let mut task = Box::pin(async {
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         while let Some(batch) = run.next_push() {
             let mut work = STATUS.deliveries(&db, &sink, batch);
             while let Some(delivery) = work.next()? {
@@ -367,7 +367,7 @@ fn async_reply_settles_the_frozen_request_before_a_new_revision() {
     assert!(task.as_mut().poll(&mut cx).is_pending());
     db.write(|tx| STATUS.schedule(tx, "a".into(), "user"))
         .unwrap();
-    assert!(runner.start().next_push().is_none());
+    assert!(runner.start(tick()).next_push().is_none());
     ready.set(true);
     assert!(matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(2))));
     assert_eq!(sink.sent.borrow().len(), 2);
@@ -474,7 +474,7 @@ fn asynchronous_pull_drains_concurrent_wakes_once_even_after_failure() {
     let reads = Cell::new(0);
     let ready = Cell::new(false);
     let mut task = Box::pin(async {
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         let mut result = Ok(());
         while let Some(step) = run.next_step() {
             match step {
@@ -502,14 +502,17 @@ fn asynchronous_pull_drains_concurrent_wakes_once_even_after_failure() {
     db.write(|tx| STATUS.schedule(tx, "during pull".into(), "user"))
         .unwrap();
     for _ in 0..3 {
-        assert!(runner.start().next_step().is_none());
+        assert!(runner.start(tick()).next_step().is_none());
     }
     ready.set(true);
     assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(Err("offline")));
     assert_eq!((attempts.get(), reads.get()), (2, 1));
     assert_eq!(*sink.sent.borrow(), ["snapshot of during pull"]);
     assert!(db.read(|tx| STATUS.keys(tx)).unwrap().is_empty());
-    assert!(matches!(runner.start().next_step(), Some(Step::Push(_))));
+    assert!(matches!(
+        runner.start(tick()).next_step(),
+        Some(Step::Push(_))
+    ));
 }
 
 #[test]
@@ -519,7 +522,7 @@ fn a_wake_during_pull_can_use_only_the_remaining_scans() {
         let db = open(&dir);
         let sink = Sink::default();
         let runner = Runner::default();
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         run.limit_scans(limit);
 
         // Even an empty initial scan spends one unit of the budget.
@@ -559,7 +562,7 @@ fn scan_limit_bounds_an_ever_growing_queue_and_preserves_the_tail() {
             .unwrap()
     };
     enqueue(0);
-    let mut run = runner.start();
+    let mut run = runner.start(tick());
     run.limit_scans(3);
     let mut count = 0;
     while let Some(batch) = run.next_push() {
@@ -669,7 +672,7 @@ fn a_continuously_growing_first_queue_cannot_starve_the_second() {
     for round in 0..5 {
         db.write(|tx| STATUS.schedule(tx, round.to_string(), "user"))
             .unwrap();
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         run.limit_scans(2);
         while let Some(batch) = run.next_push() {
             let mut work = MESSAGES.deliveries(&db, &sink, batch);
@@ -695,16 +698,16 @@ fn an_exact_empty_scan_is_drained_unless_a_wake_is_pending() {
     let sink = Sink::default();
     let runner = Runner::default();
     for wake in [false, true] {
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         run.limit_scans(1);
         STATUS.drain(&db, &sink, run.next_push().unwrap()).unwrap();
         assert!(!run.batch.exhausted());
         if wake {
-            assert!(!runner.start().owns());
+            assert!(!runner.start(tick()).owns());
         }
         assert!(run.next_push().is_none());
         assert_eq!(run.batch.exhausted(), wake);
-        assert!(runner.start().owns());
+        assert!(runner.start(tick()).owns());
     }
 }
 
@@ -714,7 +717,7 @@ fn reopening_a_scan_cannot_reset_the_budget() {
     let db = open(&dir);
     let runner = Runner::default();
     for limit in [0, 1] {
-        let mut run = runner.start();
+        let mut run = runner.start(tick());
         run.limit_scans(limit);
         let batch = run.next_push().unwrap();
         let sink = Sink::default();
@@ -725,4 +728,13 @@ fn reopening_a_scan_cannot_reset_the_budget() {
             .unwrap();
         assert!(batch.exhausted());
     }
+}
+
+/// Each run starts an hour after the previous one, so earlier retries are due.
+fn tick() -> std::time::Instant {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HOURS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let hours = HOURS.fetch_add(1, Ordering::Relaxed);
+    *START.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(3600 * hours)
 }

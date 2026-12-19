@@ -8,14 +8,18 @@ pub const SCHEMA: &str = include_str!("../schema.sql");
 mod diagnostics;
 mod driver;
 mod pull;
-pub use driver::{Backoff, Driver, Event, Failure, Next, Report};
+pub use driver::{Backoff, Driver, Event, Failure, Job, Next, Report};
 pub use pull::Pull;
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
     marker::PhantomData,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Instant,
 };
 use whit_sqlite::{
     Error, Result as SqlResult, Session,
@@ -294,7 +298,9 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         let _phase = self.batch.span().entered();
         loop {
             for (seq, key, revision) in self.work.by_ref() {
-                if self.batch.blocked.contains(&(seq, revision)) {
+                if self.batch.blocked.contains(&(seq, revision))
+                    || self.batch.deferred(seq, revision)
+                {
                     continue;
                 }
                 let attempt = match self
@@ -471,15 +477,19 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         trace.settled(&decision);
         let decision = decision?;
         let batch = &mut pending.batch;
-        if !matches!(decision, Decision::Retry | Decision::Stop(_)) {
-            batch
-                .blocked
-                .remove(&(self.attempt.seq, self.attempt.revision));
+        let id = (self.attempt.seq, self.attempt.revision);
+        match decision {
+            Decision::Retry => batch.back_off(id),
+            Decision::Stop(_) => {}
+            _ => {
+                batch.blocked.remove(&id);
+                batch.forget(id);
+            }
         }
         match decision {
             Decision::Done => batch.sent += 1,
             Decision::Park => batch.parked += 1,
-            Decision::Retry => batch.retried += 1,
+            Decision::Retry => {}
             Decision::Rejected => batch.rejected += 1,
             Decision::Stop(e) => return Err(e),
         }
@@ -518,6 +528,23 @@ pub struct Batch {
     scan_limit: Option<u32>,
     scans: HashMap<&'static str, u32>,
     exhausted: bool,
+    clock: Option<Clock>,
+    next_retry: Option<Instant>,
+}
+
+/// Retry deadlines that outlive a run, keyed by `(seq, frozen revision)`.
+#[derive(Clone, Default)]
+struct Retries(Arc<Mutex<HashMap<(i64, i64), Retry>>>);
+
+struct Retry {
+    failures: u32,
+    due: Instant,
+}
+
+struct Clock {
+    now: Instant,
+    backoff: Backoff,
+    retries: Retries,
 }
 
 impl Batch {
@@ -525,6 +552,55 @@ impl Batch {
     /// fresh run after the driver finishes. This does not guarantee backlog.
     pub fn exhausted(&self) -> bool {
         self.exhausted
+    }
+
+    /// The earliest time a delivery that returned [`Decision::Retry`] in
+    /// this or an earlier run becomes due again. Only batches from a
+    /// [`Runner`] track deadlines. A budget-limited run can miss some.
+    pub fn next_retry(&self) -> Option<Instant> {
+        self.next_retry
+    }
+
+    fn note_retry(&mut self, due: Instant) {
+        self.next_retry = Some(self.next_retry.map_or(due, |at| at.min(due)));
+    }
+
+    /// A delivery that failed earlier waits for its own deadline, so new
+    /// work does not resend it.
+    fn deferred(&mut self, seq: i64, revision: i64) -> bool {
+        let Some(clock) = &self.clock else {
+            return false;
+        };
+        let due = match clock.retries.0.lock().unwrap().get(&(seq, revision)) {
+            Some(retry) if retry.due > clock.now => retry.due,
+            _ => return false,
+        };
+        self.note_retry(due);
+        true
+    }
+
+    fn back_off(&mut self, id: (i64, i64)) {
+        self.retried += 1;
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        let due = {
+            let mut retries = clock.retries.0.lock().unwrap();
+            let retry = retries.entry(id).or_insert(Retry {
+                failures: 0,
+                due: clock.now,
+            });
+            retry.failures = retry.failures.saturating_add(1);
+            retry.due = clock.backoff.after(clock.now, retry.failures);
+            retry.due
+        };
+        self.note_retry(due);
+    }
+
+    fn forget(&mut self, id: (i64, i64)) {
+        if let Some(clock) = &self.clock {
+            clock.retries.0.lock().unwrap().remove(&id);
+        }
     }
 
     fn begin_scan(&mut self, queue: &'static str) -> bool {
@@ -590,26 +666,50 @@ pub trait Push<K, R> {
     ) -> Result<Decision<Self::Error>, Self::Error>;
 }
 
+/// One per account. Besides coalescing runs, it remembers when each
+/// delivery that returned [`Decision::Retry`] may be attempted again.
+/// The deadlines live in memory: a new process retries at once.
 #[derive(Default)]
-pub struct Runner(AtomicU8);
+pub struct Runner {
+    state: AtomicU8,
+    backoff: Backoff,
+    retries: Retries,
+}
 
 /// Coalesce concurrent wakes, including those arriving during the pull phase.
 impl Runner {
-    /// A committed edit during pull needs another push, even without a UI wake.
-    pub fn notify(&self) {
-        let _ = self
-            .0
-            .compare_exchange(RUNNING, REQUESTED, Ordering::AcqRel, Ordering::Acquire);
+    /// Space out retries of each failing delivery with `backoff`.
+    pub fn new(backoff: Backoff) -> Self {
+        Self {
+            backoff,
+            ..Self::default()
+        }
     }
 
-    pub fn start(&self) -> Run<'_> {
+    /// Make every failing delivery due now, for example when the app
+    /// returns to the foreground or regains connectivity. The failure
+    /// counts start again.
+    pub fn retry_now(&self) {
+        self.retries.0.lock().unwrap().clear();
+    }
+
+    /// A committed edit during pull needs another push, even without a UI wake.
+    pub fn notify(&self) {
+        let _ =
+            self.state
+                .compare_exchange(RUNNING, REQUESTED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// `now` decides which failed deliveries are due. A concurrent start
+    /// only requests another pass.
+    pub fn start(&self, now: Instant) -> Run<'_> {
         // Retry if the owner finished between observing it and requesting
         // another pass. In that case this caller can acquire the idle runner.
-        let mut state = self.0.load(Ordering::Acquire);
+        let mut state = self.state.load(Ordering::Acquire);
         let acquired = loop {
             let next = if state == IDLE { RUNNING } else { REQUESTED };
             match self
-                .0
+                .state
                 .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(previous) => break previous == IDLE,
@@ -619,9 +719,16 @@ impl Runner {
         Run {
             #[cfg(feature = "tracing")]
             root: diagnostics::start(acquired),
-            owner: acquired.then_some(&self.0),
+            owner: acquired.then_some(&self.state),
             phase: Phase::Start,
-            batch: Batch::default(),
+            batch: Batch {
+                clock: Some(Clock {
+                    now,
+                    backoff: self.backoff,
+                    retries: self.retries.clone(),
+                }),
+                ..Batch::default()
+            },
         }
     }
 }
