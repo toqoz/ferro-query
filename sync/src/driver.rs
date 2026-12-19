@@ -217,8 +217,9 @@ impl Backoff {
     }
 }
 
+/// The work requested when a job starts. A sync can still defer its pull.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub enum JobKind {
     Push,
     Sync,
 }
@@ -226,7 +227,7 @@ enum Kind {
 #[derive(Clone, Copy, Debug)]
 struct Running {
     job: Job,
-    kind: Kind,
+    kind: JobKind,
     credentials: u64,
     connection: u64,
 }
@@ -440,7 +441,7 @@ impl Driver {
                 self.push |= report.push.exhausted;
             }
         }
-        if running.kind == Kind::Sync {
+        if running.kind == JobKind::Sync {
             if report.pulled || failure.is_none() {
                 // A pull, or one the host skipped on purpose, for example
                 // while a request in a newer format is queued. A skip ends
@@ -498,9 +499,9 @@ impl Driver {
             return Next::WaitUntil(until);
         }
         let kind = if self.sync || self.sync_retry.alarm.is_due(now) {
-            Kind::Sync
+            JobKind::Sync
         } else if self.push || self.push_retry.alarm.is_due(now) || self.deliveries.is_due(now) {
-            Kind::Push
+            JobKind::Push
         } else {
             let due = earliest(
                 earliest(self.sync_retry.alarm.at(), self.push_retry.alarm.at()),
@@ -514,7 +515,7 @@ impl Driver {
         self.push = false;
         self.push_retry.alarm.take_due(now);
         self.deliveries.take_due(now);
-        if kind == Kind::Sync {
+        if kind == JobKind::Sync {
             self.sync = false;
             self.sync_retry.alarm.take_due(now);
         }
@@ -527,8 +528,8 @@ impl Driver {
             connection: self.connection,
         });
         match kind {
-            Kind::Push => Next::Push(job),
-            Kind::Sync => Next::Sync(job),
+            JobKind::Push => Next::Push(job),
+            JobKind::Sync => Next::Sync(job),
         }
     }
 }

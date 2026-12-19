@@ -3,14 +3,42 @@
 //! pull steps. Applications with their own async runtime can drive
 //! [`Driver`] and [`Runner`] directly instead.
 use crate::{
-    Backoff, Clock, Driver, Event, Failure, Next, Report, Runner, Step, StepFailure, SystemClock,
+    Backoff, Batch, Clock, Driver, Event, Failure, JobKind, Next, Report, Runner, Step,
+    StepFailure, SystemClock,
 };
 use std::{
     num::NonZeroU32,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread::JoinHandle,
 };
+
+/// Whether the app imported a remote range, including an empty one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullOutcome {
+    Committed,
+    /// Skip this import until the next refresh, for example when a newer
+    /// app version is needed to read a pending delivery.
+    Deferred,
+}
+
+/// The application side of one account's sync. All calls are serial on
+/// the worker thread, outside the engine lock. The same handler can carry
+/// application data (such as download counts) from start to finish.
+pub trait Handler {
+    /// Once per actual job, before any steps. Coalesced requests share it.
+    fn started(&mut self, _kind: JobKind) {}
+
+    /// Drain the outboxes. A job can have multiple push passes.
+    fn push(&mut self, batch: &mut Batch) -> Result<(), Failure>;
+
+    /// Import remote changes, or defer the import based on the preceding pushes.
+    fn pull(&mut self, batch: &Batch) -> Result<PullOutcome, Failure>;
+
+    /// Once per started job, after the driver has processed its result.
+    /// Includes failures, interruptions, and all deliveries so far.
+    fn finished(&mut self, _report: Report, _batch: &Batch) {}
+}
 
 /// Settings for an [`Engine`].
 #[derive(Clone)]
@@ -21,6 +49,9 @@ pub struct Options {
     /// while it makes progress. `None` scans without a limit. Zero is not
     /// allowed: no delivery could ever proceed.
     pub scan_limit: Option<NonZeroU32>,
+    /// Hold the first recovery job until [`Worker::resume`]. Useful when
+    /// credentials are installed after opening the store.
+    pub start_paused: bool,
     /// The time source for every deadline.
     pub clock: Arc<dyn Clock>,
 }
@@ -30,6 +61,7 @@ impl Default for Options {
         Self {
             backoff: Backoff::default(),
             scan_limit: NonZeroU32::new(8),
+            start_paused: false,
             clock: Arc::new(SystemClock),
         }
     }
@@ -39,6 +71,9 @@ struct State {
     driver: Driver,
     paused: bool,
     stopped: bool,
+    // A manual refresh waits for the next sync, never for an already
+    // running one. Releasing the senders wakes all callers together.
+    waiters: Vec<mpsc::Sender<()>>,
 }
 
 struct Shared {
@@ -98,8 +133,9 @@ impl Engine {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     driver,
-                    paused: false,
+                    paused: options.start_paused,
                     stopped: false,
+                    waiters: Vec::new(),
                 }),
                 changed: Condvar::new(),
                 runner: Runner::with_clock(options.backoff, options.clock.clone()),
@@ -119,19 +155,15 @@ impl Engine {
         Handle(self.shared.clone())
     }
 
-    /// Start the account's thread. `step` runs every push and pull: drain
-    /// the outboxes into `Step::Push` and import into `Step::Pull`. Return
-    /// a [`Failure`] to end the job early. A panic counts as
-    /// [`Failure::Transient`].
-    pub fn spawn(
-        self,
-        mut step: impl FnMut(Step<'_>) -> Result<(), Failure> + Send + 'static,
-    ) -> std::io::Result<Worker> {
+    /// Start the account's thread. A panic in a step or in
+    /// `started` counts as a transient failure. A panic in `finished`
+    /// cannot change an already recorded result.
+    pub fn spawn(self, mut handler: impl Handler + Send + 'static) -> std::io::Result<Worker> {
         let shared = self.shared;
         let inner = shared.clone();
         let thread = std::thread::Builder::new()
             .name("whit-sync".into())
-            .spawn(move || work(&inner, &mut step))?;
+            .spawn(move || work(&inner, &mut handler))?;
         Ok(Worker {
             shared,
             thread: Some(thread),
@@ -188,6 +220,35 @@ impl Worker {
         self.handle().refresh();
     }
 
+    /// Request a refresh and wait off the UI thread until its first
+    /// attempt has published its result. Requests before that job starts
+    /// share the same completion. A request during a job targets the next.
+    ///
+    /// If paused, stopped, blocked by credentials or an outage, or called
+    /// on the worker itself, record the request without waiting for recovery.
+    /// Observe the actual outcome through [`Handler::finished`].
+    pub fn refresh_and_wait(&self) {
+        let (tx, rx) = mpsc::channel();
+        let mut state = self.shared.lock();
+        state
+            .driver
+            .on_event(Event::Refresh, self.shared.options.clock.now());
+        if state.paused
+            || state.stopped
+            || state.driver.is_unauthorized()
+            || self
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.thread().id() == std::thread::current().id())
+        {
+            return;
+        }
+        state.waiters.push(tx);
+        drop(state);
+        self.shared.changed.notify_one();
+        let _ = rx.recv();
+    }
+
     pub fn authorized(&self) {
         self.handle().authorized();
     }
@@ -205,7 +266,9 @@ impl Worker {
     /// Start no new job, for example while the OS restricts background
     /// work. A running job finishes. Requests are still recorded.
     pub fn pause(&self) {
-        self.shared.lock().paused = true;
+        let mut state = self.shared.lock();
+        state.paused = true;
+        state.waiters.clear();
     }
 
     /// Undo [`Self::pause`]. Also call it on foreground or reconnect: it
@@ -222,7 +285,10 @@ impl Worker {
     }
 
     fn shutdown(&mut self) {
-        self.shared.lock().stopped = true;
+        let mut state = self.shared.lock();
+        state.stopped = true;
+        state.waiters.clear();
+        drop(state);
         self.shared.changed.notify_one();
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
@@ -238,62 +304,56 @@ impl Drop for Worker {
     }
 }
 
-fn run_job(
-    shared: &Shared,
-    sync: bool,
-    step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>,
-) -> Report {
+fn run_job(shared: &Shared, kind: JobKind, handler: &mut impl Handler) -> (Report, Batch) {
     let mut run = shared.runner.start();
-    if !run.owns() {
-        // Only this thread starts the private runner.
-        return Report::default().failed(StepFailure::Push(Failure::Interrupted));
-    }
+    // Only the worker starts its private runner.
+    debug_assert!(run.owns());
     if let Some(limit) = shared.options.scan_limit {
         run.limit_scans(limit.get());
     }
-    let (mut pulled, mut failure) = (false, None);
+    let mut pulled = false;
+    let mut failure = None;
     loop {
-        let next = if sync {
-            run.next_step()
-        } else {
-            run.next_push().map(Step::Push)
+        let next = match kind {
+            JobKind::Sync => run.next_step(),
+            JobKind::Push => run.next_push().map(Step::Push),
         };
         let Some(next) = next else { break };
-        let pull = matches!(next, Step::Pull(_));
-        let phase = |f| {
-            if pull {
-                StepFailure::Pull(f)
-            } else {
-                StepFailure::Push(f)
-            }
+        let phase = match next {
+            Step::Push(_) => StepFailure::Push,
+            Step::Pull(_) => StepFailure::Pull,
         };
-        // A stopped worker runs no further step, not even within this job.
         if shared.lock().stopped {
             failure = Some(phase(Failure::Interrupted));
             break;
         }
-        // Catch a panic at the step, so the batch so far still reports.
-        let result =
-            catch_unwind(AssertUnwindSafe(|| step(next))).unwrap_or(Err(Failure::Transient));
-        match result {
-            Ok(()) => pulled |= pull,
-            Err(f) => {
-                failure = Some(phase(f));
-                break;
+        // Catch at the step so a panic cannot lose prior delivery counts.
+        let result = catch_unwind(AssertUnwindSafe(|| match next {
+            Step::Push(batch) => handler.push(batch),
+            Step::Pull(batch) => {
+                pulled = handler.pull(batch)? == PullOutcome::Committed;
+                Ok(())
             }
+        }))
+        .unwrap_or(Err(Failure::Transient));
+        if let Err(f) = result {
+            failure = Some(phase(f));
+            break;
         }
     }
-    let mut report = Report::from_batch(&run.batch);
-    if pulled {
-        report = report.pulled();
+    let report = Report {
+        pulled,
+        failure,
+        ..Report::from_batch(&run.batch)
+    };
+    #[cfg(feature = "tracing")]
+    if failure.is_some() {
+        run.close_trace("failed");
     }
-    match failure {
-        Some(f) => report.failed(f),
-        None => report,
-    }
+    (report, std::mem::take(&mut run.batch))
 }
 
-fn work(shared: &Shared, step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>) {
+fn work(shared: &Shared, handler: &mut impl Handler) {
     let mut state = shared.lock();
     loop {
         if state.stopped {
@@ -304,10 +364,11 @@ fn work(shared: &Shared, step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>)
             continue;
         }
         let now = shared.options.clock.now();
-        let (job, sync) = match state.driver.poll(now) {
-            Next::Push(job) => (job, false),
-            Next::Sync(job) => (job, true),
+        let (job, kind) = match state.driver.poll(now) {
+            Next::Push(job) => (job, JobKind::Push),
+            Next::Sync(job) => (job, JobKind::Sync),
             Next::WaitUntil(at) => {
+                state.waiters.clear();
                 let timeout = at.saturating_duration_since(now);
                 state = shared
                     .changed
@@ -317,17 +378,31 @@ fn work(shared: &Shared, step: &mut impl FnMut(Step<'_>) -> Result<(), Failure>)
                 continue;
             }
             Next::Idle => {
+                state.waiters.clear();
                 state = shared.wait(state);
                 continue;
             }
         };
+        let waiters = std::mem::take(&mut state.waiters);
+        debug_assert!(waiters.is_empty() || kind == JobKind::Sync);
         drop(state);
-        let report = catch_unwind(AssertUnwindSafe(|| run_job(shared, sync, step)))
-            .unwrap_or_else(|_| Report::default().failed(StepFailure::Push(Failure::Transient)));
-        state = shared.lock();
-        state
+        let (report, batch) = catch_unwind(AssertUnwindSafe(|| {
+            handler.started(kind);
+            run_job(shared, kind, handler)
+        }))
+        .unwrap_or_else(|_| {
+            (
+                Report::default().failed(StepFailure::Push(Failure::Transient)),
+                Batch::default(),
+            )
+        });
+        shared
+            .lock()
             .driver
             .on_event(Event::Completed(job, report), shared.options.clock.now());
+        let _ = catch_unwind(AssertUnwindSafe(|| handler.finished(report, &batch)));
+        drop(waiters);
+        state = shared.lock();
     }
 }
 
@@ -361,26 +436,160 @@ mod tests {
     }
 
     #[test]
+    fn holding_back_an_unsupported_pull_does_not_report_an_import() {
+        let engine = Engine::default();
+        struct Unsupported;
+        impl Handler for Unsupported {
+            fn push(&mut self, batch: &mut Batch) -> Result<(), Failure> {
+                batch.unsupported = 1;
+                Ok(())
+            }
+            fn pull(&mut self, batch: &Batch) -> Result<PullOutcome, Failure> {
+                assert!(batch.unsupported > 0);
+                Ok(PullOutcome::Deferred)
+            }
+        }
+        let (report, _) = run_job(&engine.shared, JobKind::Sync, &mut Unsupported);
+        assert_eq!(report.failure, None);
+        assert!(!report.pulled);
+    }
+
+    #[test]
     fn a_panicking_pull_keeps_the_push_report() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("test.db"), Config::default(), &[SCHEMA]).unwrap();
         db.write(|tx| NOTES.schedule(tx, "a".into(), "user"))
             .unwrap();
         let engine = Engine::default();
-        let report = run_job(&engine.shared, true, &mut |step| {
-            match step {
-                Step::Push(batch) => {
-                    let mut pending = NOTES.deliveries(&db, &Sink, batch);
-                    while let Some(delivery) = pending.next().unwrap() {
-                        delivery.settle(()).unwrap();
-                    }
+        struct Importer(Database);
+        impl Handler for Importer {
+            fn push(&mut self, batch: &mut Batch) -> Result<(), Failure> {
+                let mut pending = NOTES.deliveries(&self.0, &Sink, batch);
+                while let Some(delivery) = pending.next().unwrap() {
+                    delivery.settle(()).unwrap();
                 }
-                Step::Pull(_) => panic!("importer bug"),
+                Ok(())
             }
-            Ok(())
-        });
+            fn pull(&mut self, _: &Batch) -> Result<PullOutcome, Failure> {
+                panic!("importer bug")
+            }
+        }
+        let (report, _) = run_job(&engine.shared, JobKind::Sync, &mut Importer(db));
         assert!(report.push.progressed);
         assert!(!report.pulled);
         assert_eq!(report.failure, Some(StepFailure::Pull(Failure::Transient)));
+    }
+    struct WaitTest {
+        began: mpsc::Sender<JobKind>,
+        release: mpsc::Receiver<()>,
+        result: Result<(), Failure>,
+    }
+    impl Handler for WaitTest {
+        fn started(&mut self, kind: JobKind) {
+            self.began.send(kind).unwrap();
+        }
+        fn push(&mut self, _: &mut Batch) -> Result<(), Failure> {
+            self.result
+        }
+        fn pull(&mut self, _: &Batch) -> Result<PullOutcome, Failure> {
+            Ok(PullOutcome::Committed)
+        }
+        fn finished(&mut self, _: Report, _: &Batch) {
+            self.release.recv_timeout(LONG).unwrap();
+        }
+    }
+
+    const LONG: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[test]
+    fn initial_recovery_cannot_get_a_head_start_on_login() {
+        let engine = Engine::new(Options {
+            start_paused: true,
+            ..Options::default()
+        });
+        // A worker can already have claimed this push by the time spawn
+        // returns. Calling pause on that worker cannot take the job back.
+        assert!(engine.shared.lock().paused);
+        let (began, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let worker = engine
+            .spawn(WaitTest {
+                began,
+                release: gate,
+                result: Ok(()),
+            })
+            .unwrap();
+        worker.refresh();
+        worker.resume();
+        assert_eq!(started.recv_timeout(LONG).unwrap(), JobKind::Sync);
+        release.send(()).unwrap();
+        worker.stop();
+    }
+
+    #[test]
+    fn waiters_during_a_sync_share_the_next_completion() {
+        let (began, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let engine = Engine::default();
+        engine.handle().refresh();
+        let worker = Arc::new(
+            engine
+                .spawn(WaitTest {
+                    began,
+                    release: gate,
+                    result: Ok(()),
+                })
+                .unwrap(),
+        );
+        assert_eq!(started.recv_timeout(LONG).unwrap(), JobKind::Sync);
+        let (done, returned) = mpsc::channel();
+        for _ in 0..2 {
+            let (worker, done) = (worker.clone(), done.clone());
+            std::thread::spawn(move || {
+                worker.refresh_and_wait();
+                done.send(()).unwrap();
+            });
+        }
+        let deadline = std::time::Instant::now() + LONG;
+        while worker.shared.lock().waiters.len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        release.send(()).unwrap();
+        assert_eq!(started.recv_timeout(LONG).unwrap(), JobKind::Sync);
+        assert!(returned.try_recv().is_err());
+        release.send(()).unwrap();
+        returned.recv_timeout(LONG).unwrap();
+        returned.recv_timeout(LONG).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_refresh_does_not_wait_for_recovery() {
+        for failure in [Failure::Unauthorized, Failure::Outage] {
+            let (began, started) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let now = std::time::Instant::now();
+            let engine = Engine::new(Options {
+                clock: Arc::new(move || now),
+                ..Options::default()
+            });
+            let worker = engine
+                .spawn(WaitTest {
+                    began,
+                    release: gate,
+                    result: Err(failure),
+                })
+                .unwrap();
+            started.recv_timeout(LONG).unwrap();
+            release.send(()).unwrap();
+            let (done, returned) = mpsc::channel();
+            std::thread::spawn(move || {
+                worker.refresh_and_wait();
+                worker.pause();
+                worker.refresh_and_wait();
+                done.send(()).unwrap();
+            });
+            returned.recv_timeout(LONG).unwrap();
+        }
     }
 }

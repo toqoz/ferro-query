@@ -10,9 +10,24 @@ use std::{
 };
 use whit_sqlite::{Config, Database, Error, Session};
 use whit_sync::{
-    Backoff, Decision, Engine, Failure, Options, Outbox, OutboxScheduled, Push, Revision, SCHEMA,
-    Step, Worker,
+    Backoff, Batch, Decision, Engine, Failure, Handler, Options, Outbox, OutboxScheduled,
+    PullOutcome, Push, Revision, SCHEMA, Step, Worker,
 };
+
+// These tests only observe the individual steps.
+fn handler(f: impl FnMut(Step<'_>) -> Result<(), Failure>) -> impl Handler {
+    struct Steps<F>(F);
+    impl<F: FnMut(Step<'_>) -> Result<(), Failure>> Handler for Steps<F> {
+        fn push(&mut self, batch: &mut Batch) -> Result<(), Failure> {
+            (self.0)(Step::Push(batch))
+        }
+        fn pull(&mut self, batch: &Batch) -> Result<PullOutcome, Failure> {
+            (self.0)(Step::Pull(batch))?;
+            Ok(PullOutcome::Committed)
+        }
+    }
+    Steps(f)
+}
 
 const LONG: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(150);
@@ -55,11 +70,11 @@ fn recovers_on_start_and_coalesces_requests_during_a_job() {
     let (release, gate) = mpsc::channel::<()>();
     let gate = Mutex::new(gate);
     let worker = Engine::new(options())
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             record(&seen, &step);
             gate.lock().unwrap().recv_timeout(LONG).unwrap();
             Ok(())
-        })
+        }))
         .unwrap();
     // A new worker pushes once to recover earlier work.
     assert_eq!(next(&steps), Seen::Push);
@@ -82,10 +97,10 @@ fn recovers_on_start_and_coalesces_requests_during_a_job() {
 fn refresh_always_pulls_after_pushing() {
     let (seen, steps) = mpsc::channel();
     let worker = Engine::new(options())
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             record(&seen, &step);
             Ok(())
-        })
+        }))
         .unwrap();
     assert_eq!(next(&steps), Seen::Push);
     none(&steps);
@@ -103,14 +118,14 @@ fn retries_failed_jobs_and_survives_a_panicking_step() {
     let count = calls.clone();
     let (seen, steps) = mpsc::channel();
     let _worker = Engine::new(options())
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             record(&seen, &step);
             match count.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(Failure::Transient),
                 1 => panic!("transport bug"),
                 _ => Ok(()),
             }
-        })
+        }))
         .unwrap();
     for _ in 0..3 {
         next(&steps);
@@ -125,14 +140,14 @@ fn pause_resume_and_authorization() {
     let refuse = Arc::new(AtomicBool::new(true));
     let refusing = refuse.clone();
     let worker = Engine::new(options())
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             record(&seen, &step);
             if refusing.load(Ordering::SeqCst) {
                 Err(Failure::Unauthorized)
             } else {
                 Ok(())
             }
-        })
+        }))
         .unwrap();
     next(&steps);
     none(&steps);
@@ -160,12 +175,12 @@ fn stop_waits_for_the_running_job_and_starts_no_other() {
     let finished = Arc::new(AtomicUsize::new(0));
     let done = finished.clone();
     let worker = Engine::new(options())
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             record(&seen, &step);
             gate.lock().unwrap().recv_timeout(LONG).unwrap();
             done.fetch_add(1, Ordering::SeqCst);
             Ok(())
-        })
+        }))
         .unwrap();
     next(&steps);
     worker.wake();
@@ -190,13 +205,13 @@ fn dropping_the_worker_inside_a_step_does_not_panic() {
     let owner = slot.clone();
     let (dropped, outcome) = mpsc::channel();
     let worker = Engine::new(options())
-        .spawn(move |_| {
+        .spawn(handler(move |_| {
             std::thread::sleep(Duration::from_millis(20));
             let worker = owner.lock().unwrap().take();
             let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(worker)));
             let _ = dropped.send(clean.is_ok());
             Ok(())
-        })
+        }))
         .unwrap();
     *slot.lock().unwrap() = Some(worker);
     assert_eq!(outcome.recv_timeout(LONG), Ok(true));
@@ -218,14 +233,14 @@ fn no_step_runs_after_the_worker_is_dropped() {
     let handle = engine.handle();
     let (ready, started) = mpsc::channel();
     let worker = engine
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             record(&seen, &step);
             if matches!(step, Step::Push(_)) {
                 let _ = ready.send(());
                 drop(owner.lock().unwrap().take());
             }
             Ok(())
-        })
+        }))
         .unwrap();
     // The recovery push finds no worker in the slot yet.
     started.recv_timeout(LONG).unwrap();
@@ -285,7 +300,7 @@ fn commits_start_pushes_from_the_first_write() {
     let flaky = Arc::new(AtomicBool::new(true));
     let (store, sink) = (db.clone(), Sink(sent.clone()));
     let worker = engine
-        .spawn(move |step| {
+        .spawn(handler(move |step| {
             let Step::Push(batch) = step else {
                 return Ok(());
             };
@@ -297,7 +312,7 @@ fn commits_start_pushes_from_the_first_write() {
             }
             let _ = pushed.send(());
             Ok(())
-        })
+        }))
         .unwrap();
     pushes.recv_timeout(LONG).unwrap();
     // Written after the first scan: the commit signal wakes the worker.

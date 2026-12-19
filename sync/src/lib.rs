@@ -11,10 +11,11 @@ mod pull;
 mod worker;
 use driver::{Alarm, Failures, NotBefore};
 pub use driver::{
-    Backoff, Clock, Driver, Event, Failure, Job, Next, PushReport, Report, StepFailure, SystemClock,
+    Backoff, Clock, Driver, Event, Failure, Job, JobKind, Next, PushReport, Report, StepFailure,
+    SystemClock,
 };
 pub use pull::Pull;
-pub use worker::{Engine, Handle, Options, Worker};
+pub use worker::{Engine, Handle, Handler, Options, PullOutcome, Worker};
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
