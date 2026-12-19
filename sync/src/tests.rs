@@ -653,3 +653,76 @@ fn corrupt_known_payload_is_isolated_without_losing_checkpoint_or_blocking_next_
         .unwrap();
     assert_eq!(data, (vec![255], vec![1, 2]));
 }
+
+#[test]
+fn a_continuously_growing_first_queue_cannot_starve_the_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = Runner::default();
+    let enqueue = |n: usize| {
+        db.write(|tx| MESSAGES.enqueue(tx, n.to_string(), "user", &n.to_string()))
+            .unwrap()
+    };
+    let mut total = 0;
+    enqueue(total);
+    for round in 0..5 {
+        db.write(|tx| STATUS.schedule(tx, round.to_string(), "user"))
+            .unwrap();
+        let mut run = runner.start();
+        run.limit_scans(2);
+        while let Some(batch) = run.next_push() {
+            let mut work = MESSAGES.deliveries(&db, &sink, batch);
+            while let Some(delivery) = work.next().unwrap() {
+                total += 1;
+                assert!(total <= 2 * (round + 1));
+                enqueue(total);
+                delivery.settle(()).unwrap();
+            }
+            STATUS.drain(&db, &sink, batch).unwrap();
+        }
+        assert_eq!(run.batch.sent, 3);
+        assert!(run.batch.exhausted());
+        assert!(db.read(|tx| STATUS.keys(tx)).unwrap().is_empty());
+    }
+    assert_eq!(total, 10);
+}
+
+#[test]
+fn an_exact_empty_scan_is_drained_unless_a_wake_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let sink = Sink::default();
+    let runner = Runner::default();
+    for wake in [false, true] {
+        let mut run = runner.start();
+        run.limit_scans(1);
+        STATUS.drain(&db, &sink, run.next_push().unwrap()).unwrap();
+        assert!(!run.batch.exhausted());
+        if wake {
+            assert!(!runner.start().owns());
+        }
+        assert!(run.next_push().is_none());
+        assert_eq!(run.batch.exhausted(), wake);
+        assert!(runner.start().owns());
+    }
+}
+
+#[test]
+fn reopening_a_scan_cannot_reset_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let runner = Runner::default();
+    for limit in [0, 1] {
+        let mut run = runner.start();
+        run.limit_scans(limit);
+        let batch = run.next_push().unwrap();
+        let sink = Sink::default();
+        STATUS.drain(&db, &sink, batch).unwrap();
+        assert_eq!(batch.exhausted(), limit == 0);
+        Outbox::<String, String>::new("status")
+            .drain(&db, &sink, batch)
+            .unwrap();
+        assert!(batch.exhausted());
+    }
+}

@@ -9,7 +9,7 @@ pub use pull::Pull;
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     marker::PhantomData,
     sync::atomic::{AtomicU8, Ordering},
 };
@@ -313,11 +313,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
             // Freeze the scan boundary too: a busy producer can keep adding
             // new keys while the transport is suspended.
             if self.after == 0 {
-                if let Some(left) = &mut self.batch.scans_left {
-                    if *left == 0 {
-                        return Ok(None);
-                    }
-                    *left -= 1;
+                if !self.batch.begin_scan(self.queue.name) {
+                    return Ok(None);
                 }
                 self.through = self.store.read(|tx| {
                     tx.one(
@@ -471,7 +468,36 @@ pub struct Batch {
     pub parked: u32,
     /// Frozen requests that need a newer decoder. They remain in the queue.
     pub unsupported: u32,
-    scans_left: Option<u32>,
+    scan_limit: Option<u32>,
+    scans: HashMap<&'static str, u32>,
+    exhausted: bool,
+}
+
+impl Batch {
+    /// A scan or concurrent wake was deferred by the budget. Schedule a
+    /// fresh run after the driver finishes. This does not guarantee backlog.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn begin_scan(&mut self, queue: &'static str) -> bool {
+        let Some(limit) = self.scan_limit else {
+            return true;
+        };
+        let used = self.scans.entry(queue).or_default();
+        if *used >= limit {
+            self.exhausted = true;
+            return false;
+        }
+        *used += 1;
+        true
+    }
+
+    fn all_spent(&self) -> bool {
+        self.scan_limit.is_some_and(|limit| {
+            limit == 0 || (!self.scans.is_empty() && self.scans.values().all(|used| *used >= limit))
+        })
+    }
 }
 
 pub enum Decision<E> {
@@ -580,9 +606,10 @@ impl Run<'_> {
         self.owner.is_some()
     }
 
-    /// Bound work across all scans of this run. Unsent edits stay durable.
+    /// Bound scans per queue across this entire run, including wake-driven passes.
+    /// Set before the first pass. Check Batch::exhausted after draining.
     pub fn limit_scans(&mut self, limit: u32) {
-        self.batch.scans_left = Some(limit);
+        self.batch.scan_limit = Some(limit);
     }
 
     /// A recoverable pull error can be returned after draining the remaining steps.
@@ -601,8 +628,12 @@ impl Run<'_> {
             self.phase = Phase::Pull;
         } else {
             self.phase = Phase::Drain;
-            if self.batch.scans_left == Some(0) {
-                owner.store(IDLE, Ordering::Release);
+            if self.batch.all_spent() {
+                // A racing start either requests this run before the swap
+                // or acquires the idle runner afterwards.
+                if owner.swap(IDLE, Ordering::AcqRel) == REQUESTED {
+                    self.batch.exhausted = true;
+                }
                 self.owner = None;
                 return None;
             }

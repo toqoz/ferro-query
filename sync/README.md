@@ -8,7 +8,11 @@ The application supplies its transport, retry policy and conflict rules.
 
 Install `SCHEMA` once in the application's migration history. Use one
 database per account and share one `Runner` across its workers. Queue and
-stream names are persistent identifiers. Choose a stable SQLite key encoding.
+stream names are persistent identifiers. The owner is a consistency check.
+Mixing accounts in one database is unsupported. An owner mismatch aborts
+the scan before sending the request. Reopening the same queue will encounter
+the same row until the host selects the correct database or repairs its data.
+Choose a stable SQLite key encoding.
 
 ```rust
 use whit_sqlite::{Config, Database, Error, Session};
@@ -59,6 +63,9 @@ while let Some(batch) = run.next_push() {
         delivery.settle(reply)?;
     }
 }
+if run.batch.exhausted() {
+    // Schedule another run with a fresh budget.
+}
 assert_eq!(run.batch.sent, 1);
 # Ok(())
 # }
@@ -90,6 +97,17 @@ idempotent operation or a stable server-side deduplication key.
 Call `start` on startup and when work is available. Concurrent starts
 request another pass. `notify` only signals an active run. The host schedules
 idle work, retries and further runs after budget exhaustion or interruption.
+
+`limit_scans(n)` gives **each named queue** up to n scans per run. Drain
+every queue in each push step, even when an earlier queue used its budget.
+A scan includes all pages through its initial high-water mark. Reopening
+a queue or receiving a wake does not reset its allowance.
+
+Check `run.batch.exhausted()` after the driver finishes. It is true if a
+scan was denied or the budget prevented servicing a pending wake. Schedule
+a fresh run in that case. A deferred rescan can turn out to be empty.
+Simply using the final scan does not by itself set the flag. A zero limit
+prevents all scans, so avoid automatically retrying with a zero budget.
 
 Use `next_step` for push, one pull and any requested follow-up pushes.
 Fetch from `Pull::position` outside the transaction. Pass the starting and
