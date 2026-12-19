@@ -1,5 +1,9 @@
-//! Local timing diagnostics for synchronous Whit operations.
+//! Diagnostics for Whit operations, native task scopes and HTTP attempts.
 #![forbid(unsafe_code)]
+pub mod http;
+#[cfg(feature = "inspect")]
+pub mod inspect;
+pub mod native;
 
 use tracing::{Level, Subscriber, subscriber::SetGlobalDefaultError};
 use tracing_subscriber::{
@@ -21,7 +25,7 @@ pub fn subscriber<W>(writer: W) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    local(writer, Level::INFO)
+    local(writer, false)
 }
 
 /// Include individual SQLite calls and available row counts at DEBUG.
@@ -30,10 +34,10 @@ pub fn detailed_subscriber<W>(writer: W) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    local(writer, Level::DEBUG)
+    local(writer, true)
 }
 
-fn local<W>(writer: W, sqlite: Level) -> impl Subscriber + Send + Sync
+fn local<W>(writer: W, detailed: bool) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
@@ -44,9 +48,16 @@ where
                 .with_span_events(FmtSpan::CLOSE)
                 .with_target(true),
         )
-        .with(
-            Targets::new()
-                .with_target("whit_query", Level::INFO)
-                .with_target("whit_sqlite", sqlite),
-        )
+        .with(targets(detailed).with_target("whit_inspect", Level::INFO))
+}
+
+/// Attach this filter to a custom subscriber layer such as OpenTelemetry.
+/// Local preview identifiers are intentionally excluded from this filter.
+pub fn targets(detailed: bool) -> Targets {
+    let level = if detailed { Level::DEBUG } else { Level::INFO };
+    Targets::new()
+        .with_target("whit_query", level)
+        .with_target("whit_sqlite", level)
+        .with_target("whit_native", Level::INFO)
+        .with_target("whit_http", Level::INFO)
 }
