@@ -99,3 +99,32 @@ fn connection_setup_failures_are_connect() {
         Response::Failed(Failure::Transport)
     ));
 }
+
+#[test]
+fn losing_the_network_after_headers_is_transport() {
+    struct Down;
+    impl std::io::Read for Down {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::NetworkDown.into())
+        }
+    }
+    let output = Capture::default();
+    let writer = output.clone();
+    let subscriber = whit_tracing::subscriber(move || writer.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let mut attempt = Request::new(Method::Get, "notes.body").start();
+        attempt.received(200);
+        let body = ::ureq::Body::builder().reader(Down).read_to_vec();
+        let error = body.unwrap_err();
+        // The same error before a response means the network is unreachable.
+        assert!(matches!(
+            ureq::failure(&error),
+            whit_tracing::http::Response::Failed(Failure::Connect)
+        ));
+        attempt.complete(ureq::failure(&error));
+    });
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let line = text.lines().find(|l| l.contains("notes.body")).unwrap();
+    assert!(line.contains("http.response.status_code=200"), "{line}");
+    assert!(line.contains("error.type=\"transport\""), "{line}");
+}

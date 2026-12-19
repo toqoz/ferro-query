@@ -153,7 +153,13 @@ impl Attempt {
 
     /// Close the attempt with a transport or body failure. Its type is
     /// recorded instead of the status, for example `decode` after a 500.
+    /// After `received`, the connection was already established, so a
+    /// `Connect` failure is recorded as `transport`.
     pub fn fail(mut self, failure: Failure) {
+        let failure = match failure {
+            Failure::Connect if self.status.is_some() => Failure::Transport,
+            other => other,
+        };
         let kind = match failure {
             Failure::Cancelled => return self.close("cancelled"),
             Failure::Timeout => "timeout",

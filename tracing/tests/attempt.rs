@@ -49,6 +49,10 @@ fn the_attempt_stays_open_while_the_body_is_read() {
         dropped.received(200);
         drop(dropped);
 
+        let mut lost = Request::new(Method::Get, "notes.lost").start();
+        lost.received(200);
+        lost.fail(Failure::Connect);
+
         Request::new(Method::Get, "notes.stopped")
             .start()
             .fail(Failure::Cancelled);
@@ -84,6 +88,9 @@ fn the_attempt_stays_open_while_the_body_is_read() {
         bad.contains("error.type=404") && bad.contains("outcome=\"failed\""),
         "{bad}"
     );
+    // Once headers arrive, the connection was established.
+    let lost = line(&lines, "notes.lost");
+    assert!(lost.contains("error.type=\"transport\""), "{lost}");
     let dropped = line(&lines, "notes.dropped");
     assert!(dropped.contains("outcome=\"cancelled\""), "{dropped}");
     let stopped = line(&lines, "notes.stopped");

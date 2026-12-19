@@ -51,9 +51,14 @@ Enable the `ureq` feature on `whit-tracing` to use the ureq 3 classifiers.
 `ureq::response` classifies the result of `call()` and `ureq::failure` an
 error from sending or reading the body. With ureq's default
 `http_status_as_error`, a 4xx or 5xx status arrives as `Error::StatusCode`
-and is still reported as a received response. Host lookup failures and
-connections that fail before any response, including an unreachable or
-down network, are reported as `connect`. Decode errors behind optional
+and is still reported as a received response. Connections that fail
+before any response, including an unreachable or down network, are
+reported as `connect`. The same errors after `received` are recorded as
+`transport`, because the connection was already established. A name that
+does not resolve is `connect` only when ureq reports `HostNotFound`. That
+happens when the lookup returns no address. When the system resolver
+itself fails, ureq passes on its I/O error, which is often uncategorized,
+for example on Linux, and is reported as `transport`. Decode errors behind optional
 ureq features, such as JSON, are reported as transport. Record those with
 `Failure::Decode`.
 

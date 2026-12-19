@@ -12,10 +12,13 @@ pub fn response<B>(result: &Result<http::Response<B>, Error>) -> Response {
     }
 }
 
-/// Classify a ureq error from sending or from reading the body. Decode
-/// errors behind optional ureq features, such as JSON and decompression,
-/// are reported as transport. Call `Attempt::fail(Failure::Decode)` for
-/// those and for the application's own decoding.
+/// Classify a ureq error from sending or from reading the body. The error
+/// alone does not say when it happened. Pass the result to the `Attempt`,
+/// which records connection failures after `received` as transport.
+/// Decode errors behind optional ureq features, such as JSON and
+/// decompression, are reported as transport. Call
+/// `Attempt::fail(Failure::Decode)` for those and for the application's own
+/// decoding.
 pub fn failure(error: &Error) -> Response {
     Response::Failed(match error {
         Error::StatusCode(status) => return Response::status(*status),
