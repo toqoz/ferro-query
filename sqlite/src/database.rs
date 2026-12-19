@@ -433,7 +433,20 @@ impl Database {
         f: impl FnOnce(&Session<'_>) -> Result<T>,
     ) -> Result<T> {
         #[cfg(feature = "tracing")]
-        let _span = tracing::info_span!(target: "whit_sqlite", "sqlite.read").entered();
+        let mut span = crate::diagnostics::Operation::enter(tracing::info_span!(
+            target: "whit_sqlite", "sqlite.read", outcome = tracing::field::Empty
+        ));
+        let result = self.read_transaction(stop, f);
+        #[cfg(feature = "tracing")]
+        span.finish(&result);
+        result
+    }
+
+    fn read_transaction<T>(
+        &self,
+        stop: Option<&Cancellation>,
+        f: impl FnOnce(&Session<'_>) -> Result<T>,
+    ) -> Result<T> {
         let _active = self.enter()?;
         let start = Instant::now();
         let mut lease = self.pool.take(stop)?;
@@ -473,7 +486,16 @@ impl Database {
 
     pub fn write<T>(&self, f: impl FnOnce(&mut Session<'_>) -> Result<T>) -> Result<T> {
         #[cfg(feature = "tracing")]
-        let _span = tracing::info_span!(target: "whit_sqlite", "sqlite.write").entered();
+        let mut span = crate::diagnostics::Operation::enter(tracing::info_span!(
+            target: "whit_sqlite", "sqlite.write", outcome = tracing::field::Empty
+        ));
+        let result = self.write_transaction(f);
+        #[cfg(feature = "tracing")]
+        span.finish(&result);
+        result
+    }
+
+    fn write_transaction<T>(&self, f: impl FnOnce(&mut Session<'_>) -> Result<T>) -> Result<T> {
         let (value, access) = {
             let _active = self.enter()?;
             let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());

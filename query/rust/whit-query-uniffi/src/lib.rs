@@ -194,7 +194,10 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                 let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(||
                     ::whit_query::__private::run(stringify!(#store), || {
                         scope.run(|| (self.reader)(job.key().clone()))
-                    })
+                    }, |result| (
+                        ::whit_query::__private::reader_outcome(&job, result),
+                        None,
+                    ))
                 ));
                 let mut inner = self.inner.lock().unwrap();
                 match outcome {

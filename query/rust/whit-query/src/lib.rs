@@ -13,21 +13,64 @@ pub mod window;
 /// Support for generated code. Not a public API.
 #[doc(hidden)]
 pub mod __private {
-    /// Keep feature selection in whit-query, not in the consuming crate.
+    #[cfg(feature = "tracing")]
+    struct Run {
+        span: tracing::span::EnteredSpan,
+        outcome: &'static str,
+    }
+
+    #[cfg(feature = "tracing")]
+    impl Drop for Run {
+        fn drop(&mut self) {
+            self.span.record("outcome", self.outcome);
+        }
+    }
+
     #[inline]
     pub fn run<T, E>(
         _operation: &'static str,
         work: impl FnOnce() -> Result<T, E>,
+        _classify: impl FnOnce(&Result<T, E>) -> (&'static str, Option<usize>),
     ) -> Result<T, E> {
         #[cfg(feature = "tracing")]
-        let span = tracing::info_span!(target: "whit_query", "query.run",
-            operation = _operation, failed = tracing::field::Empty
-        )
-        .entered();
+        let mut run = Run {
+            outcome: "panicked",
+            span: tracing::info_span!(
+                target: "whit_query", "query.run", operation = _operation,
+                outcome = tracing::field::Empty, items = tracing::field::Empty
+            )
+            .entered(),
+        };
         let result = work();
         #[cfg(feature = "tracing")]
-        span.record("failed", result.is_err());
+        if !run.span.is_disabled() {
+            let (outcome, count) = _classify(&result);
+            run.outcome = outcome;
+            if let Some(count) = count {
+                run.span.record("items", count);
+            }
+        }
         result
+    }
+
+    pub fn reader_outcome<K, T, E>(job: &super::Job<K>, result: &Result<T, E>) -> &'static str {
+        match result {
+            Ok(_) => "ok",
+            Err(_) if job.cancellation.load(std::sync::atomic::Ordering::Acquire) => "cancelled",
+            Err(_) => "failed",
+        }
+    }
+
+    pub fn command_outcome<T, E>(
+        result: &Result<T, super::command::CommandError<E>>,
+    ) -> (&'static str, Option<usize>) {
+        use super::command::CommandError;
+        let outcome = match result {
+            Ok(_) => "ok",
+            Err(CommandError::Busy) => "busy",
+            Err(CommandError::Failed(_)) => "failed",
+        };
+        (outcome, None)
     }
 
     #[cfg(feature = "position")]

@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 mod database;
+#[cfg(feature = "tracing")]
+mod diagnostics;
 mod tracking;
 pub use database::{
     Cancellation, Checkpoint, Config, ConnectionRole, Database, Metrics, Migration,

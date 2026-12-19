@@ -21,6 +21,22 @@ pub fn subscriber<W>(writer: W) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
+    local(writer, Level::INFO)
+}
+
+/// Include individual SQLite calls and available row counts at DEBUG.
+/// This never enables SQL text, parameter or payload capture.
+pub fn detailed_subscriber<W>(writer: W) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    local(writer, Level::DEBUG)
+}
+
+fn local<W>(writer: W, sqlite: Level) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -31,6 +47,6 @@ where
         .with(
             Targets::new()
                 .with_target("whit_query", Level::INFO)
-                .with_target("whit_sqlite", Level::INFO),
+                .with_target("whit_sqlite", sqlite),
         )
 }

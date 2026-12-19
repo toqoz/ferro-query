@@ -263,7 +263,10 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
                 let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(||
                     ::whit_query::__private::run(stringify!(#store), || {
                         scope.run(|| (self.reader)(job.key().clone()))
-                    })
+                    }, |result| (
+                        ::whit_query::__private::reader_outcome(&job, result),
+                        result.as_ref().ok().map(|page| page.items.len()),
+                    ))
                 ));
                 let mut inner = self.inner.lock().unwrap();
                 match outcome {
