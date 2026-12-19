@@ -20,8 +20,47 @@ let response = Request::new(Method::Get, "notes.list").attempt(2).send_async(
 
 The example uses a reqwest-style client. Use `send` for synchronous calls.
 A classification closure runs only when the span is enabled. Keep it free of
-application side effects. The wrapper measures the supplied call. A client
+application side effects. `send` measures only the supplied call. A client
 that returns at response headers excludes later body reads from the time.
+
+To include the body, open the attempt yourself and keep it until the body
+has been read. Run each step under the attempt with `in_scope`, or
+`instrumented` for a future.
+
+```rust
+let mut attempt = Request::new(Method::Get, "notes.list").start();
+match attempt.in_scope(|| client.get(url).send()) {
+    Ok(response) => {
+        attempt.received(response.status().as_u16());
+        match attempt.in_scope(|| response.bytes()) {
+            Ok(body) => attempt.finish(Some(body.len() as u64)),
+            Err(_) => attempt.fail(Failure::Transport),
+        }
+    }
+    Err(_) => attempt.fail(Failure::Connect),
+}
+```
+
+`fail` records its own error type in place of the status, so a body that
+cannot be decoded after a 500 reports `decode`. `complete` accepts a
+classified `Response` in one call.
+
+### ureq
+
+Enable the `ureq` feature on `whit-tracing` to use the ureq 3 classifiers.
+`ureq::response` classifies the result of `call()` and `ureq::failure` an
+error from sending or reading the body. With ureq's default
+`http_status_as_error`, a 4xx or 5xx status arrives as `Error::StatusCode`
+and is still reported as a received response. Decode errors behind optional
+ureq features, such as JSON, are reported as transport. Record those with
+`Failure::Decode`.
+
+```rust
+use whit_tracing::http::ureq;
+
+let reply = Request::new(Method::Get, "notes.list")
+    .send(|| agent.get(url).call(), ureq::response);
+```
 
 HTTP status codes from 400 upward mark failed client spans. Use
 `Response::Received { status, bytes: Some(n) }` when the transferred body

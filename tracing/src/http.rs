@@ -1,5 +1,7 @@
 //! Wrap one HTTP client attempt without consuming its body.
-use tracing::{Instrument, Span};
+#[cfg(feature = "ureq")]
+pub mod ureq;
+use tracing::{Instrument as _, Span, instrument::Instrumented};
 
 #[derive(Clone, Copy)]
 pub enum Method {
@@ -57,7 +59,9 @@ impl Request {
         self
     }
 
-    fn start(&self) -> Attempt {
+    /// Open the attempt. Keep it until the body has been read so the span
+    /// covers the whole exchange, then call `finish` or `fail`.
+    pub fn start(self) -> Attempt {
         use Method::*;
         let method = match self.method {
             Get => "GET",
@@ -80,14 +84,16 @@ impl Request {
         );
         Attempt {
             span,
+            status: None,
             finished: false,
         }
     }
 
+    /// Measure one call that returns the complete result.
     pub fn send<T>(self, send: impl FnOnce() -> T, classify: impl FnOnce(&T) -> Response) -> T {
-        let mut attempt = self.start();
-        let result = attempt.span.in_scope(send);
-        attempt.finish(&result, classify);
+        let attempt = self.start();
+        let result = attempt.in_scope(send);
+        attempt.classify(&result, classify);
         result
     }
 
@@ -97,54 +103,89 @@ impl Request {
         send: impl FnOnce() -> F,
         classify: impl FnOnce(&T) -> Response,
     ) -> T {
-        let mut attempt = self.start();
-        let result = attempt
-            .span
-            .in_scope(send)
-            .instrument(attempt.span.clone())
-            .await;
-        attempt.finish(&result, classify);
+        let attempt = self.start();
+        let result = attempt.instrumented(attempt.in_scope(send)).await;
+        attempt.classify(&result, classify);
         result
     }
 }
 
-struct Attempt {
+/// One transport attempt. Dropping it unfinished records cancellation.
+pub struct Attempt {
     span: Span,
+    status: Option<u16>,
     finished: bool,
 }
 
 impl Attempt {
-    fn finish<T>(&mut self, result: &T, classify: impl FnOnce(&T) -> Response) {
+    /// Run synchronous transport or body work under the attempt.
+    pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.span.in_scope(f)
+    }
+
+    /// Poll a future under the attempt. No enter guard crosses await.
+    pub fn instrumented<F: Future>(&self, future: F) -> Instrumented<F> {
+        future.instrument(self.span.clone())
+    }
+
+    /// Record the response status when headers arrive. Statuses from 400
+    /// upward mark the attempt failed when it finishes.
+    pub fn received(&mut self, status: u16) {
+        self.status = Some(status);
+        self.span.record("http.response.status_code", status);
+    }
+
+    /// Close the attempt after the body was read. Pass the transferred size
+    /// when known.
+    pub fn finish(mut self, bytes: Option<u64>) {
+        if let Some(size) = bytes {
+            self.span.record("http.response.body.size", size);
+        }
+        match self.status.filter(|s| *s >= 400) {
+            Some(status) => {
+                self.span
+                    .record("error.type", tracing::field::display(status));
+                self.close("failed");
+            }
+            None => self.close("ok"),
+        }
+    }
+
+    /// Close the attempt with a transport or body failure. Its type is
+    /// recorded instead of the status, for example `decode` after a 500.
+    pub fn fail(mut self, failure: Failure) {
+        let kind = match failure {
+            Failure::Cancelled => return self.close("cancelled"),
+            Failure::Timeout => "timeout",
+            Failure::Connect => "connect",
+            Failure::Decode => "decode",
+            Failure::Transport => "transport",
+        };
+        self.span.record("error.type", kind);
+        self.close("failed");
+    }
+
+    /// Close the attempt from a classified result.
+    pub fn complete(mut self, response: Response) {
+        match response {
+            Response::Received { status, bytes } => {
+                self.received(status);
+                self.finish(bytes);
+            }
+            Response::Failed(failure) => self.fail(failure),
+        }
+    }
+
+    fn classify<T>(mut self, result: &T, classify: impl FnOnce(&T) -> Response) {
         if self.span.is_disabled() {
+            self.finished = true;
             return;
         }
-        let outcome = match self.span.in_scope(|| classify(result)) {
-            Response::Received { status, bytes } => {
-                self.span.record("http.response.status_code", status);
-                if let Some(size) = bytes {
-                    self.span.record("http.response.body.size", size);
-                }
-                if status >= 400 {
-                    self.span
-                        .record("error.type", tracing::field::display(status));
-                    "failed"
-                } else {
-                    "ok"
-                }
-            }
-            Response::Failed(Failure::Cancelled) => "cancelled",
-            Response::Failed(reason) => {
-                let kind = match reason {
-                    Failure::Timeout => "timeout",
-                    Failure::Connect => "connect",
-                    Failure::Decode => "decode",
-                    Failure::Transport => "transport",
-                    Failure::Cancelled => unreachable!(),
-                };
-                self.span.record("error.type", kind);
-                "failed"
-            }
-        };
+        let response = self.span.in_scope(|| classify(result));
+        self.complete(response);
+    }
+
+    fn close(&mut self, outcome: &'static str) {
         if outcome == "failed" {
             self.span.record("otel.status_code", "ERROR");
         }
