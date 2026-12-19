@@ -204,7 +204,7 @@ pub fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
 
             /// Blocking call. Native applications should use the generated async model.
             pub fn run_command(&self, input: #input) -> #outcome {
-                match self.inner.execute(input) {
+                match ::whit_query::__private::run(stringify!(#command), || self.inner.execute(input)) {
                     #ok,
                     Err(::whit_query::command::CommandError::Busy) => #outcome::Busy,
                     Err(::whit_query::command::CommandError::Failed(reason)) => #outcome::Failed { reason },

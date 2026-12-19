@@ -192,7 +192,9 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<Tokens> {
                     self.connection.lock().unwrap().as_ref(), job.cancellation(),
                 );
                 let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(||
-                    scope.run(|| (self.reader)(job.key().clone()))
+                    ::whit_query::__private::run(stringify!(#store), || {
+                        scope.run(|| (self.reader)(job.key().clone()))
+                    })
                 ));
                 let mut inner = self.inner.lock().unwrap();
                 match outcome {

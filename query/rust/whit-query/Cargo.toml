@@ -14,6 +14,7 @@ publish = false
 position = ["dep:serde_json"]
 
 [dependencies]
+tracing = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 
 [[bench]]

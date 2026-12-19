@@ -13,6 +13,23 @@ pub mod window;
 /// Support for generated code. Not a public API.
 #[doc(hidden)]
 pub mod __private {
+    /// Keep feature selection in whit-query, not in the consuming crate.
+    #[inline]
+    pub fn run<T, E>(
+        _operation: &'static str,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        #[cfg(feature = "tracing")]
+        let span = tracing::info_span!(target: "whit_query", "query.run",
+            operation = _operation, failed = tracing::field::Empty
+        )
+        .entered();
+        let result = work();
+        #[cfg(feature = "tracing")]
+        span.record("failed", result.is_err());
+        result
+    }
+
     #[cfg(feature = "position")]
     pub use serde_json;
 }
