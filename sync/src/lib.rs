@@ -4,6 +4,8 @@
 /// Install once as an application migration, before the first sync.
 pub const SCHEMA: &str = include_str!("../schema.sql");
 
+#[cfg(feature = "tracing")]
+mod diagnostics;
 mod pull;
 pub use pull::Pull;
 
@@ -81,6 +83,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
 
     /// Coalesce unfinished changes. Never replace a request already on the wire.
     pub fn schedule(&self, tx: &Session<'_>, key: K, owner: &str) -> SqlResult<()> {
+        #[cfg(feature = "tracing")]
+        let _span = tracing::debug_span!(target: "whit_sync", "sync.schedule").entered();
         let changed = tx.execute(
             "INSERT INTO sync_outbox(queue,target,owner) VALUES(?1,?2,?3)
             ON CONFLICT(queue,target) DO UPDATE SET revision=revision+1
@@ -95,6 +99,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
 
     /// Capture a command now. Duplicate operation IDs fail instead of overwriting work.
     pub fn enqueue(&self, tx: &Session<'_>, key: K, owner: &str, request: &R) -> SqlResult<()> {
+        #[cfg(feature = "tracing")]
+        let _span = tracing::debug_span!(target: "whit_sync", "sync.enqueue").entered();
         let payload = encode(request)?;
         tx.execute(
             "INSERT INTO sync_outbox(queue,target,owner,frozen,payload,immutable,payload_version)
@@ -106,6 +112,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
 
     /// Cancellation is safe only while no remote effect is possible.
     pub fn cancel_pending(&self, tx: &Session<'_>, key: K) -> SqlResult<bool> {
+        #[cfg(feature = "tracing")]
+        let _span = tracing::debug_span!(target: "whit_sync", "sync.cancel_pending").entered();
         Ok(tx.execute(
             "DELETE FROM sync_outbox WHERE queue=?1 AND target=?2 AND frozen IS NULL",
             params![self.name, key],
@@ -280,6 +288,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         reason = "Iterator cannot lend its mutable borrow to each delivery"
     )]
     pub fn next(&mut self) -> Result<Option<Delivery<'_, Self, K, R>>, S::Error> {
+        #[cfg(feature = "tracing")]
+        let _phase = self.batch.span().entered();
         loop {
             for (seq, key, revision) in self.work.by_ref() {
                 if self.batch.blocked.contains(&(seq, revision)) {
@@ -292,11 +302,15 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                     Reservation::Ready(a) => a,
                     Reservation::Skipped => continue,
                     Reservation::Unsupported(seq, revision) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(target: "whit_sync", "sync.unsupported");
                         self.batch.blocked.insert((seq, revision));
                         self.batch.unsupported += 1;
                         continue;
                     }
                     Reservation::Quarantined => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(target: "whit_sync", "sync.quarantined");
                         self.batch.failed += 1;
                         continue;
                     }
@@ -305,6 +319,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
                 // An abandoned delivery must not spin in the same run.
                 self.batch.blocked.insert((attempt.seq, attempt.revision));
                 return Ok(Some(Delivery {
+                    #[cfg(feature = "tracing")]
+                    trace: diagnostics::Attempt::new(),
                     pending: self,
                     key,
                     attempt,
@@ -351,6 +367,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
 /// Cancellation leaves the frozen payload in SQLite for the next run.
 #[must_use = "settle the reply or leave the request frozen for replay"]
 pub struct Delivery<'a, D, K, R> {
+    #[cfg(feature = "tracing")]
+    trace: diagnostics::Attempt,
     pending: &'a mut D,
     key: K,
     attempt: Attempt<R>,
@@ -359,6 +377,12 @@ pub struct Delivery<'a, D, K, R> {
 impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R, Error = S::Error>>
     Delivery<'_, Deliveries<'_, K, R, S, P>, K, R>
 {
+    /// Parent a synchronous transport with in_scope or an async one with Instrument.
+    #[cfg(feature = "tracing")]
+    pub fn span(&self) -> tracing::Span {
+        self.trace.span.clone()
+    }
+
     /// The key can identify an immutable command. A coalesced target
     /// needs its own per-operation identity in the request.
     pub fn request(&self) -> (&K, &R) {
@@ -372,6 +396,8 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         &self,
         version: i64,
     ) -> Result<Option<T>, S::Error> {
+        #[cfg(feature = "tracing")]
+        let _span = tracing::debug_span!(target: "whit_sync", parent: &self.trace.span, "sync.load_checkpoint").entered();
         let (format, bytes) = self.pending.store.read(|tx| {
             tx.one(
                 "SELECT checkpoint_version, CAST(checkpoint AS BLOB) FROM sync_outbox WHERE seq=?1 AND frozen=?2 AND owner=?3",
@@ -399,6 +425,10 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
         value: &T,
         apply: impl FnOnce(&Session<'_>) -> Result<(), S::Error>,
     ) -> Result<(), S::Error> {
+        #[cfg(feature = "tracing")]
+        let _span =
+            tracing::debug_span!(target: "whit_sync", parent: &self.trace.span, "sync.checkpoint")
+                .entered();
         if version <= 0 {
             return Err(Error::Invalid("invalid checkpoint version").into());
         }
@@ -425,12 +455,19 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned, S: Store, P: Push<K, R
     }
 
     pub fn settle(self, reply: P::Reply) -> Result<(), S::Error> {
+        #[cfg(feature = "tracing")]
+        let mut trace = self.trace;
+        #[cfg(feature = "tracing")]
+        let _entered = trace.span.clone().entered();
         let pending = self.pending;
         let decision = pending.store.write(|tx| {
             pending
                 .queue
                 .settle(tx, &self.key, &self.attempt, reply, pending.push)
-        })?;
+        });
+        #[cfg(feature = "tracing")]
+        trace.settled(&decision);
+        let decision = decision?;
         let batch = &mut pending.batch;
         if !matches!(decision, Decision::Retry | Decision::Stop(_)) {
             batch
@@ -462,6 +499,8 @@ struct Attempt<R> {
 
 #[derive(Default)]
 pub struct Batch {
+    #[cfg(feature = "tracing")]
+    phase: Option<tracing::Span>,
     blocked: HashSet<(i64, i64)>,
     pub sent: u32,
     pub failed: u32,
@@ -570,6 +609,8 @@ impl Runner {
             }
         };
         Run {
+            #[cfg(feature = "tracing")]
+            root: diagnostics::start(acquired),
             owner: acquired.then_some(&self.0),
             phase: Phase::Start,
             batch: Batch::default(),
@@ -583,6 +624,8 @@ const REQUESTED: u8 = 2;
 /// Lives across the whole pass including any await points and optional pull.
 /// A concurrent start only requests another pass and gets an empty run.
 pub struct Run<'a> {
+    #[cfg(feature = "tracing")]
+    root: Option<tracing::Span>,
     owner: Option<&'a AtomicU8>,
     phase: Phase,
     pub batch: Batch,
@@ -616,6 +659,12 @@ impl Run<'_> {
     pub fn next_step(&mut self) -> Option<Step<'_>> {
         if matches!(self.phase, Phase::Pull) {
             self.phase = Phase::Drain;
+            #[cfg(feature = "tracing")]
+            {
+                self.batch.phase = Some(
+                    tracing::info_span!(target: "whit_sync", parent: self.root.as_ref().and_then(tracing::Span::id), "sync.pull"),
+                );
+            }
             return Some(Step::Pull);
         }
         self.next_push().map(Step::Push)
@@ -624,6 +673,8 @@ impl Run<'_> {
     /// Push-only clients can drive the same wake protocol without a pull.
     pub fn next_push(&mut self) -> Option<&mut Batch> {
         let owner = self.owner?;
+        #[cfg(feature = "tracing")]
+        let initial = matches!(self.phase, Phase::Start);
         if matches!(self.phase, Phase::Start) {
             self.phase = Phase::Pull;
         } else {
@@ -635,6 +686,8 @@ impl Run<'_> {
                     self.batch.exhausted = true;
                 }
                 self.owner = None;
+                #[cfg(feature = "tracing")]
+                self.finish_trace();
                 return None;
             }
             // A concurrent wake either acquires IDLE or requests this pass.
@@ -643,9 +696,18 @@ impl Run<'_> {
                 .is_ok()
             {
                 self.owner = None;
+                #[cfg(feature = "tracing")]
+                self.finish_trace();
                 return None;
             }
             owner.store(RUNNING, Ordering::Release);
+        }
+        #[cfg(feature = "tracing")]
+        {
+            self.batch.phase = Some(
+                tracing::info_span!(target: "whit_sync", parent: self.root.as_ref().and_then(tracing::Span::id),
+                "sync.push", trigger = if initial { "start" } else { "wake" }),
+            );
         }
         Some(&mut self.batch)
     }
@@ -655,6 +717,8 @@ impl Drop for Run<'_> {
     fn drop(&mut self) {
         if let Some(owner) = self.owner {
             owner.store(IDLE, Ordering::Release);
+            #[cfg(feature = "tracing")]
+            self.close_trace("interrupted");
         }
     }
 }

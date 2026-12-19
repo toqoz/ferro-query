@@ -9,9 +9,11 @@ repository = "https://github.com/toqoz/whit"
 publish = false
 
 [dependencies]
+tracing = { workspace = true, optional = true }
 serde = "1"
 serde_json = "1"
 whit-sqlite = { path = "../sqlite" }
 
 [dev-dependencies]
+whit-tracing = { path = "../tracing" }
 tempfile = "3"

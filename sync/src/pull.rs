@@ -42,7 +42,11 @@ impl Pull {
         to: i64,
         apply: impl FnOnce(&Session<'_>) -> std::result::Result<T, S::Error>,
     ) -> std::result::Result<T, S::Error> {
-        store.write(|tx| {
+        #[cfg(feature = "tracing")]
+        let span = tracing::info_span!(target: "whit_sync", "sync.pull.commit",
+            outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty)
+        .entered();
+        let result = store.write(|tx| {
             if to < from || self.current(tx)? != from {
                 return Err(Error::Invalid("stale pull range").into());
             }
@@ -53,6 +57,14 @@ impl Pull {
                 params![self.0, to],
             )?;
             Ok(result)
-        })
+        });
+        #[cfg(feature = "tracing")]
+        if result.is_ok() {
+            span.record("outcome", "committed");
+        } else {
+            span.record("outcome", "failed")
+                .record("otel.status_code", "ERROR");
+        }
+        result
     }
 }

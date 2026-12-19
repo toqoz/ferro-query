@@ -11,6 +11,7 @@ for manifest in Cargo.toml examples/catalog/Cargo.toml examples/otlp/Cargo.toml;
     cargo test --manifest-path "$manifest" --locked --workspace
 done
 cargo test --locked -p whit-tracing --features inspect
+cargo test --locked -p whit-sync --features tracing
 cargo run --locked -p whit-build -- doctor --locked --manifest-path examples/catalog/Cargo.toml
 python3 tools/test_build.py
 if [[ -n "${HOST_CHECKS:-}" ]]; then

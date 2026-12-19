@@ -57,6 +57,7 @@ pub fn targets(detailed: bool) -> Targets {
     let level = if detailed { Level::DEBUG } else { Level::INFO };
     Targets::new()
         .with_target("whit_query", level)
+        .with_target("whit_sync", level)
         .with_target("whit_sqlite", level)
         .with_target("whit_native", Level::INFO)
         .with_target("whit_http", Level::INFO)
