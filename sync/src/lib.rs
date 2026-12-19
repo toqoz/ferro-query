@@ -8,7 +8,7 @@ pub const SCHEMA: &str = include_str!("../schema.sql");
 mod diagnostics;
 mod driver;
 mod pull;
-pub use driver::{Backoff, Driver, Event, Failure, Job, Next, Report};
+pub use driver::{Backoff, Clock, Driver, Event, Failure, Job, Next, Report, SystemClock};
 pub use pull::Pull;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -569,7 +569,7 @@ pub struct Batch {
     scan_limit: Option<u32>,
     scans: HashMap<&'static str, u32>,
     exhausted: bool,
-    clock: Option<Clock>,
+    clock: Option<Deadlines>,
     next_retry: Option<Instant>,
 }
 
@@ -582,8 +582,8 @@ struct Retry {
     due: Instant,
 }
 
-struct Clock {
-    now: Instant,
+struct Deadlines {
+    time: Arc<dyn Clock>,
     backoff: Backoff,
     retries: Retries,
 }
@@ -612,8 +612,9 @@ impl Batch {
         let Some(clock) = &self.clock else {
             return false;
         };
+        let now = clock.time.now();
         let due = match clock.retries.0.lock().unwrap().get(&(seq, revision)) {
-            Some(retry) if retry.due > clock.now => retry.due,
+            Some(retry) if retry.due > now => retry.due,
             _ => return false,
         };
         self.note_retry(due);
@@ -625,14 +626,17 @@ impl Batch {
         let Some(clock) = &self.clock else {
             return;
         };
+        // Count from the settlement, not from the start of the run: an
+        // earlier delivery in the same run can take a long time.
+        let now = clock.time.now();
         let due = {
             let mut retries = clock.retries.0.lock().unwrap();
             let retry = retries.entry(id).or_insert(Retry {
                 failures: 0,
-                due: clock.now,
+                due: now,
             });
             retry.failures = retry.failures.saturating_add(1);
-            retry.due = clock.backoff.after(clock.now, retry.failures);
+            retry.due = clock.backoff.after(now, retry.failures);
             retry.due
         };
         self.note_retry(due);
@@ -710,20 +714,33 @@ pub trait Push<K, R> {
 /// One per account. Besides coalescing runs, it remembers when each
 /// delivery that returned [`Decision::Retry`] may be attempted again.
 /// The deadlines live in memory: a new process retries at once.
-#[derive(Default)]
 pub struct Runner {
     state: AtomicU8,
     backoff: Backoff,
     retries: Retries,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Self::new(Backoff::default())
+    }
 }
 
 /// Coalesce concurrent wakes, including those arriving during the pull phase.
 impl Runner {
     /// Space out retries of each failing delivery with `backoff`.
     pub fn new(backoff: Backoff) -> Self {
+        Self::with_clock(backoff, Arc::new(SystemClock))
+    }
+
+    /// Read retry deadlines from `clock`, for example a simulated one in tests.
+    pub fn with_clock(backoff: Backoff, clock: Arc<dyn Clock>) -> Self {
         Self {
+            state: AtomicU8::new(IDLE),
             backoff,
-            ..Self::default()
+            retries: Retries::default(),
+            clock,
         }
     }
 
@@ -741,9 +758,9 @@ impl Runner {
                 .compare_exchange(RUNNING, REQUESTED, Ordering::AcqRel, Ordering::Acquire);
     }
 
-    /// `now` decides which failed deliveries are due. A concurrent start
-    /// only requests another pass.
-    pub fn start(&self, now: Instant) -> Run<'_> {
+    /// A concurrent start only requests another pass. The runner's clock
+    /// decides which failed deliveries are due.
+    pub fn start(&self) -> Run<'_> {
         // Retry if the owner finished between observing it and requesting
         // another pass. In that case this caller can acquire the idle runner.
         let mut state = self.state.load(Ordering::Acquire);
@@ -763,8 +780,8 @@ impl Runner {
             owner: acquired.then_some(&self.state),
             phase: Phase::Start,
             batch: Batch {
-                clock: Some(Clock {
-                    now,
+                clock: Some(Deadlines {
+                    time: self.clock.clone(),
                     backoff: self.backoff,
                     retries: self.retries.clone(),
                 }),
@@ -796,7 +813,9 @@ enum Phase {
 /// One full sync pushes, pulls once, then drains wakes received in either phase.
 pub enum Step<'a> {
     Push(&'a mut Batch),
-    Pull,
+    /// The pushes so far, for example to hold back a pull while a
+    /// request in an unsupported format is still queued.
+    Pull(&'a Batch),
 }
 
 impl Run<'_> {
@@ -821,7 +840,7 @@ impl Run<'_> {
                     tracing::info_span!(target: "whit_sync", parent: self.root.as_ref().and_then(tracing::Span::id), "sync.pull"),
                 );
             }
-            return Some(Step::Pull);
+            return Some(Step::Pull(&self.batch));
         }
         self.next_push().map(Step::Push)
     }

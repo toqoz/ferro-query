@@ -54,7 +54,7 @@ SUBMIT.enqueue_with(&db, "account", "job-1".into(), |tx| {
     tx.execute("INSERT INTO jobs(id) VALUES(?1)", ["job-1"])?;
     Ok(((), "print".to_string()))
 })?;
-let mut run = runner.start(std::time::Instant::now());
+let mut run = runner.start();
 run.limit_scans(8);
 while let Some(batch) = run.next_push() {
     let mut pending = SUBMIT.deliveries(&db, &Client, batch);
@@ -174,7 +174,7 @@ waits behind a failure and never resends one early.
 
 | Failure | Retry | New work |
 | --- | --- | --- |
-| `Decision::Retry` for one delivery | That delivery, after its own backoff in the `Runner`. | Pushes at once and skips it. |
+| `Decision::Retry` for one delivery | That delivery, after its own backoff in the `Runner`, counted from the reply. | Pushes at once and skips it. |
 | `Failure::Transient` for a push or sync | That job kind, after its backoff. A failed pull is retried by a sync only. | Pushes at once. |
 | `Failure::Outage` | Everything, after the backoff or `Resumed`. | Waits too. |
 | `Failure::Unauthorized` | After `Authorized`. A job that started with older credentials does not stop the driver. | Waits too. |
@@ -191,7 +191,7 @@ use whit_sync::{Driver, Event, Next, Report, Runner};
 
 # fn push(_: &Runner, _: Instant) -> Report { Report::default() }
 # fn sync(_: &Runner, _: Instant) -> Report { Report::default() }
-// `push` drains the outboxes with `runner.start(now)` and `next_push`,
+// `push` drains the outboxes with `runner.start()` and `next_push`,
 // `sync` uses `next_step` to push, pull and drain, as above. Both return
 // `Report::from_batch(&run.batch)`, with a `Failure` if they ended early.
 fn work(runner: &Runner, events: Receiver<Event>) {
@@ -235,6 +235,11 @@ Always report completion, including on cancellation: the driver treats
 the job as running until then. `is_syncing` exposes that memory-only
 state to the UI. Pending deliveries and conflicts belong in the database.
 Per-delivery deadlines also live in memory, so a new process retries at once.
+`Runner::with_clock` replaces the time source for those deadlines, for
+example with simulated time in tests.
+
+`Run::next_step` passes the batch so far to `Step::Pull`, so a pull can
+wait while a request in an unsupported format is still queued.
 
 ## Trace a sync run
 
