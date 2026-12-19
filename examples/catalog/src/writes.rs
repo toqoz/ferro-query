@@ -36,7 +36,7 @@ fn renamed(input: &Rename) -> u32 {
     input.id
 }
 
-#[whit_query_uniffi::command(writes = [Products], item = renamed, key = renamed)]
+#[whit_query_uniffi::command(trace = crate::WhitTrace, writes = [Products], item = renamed, key = renamed)]
 fn rename_product(products: &Inventory, input: Rename) -> Result<(), WriteFailure> {
     let name = input.name.trim();
     if name.is_empty() {

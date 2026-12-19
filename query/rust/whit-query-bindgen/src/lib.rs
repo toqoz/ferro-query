@@ -205,6 +205,7 @@ impl Model<'_> {
 }
 
 struct Action<'a> {
+    traced: bool,
     name: &'a str,
     input: &'a Type,
     output: Option<&'a Type>,
@@ -235,6 +236,10 @@ fn actions(group: &MetadataGroup) -> Result<Vec<Action<'_>>> {
                 .with_context(|| format!("missing {name}Outcome.{v}"))
         };
         actions.push(Action {
+            traced: group.items.iter().any(|item| {
+                matches!(item, Metadata::Method(method)
+                if method.self_name == m.self_name && method.name == "run_command_traced")
+            }),
             name,
             input: &m.inputs.first().context("missing command input")?.ty,
             output: variant("Success")?.fields.first().map(|f| &f.ty),
@@ -251,7 +256,21 @@ fn actions(group: &MetadataGroup) -> Result<Vec<Action<'_>>> {
 
 impl Action<'_> {
     fn render(&self, lang: Language, template: &str) -> Result<String> {
+        let (capture, call) = match (lang, self.traced) {
+            (Language::Swift, false) => ("", "command.runCommand(input: input)"),
+            (Language::Swift, true) => (
+                "let parent = WhitTracing.current\n        ",
+                "parent.map { command.runCommandTraced(input: input, parent: $0) } ?? command.runCommand(input: input)",
+            ),
+            (Language::Kotlin, false) => ("", "command.runCommand(input)"),
+            (Language::Kotlin, true) => (
+                "val parent = currentCoroutineContext()[WhitTraceElement]?.span\n                ",
+                "if (parent == null) command.runCommand(input) else command.runCommandTraced(input, parent)",
+            ),
+        };
         Ok(template
+            .replace("@CAPTURE@", capture)
+            .replace("@CALL@", call)
             .replace("@NAME@", &self.name.to_upper_camel_case())
             .replace("@INPUT@", &native(self.input, lang)?)
             .replace("@ERROR@", &native(self.error, lang)?)
@@ -335,6 +354,9 @@ fn sources(
                 let mut swift = format!(
                     "{header}import Foundation\n#if canImport(SwiftUI) || WHIT_OBSERVATION\nimport Observation\n#endif\n#if canImport(WhitQuery)\nimport WhitQuery\n#endif\n"
                 );
+                if actions.iter().any(|action| action.traced) {
+                    swift += include_str!("trace.swift");
+                }
                 for model in models {
                     let template = if model.paged {
                         include_str!("pages.swift")
@@ -355,6 +377,9 @@ fn sources(
                 let mut compose = format!(
                     "{header}package uniffi.{ns}\n\nimport whit.query.*\nimport androidx.compose.runtime.*\nimport androidx.compose.foundation.lazy.LazyListState\nimport kotlinx.coroutines.flow.MutableStateFlow\n"
                 );
+                if actions.iter().any(|action| action.traced) {
+                    kotlin += include_str!("trace.kt");
+                }
                 for model in models {
                     let (flow, state) = if model.paged {
                         (include_str!("pages.kt"), include_str!("lazy.kt"))

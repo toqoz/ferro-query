@@ -12,7 +12,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-whit-query = { path = "../../query/rust/whit-query", features = ["position"] }
+whit-tracing = { path = "../../tracing" }
+whit-query = { path = "../../query/rust/whit-query", features = ["position", "tracing"] }
 whit-query-uniffi = { path = "../../query/rust/whit-query-uniffi" }
 uniffi = "0.33"
 
