@@ -9,6 +9,7 @@ publish = false
 repository = "https://github.com/toqoz/whit"
 
 [dependencies]
+tracing = { workspace = true, optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "hooks", "extra_check", "functions", "collation"] }
 
 [dev-dependencies]

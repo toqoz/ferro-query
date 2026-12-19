@@ -1,5 +1,9 @@
 import Foundation
 import Observation
+#if canImport(OSLog)
+import OSLog
+private let restoreLog = Logger(subsystem: "dev.whit.restore", category: "checkpoint")
+#endif
 
 struct Checkpoint: Codable, Sendable {
     let version: Int
@@ -92,14 +96,28 @@ actor Archive {
     }
 
     func load() throws -> Checkpoint? {
+        #if canImport(OSLog)
+        var outcome = "failed"
+        let started = ContinuousClock.now
+        defer {
+            let elapsed = started.duration(to: .now)
+            restoreLog.debug("restore.load outcome=\(outcome, privacy: .public) duration=\(String(describing: elapsed), privacy: .public)")
+        }
+        #endif
         let data: Data
         do {
             data = try Data(contentsOf: file)
         } catch CocoaError.fileReadNoSuchFile {
+            #if canImport(OSLog)
+            outcome = "missing"
+            #endif
             return nil
         }
         let checkpoint = try JSONDecoder().decode(Checkpoint.self, from: data)
         lastSaved = try encode(checkpoint)
+        #if canImport(OSLog)
+        outcome = "ok"
+        #endif
         return checkpoint
     }
 
@@ -148,8 +166,21 @@ actor Archive {
     }
 
     private func write(_ value: Checkpoint) throws {
+        #if canImport(OSLog)
+        var outcome = "failed"
+        let started = ContinuousClock.now
+        defer {
+            let elapsed = started.duration(to: .now)
+            restoreLog.debug("restore.write outcome=\(outcome, privacy: .public) duration=\(String(describing: elapsed), privacy: .public)")
+        }
+        #endif
         let encoded = try encode(value)
-        guard encoded != lastSaved else { return }
+        guard encoded != lastSaved else {
+            #if canImport(OSLog)
+            outcome = "unchanged"
+            #endif
+            return
+        }
         let bytes = try JSONEncoder().encode(encoded)
         do {
             try replace(bytes, file)
@@ -157,6 +188,9 @@ actor Archive {
             throw WriteError(underlying: error)
         }
         lastSaved = encoded
+        #if canImport(OSLog)
+        outcome = "ok"
+        #endif
     }
 
     /// No queued write can reach the checkpoint after ownership is released.

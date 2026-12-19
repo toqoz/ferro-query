@@ -263,6 +263,15 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
         job: Job<Request<F, K>>,
         result: Result<ForwardPage<T, K>, E>,
     ) -> bool {
+        self.complete_report(job, result).current
+    }
+
+    #[doc(hidden)]
+    pub fn complete_report(
+        &mut self,
+        job: Job<Request<F, K>>,
+        result: Result<ForwardPage<T, K>, E>,
+    ) -> crate::__private::Completion {
         let key = job.key().clone();
         let checked = result.map_err(PageError::Source).and_then(|page| {
             if page.items.len() > self.limit.get() {
@@ -273,7 +282,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
             }
             Ok(page)
         });
-        let current = self.store.complete(job, checked);
+        let report = self.store.complete_report(job, checked);
         let observers: Vec<_> = self
             .store
             .watches
@@ -281,7 +290,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
             .filter_map(|(&id, w)| (w.key == key).then_some(id))
             .collect();
         for id in observers {
-            if current {
+            if report.current {
                 self.accept(id, false);
             } else if self.chains[&id].window.is_none() && self.store.entries[&key].data.is_some() {
                 self.accept(id, true);
@@ -290,7 +299,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Eq + Hash, T: Clone + PartialEq, E> Forwar
                 chain.restart = true;
             }
         }
-        current
+        report
     }
 
     pub fn restoration_index(&self, _id: Observer, window: &Window<T>) -> Option<usize> {

@@ -12,7 +12,24 @@ import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import java.util.logging.Level
 import java.util.logging.Logger
+
+private val restoreLog = Logger.getLogger("WhitRestore")
+
+private inline fun <T> traceVisits(operation: String, size: Int, block: () -> T): T {
+    if (!restoreLog.isLoggable(Level.FINE)) return block()
+    val start = System.nanoTime()
+    var outcome = "failed"
+    try {
+        val result = block()
+        outcome = "ok"
+        return result
+    } finally {
+        val elapsed = System.nanoTime() - start
+        restoreLog.fine("restore.$operation outcome=$outcome visits=$size elapsed_ns=$elapsed")
+    }
+}
 
 /**
  * Isolate the entire subtree, including its saveable navigation stack, by account or session.
@@ -77,8 +94,8 @@ public fun rememberVisitStateHolder(liveVisitIds: Collection<String>): SaveableS
 }
 
 private val visitSaver = listSaver<MutableSet<String>, String>(
-    save = { it.toList() },
-    restore = { it.toMutableSet() },
+    save = { traceVisits("save", it.size) { it.toList() } },
+    restore = { traceVisits("load", it.size) { it.toMutableSet() } },
 )
 
 /**
@@ -139,7 +156,7 @@ private class VisitRegistry(
             }
             phase == Phase.Pending && !warned -> {
                 warned = true
-                Logger.getLogger("WhitRestore").warning(
+                restoreLog.warning(
                     "Rendering an unregistered visit; its fields remain in memory until registration."
                 )
             }

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "cli",
+    "tracing",
     "query/rust/whit-query",
     "query/rust/whit-query-uniffi",
     "query/rust/whit-query-bindgen",
@@ -12,3 +13,6 @@ resolver = "3"
 [workspace.package]
 rust-version = "1.91.0"
 license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }

@@ -28,9 +28,9 @@ public final class @NAME@Action {
         generation &+= 1
         let ticket = generation
         error = nil
-        let outcome: @NAME@Outcome = await withCheckedContinuation { continuation in
+        @CAPTURE@let outcome: @NAME@Outcome = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [command] in
-                continuation.resume(returning: command.runCommand(input: input))
+                continuation.resume(returning: @CALL@)
             }
         }
         switch outcome {

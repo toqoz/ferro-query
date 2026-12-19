@@ -250,6 +250,15 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
         self.store.take_ready(now)
     }
     pub fn complete(&mut self, job: Job<Request<F, K>>, result: Result<Window<T>, E>) -> bool {
+        self.complete_report(job, result).current
+    }
+
+    #[doc(hidden)]
+    pub fn complete_report(
+        &mut self,
+        job: Job<Request<F, K>>,
+        result: Result<Window<T>, E>,
+    ) -> crate::__private::Completion {
         let checked = result.map_err(PageError::Source).and_then(|window| {
             let rows = &window.items;
             if rows.len() > self.limit.get() {
@@ -309,7 +318,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
             }
         }
         let ready_at = job.started;
-        let current = self.store.complete(job, checked);
+        let report = self.store.complete_report(job, checked);
         for (id, request, previous) in displaced {
             self.store.switch(id, request, ready_at);
             let w = self.store.watches.get_mut(&id).unwrap();
@@ -317,7 +326,7 @@ impl<F: Clone + Eq + Hash, K: Clone + Ord + Hash, T: PartialEq, E> Pager<F, K, T
                 w.previous = previous;
             }
         }
-        current
+        report
     }
 
     /// Point into the shared window without changing its cache identity.

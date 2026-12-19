@@ -1,0 +1,22 @@
+[package]
+name = "whit-tracing"
+version = "0.1.0"
+description = "Local tracing for Whit applications"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+uniffi = "0.33"
+whit-query-uniffi = { path = "../query/rust/whit-query-uniffi" }
+whit-query = { path = "../query/rust/whit-query", features = ["tracing"] }
+whit-sqlite = { path = "../sqlite", features = ["tracing"] }
+tempfile = "3"
+
+[features]
+inspect = []

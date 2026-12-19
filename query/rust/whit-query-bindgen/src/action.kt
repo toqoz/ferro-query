@@ -21,7 +21,7 @@ class @NAME@Action(private val command: @NAME@Command) {
         }
         try {
             return withContext(Dispatchers.IO) {
-                val result = command.runCommand(input)
+                @CAPTURE@val result = @CALL@
                 if (result is @NAME@Outcome.Failed) synchronized(lock) {
                     if (generation == ticket) failure.value = result.reason
                 }

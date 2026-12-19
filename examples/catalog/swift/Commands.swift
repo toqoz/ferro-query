@@ -1,10 +1,43 @@
-#if canImport(SwiftUI) || WHIT_OBSERVATION
 import Dispatch
+#if canImport(SwiftUI) || WHIT_OBSERVATION
 import Observation
 #endif
 
+private final class CommandLog: WhitLogSink {
+    let observed = DispatchSemaphore(value: 0)
+    func writeLine(line: String) {
+        if line.contains("catalog.rename") && line.contains("RenameProductCommand") {
+            observed.signal()
+        }
+    }
+}
+
+private actor BackgroundWorker {
+    private var calls = 0
+
+    func check() async {
+        precondition(WhitTracing.current == nil)
+        await WhitTracing.withSpan("catalog.worker") {
+            await Task.yield()
+            calls += 1
+            precondition(WhitTracing.current != nil)
+        }
+        precondition(calls == 1 && WhitTracing.current == nil)
+    }
+}
+
 @MainActor
 func checkCommands() async throws {
+    let log = CommandLog()
+    precondition(installWhitTracing(detailed: false, sink: log))
+    await Task.detached {
+        await WhitTracing.withSpan("catalog.background") {
+            await Task.yield()
+            precondition(WhitTracing.current != nil)
+        }
+        precondition(WhitTracing.current == nil)
+        await BackgroundWorker().check()
+    }.value
     let session = CatalogSession()
     let search = SearchQueries(session.searches()).observed("")
     let feed = FeedQueries(session.feeds()).observed(0)
@@ -49,7 +82,11 @@ func checkCommands() async throws {
     }
     precondition(!detail.isPlaceholderData)
     let rename = RenameProductAction(session.rename())
-    try await rename(Rename(id: 1, name: "Ruby"))
+    try await WhitTracing.withSpan("catalog.rename") {
+        WhitTracing.event("submit")
+        try await rename(Rename(id: 1, name: "Ruby"))
+    }
+    precondition(log.observed.wait(timeout: .now() + 5) == .success)
     try await expect(["Ruby"], [1])
     while detail.data != "Ruby" {
         precondition(ContinuousClock.now < deadline)

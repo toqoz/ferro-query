@@ -186,6 +186,27 @@ impl Drop for Execution<'_> {
     }
 }
 
+// Keep SQL and bindings out of both the span and its metadata. Only
+// materialized results expose a count. Never step a cursor for diagnostics.
+macro_rules! statement_span {
+    ($name:literal, $work:expr $(, $field:literal, $count:expr)?) => {{
+        #[cfg(feature = "tracing")]
+        let mut span = crate::diagnostics::Operation::enter(tracing::debug_span!(
+            target: "whit_sqlite", $name, otel.status_code = tracing::field::Empty, outcome = tracing::field::Empty
+            $(, $field = tracing::field::Empty)?
+        ));
+        let result = $work;
+        #[cfg(feature = "tracing")]
+        {
+            span.finish(&result);
+            $(if let Ok(value) = &result {
+                span.count($field, ($count)(value));
+            })?
+        }
+        result
+    }};
+}
+
 impl Session<'_> {
     pub fn access(&self) -> Access {
         self.access.borrow().clone()
@@ -275,19 +296,27 @@ impl Session<'_> {
         right: (&str, impl Params),
         read: impl FnOnce(&mut rusqlite::Rows<'_>, &mut rusqlite::Rows<'_>) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        self.statements(&[left.0, right.0], |stmts| {
-            let (a, b) = stmts.split_at_mut(1);
-            if !a[0].readonly() || !b[0].readonly() {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let mut before = a[0].query(left.1)?;
-            let mut after = b[0].query(right.1)?;
-            read(&mut before, &mut after)
-        })
+        statement_span!(
+            "sqlite.rows_pair",
+            self.statements(&[left.0, right.0], |stmts| {
+                let (a, b) = stmts.split_at_mut(1);
+                if !a[0].readonly() || !b[0].readonly() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                let mut before = a[0].query(left.1)?;
+                let mut after = b[0].query(right.1)?;
+                read(&mut before, &mut after)
+            })
+        )
     }
 
     pub fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
-        self.statement(sql, |s| s.execute(params))
+        statement_span!(
+            "sqlite.execute",
+            self.statement(sql, |s| s.execute(params)),
+            "affected_rows",
+            |n: &usize| *n
+        )
     }
 
     pub fn query<T>(
@@ -296,7 +325,12 @@ impl Session<'_> {
         params: impl Params,
         map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
-        self.statement(sql, |s| s.query_map(params, map)?.collect())
+        statement_span!(
+            "sqlite.query",
+            self.statement(sql, |s| s.query_map(params, map)?.collect()),
+            "returned_rows",
+            Vec::len
+        )
     }
 
     pub fn one<T>(
@@ -305,7 +339,12 @@ impl Session<'_> {
         params: impl Params,
         map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        self.statement(sql, |s| s.query_one(params, map))
+        statement_span!(
+            "sqlite.one",
+            self.statement(sql, |s| s.query_one(params, map)),
+            "returned_rows",
+            |_| 1
+        )
     }
 
     pub fn optional<T>(
@@ -315,7 +354,12 @@ impl Session<'_> {
         map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>> {
         use rusqlite::OptionalExtension;
-        self.statement(sql, |s| s.query_one(params, map).optional())
+        statement_span!(
+            "sqlite.optional",
+            self.statement(sql, |s| s.query_one(params, map).optional()),
+            "returned_rows",
+            |v: &Option<T>| usize::from(v.is_some())
+        )
     }
 
     /// Stream rows without allocating an intermediate vector.
@@ -325,7 +369,10 @@ impl Session<'_> {
         params: impl Params,
         read: impl FnOnce(&mut rusqlite::Rows<'_>) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        self.statement(sql, |s| read(&mut s.query(params)?))
+        statement_span!(
+            "sqlite.rows",
+            self.statement(sql, |s| read(&mut s.query(params)?))
+        )
     }
 
     /// Reads inside a rolled-back scope still count as dependencies.

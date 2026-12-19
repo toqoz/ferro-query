@@ -3,6 +3,12 @@ import kotlinx.coroutines.flow.*
 import uniffi.whit_catalog.*
 
 fun checkCommands() = runBlocking {
+    val traced = CompletableDeferred<Unit>()
+    check(installWhitTracing(false, object : WhitLogSink {
+        override fun writeLine(line: String) {
+            if ("catalog.rename" in line && "RenameProductCommand" in line) traced.complete(Unit)
+        }
+    }))
     withTimeout(10_000) {
         CatalogSession().use { session ->
             val searches = session.searches()
@@ -37,7 +43,12 @@ fun checkCommands() = runBlocking {
                     check(item.value.isPlaceholderData && item.value.data == "Summary")
                     detail.setPaused(false)
                     item.first { !it.isPlaceholderData && it.data == "Rust" }
-                    check(RenameProductAction(rename)(Rename(1u, "Ruby")) == RenameProductOutcome.Success)
+                    val renamed = withWhitSpan("catalog.rename") {
+                        whitEvent("submit")
+                        RenameProductAction(rename)(Rename(1u, "Ruby"))
+                    }
+                    check(renamed == RenameProductOutcome.Success)
+                    traced.await()
                     expect(listOf("Ruby"), listOf(1u))
                     item.first { it.data == "Ruby" }
                     check(remove("Ruby") == RemoveProductOutcome.Success)

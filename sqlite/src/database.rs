@@ -432,9 +432,35 @@ impl Database {
         stop: Option<&Cancellation>,
         f: impl FnOnce(&Session<'_>) -> Result<T>,
     ) -> Result<T> {
+        #[cfg(feature = "tracing")]
+        let mut span = crate::diagnostics::Operation::enter(tracing::info_span!(
+            target: "whit_sqlite", "sqlite.read", db.system.name = "sqlite",
+            wait_us = tracing::field::Empty, otel.status_code = tracing::field::Empty,
+            outcome = tracing::field::Empty
+        ));
+        let result = self.read_transaction(
+            #[cfg(feature = "tracing")]
+            &mut span,
+            stop,
+            f,
+        );
+        #[cfg(feature = "tracing")]
+        span.finish(&result);
+        result
+    }
+
+    fn read_transaction<T>(
+        &self,
+        #[cfg(feature = "tracing")] span: &mut crate::diagnostics::Operation,
+        stop: Option<&Cancellation>,
+        f: impl FnOnce(&Session<'_>) -> Result<T>,
+    ) -> Result<T> {
         let _active = self.enter()?;
         let start = Instant::now();
-        let mut lease = self.pool.take(stop)?;
+        let lease = self.pool.take(stop);
+        #[cfg(feature = "tracing")]
+        span.waited(start.elapsed());
+        let mut lease = lease?;
         let acquired = Instant::now();
         let worker = lease.worker.as_mut().unwrap();
         let mut progress = Progress {
@@ -470,9 +496,34 @@ impl Database {
     }
 
     pub fn write<T>(&self, f: impl FnOnce(&mut Session<'_>) -> Result<T>) -> Result<T> {
+        #[cfg(feature = "tracing")]
+        let mut span = crate::diagnostics::Operation::enter(tracing::info_span!(
+            target: "whit_sqlite", "sqlite.write", db.system.name = "sqlite",
+            wait_us = tracing::field::Empty, otel.status_code = tracing::field::Empty,
+            outcome = tracing::field::Empty
+        ));
+        let result = self.write_transaction(
+            #[cfg(feature = "tracing")]
+            &mut span,
+            f,
+        );
+        #[cfg(feature = "tracing")]
+        span.finish(&result);
+        result
+    }
+
+    fn write_transaction<T>(
+        &self,
+        #[cfg(feature = "tracing")] span: &mut crate::diagnostics::Operation,
+        f: impl FnOnce(&mut Session<'_>) -> Result<T>,
+    ) -> Result<T> {
         let (value, access) = {
             let _active = self.enter()?;
+            #[cfg(feature = "tracing")]
+            let start = Instant::now();
             let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "tracing")]
+            span.waited(start.elapsed());
             let worker = guard.as_ref().ok_or(Error::Closed)?;
             let tx = Transaction::new_unchecked(&worker.conn, TransactionBehavior::Immediate)?;
             let mut session = worker.session();
