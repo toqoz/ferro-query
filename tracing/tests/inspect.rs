@@ -8,7 +8,7 @@ use whit_tracing::inspect::Inspector;
 #[test]
 fn local_projection_is_lazy_bounded_and_separate_from_logs() {
     let (tx, rx) = std::sync::mpsc::channel();
-    assert!(whit_tracing::native::install(false, move |line| {
+    assert!(whit_tracing::native::install(false, &[], move |line| {
         let _ = tx.send(line);
     }));
     let seen = Arc::new(Mutex::new(Vec::new()));

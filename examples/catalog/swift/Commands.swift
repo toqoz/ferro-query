@@ -5,9 +5,13 @@ import Observation
 
 private final class CommandLog: WhitLogSink {
     let observed = DispatchSemaphore(value: 0)
+    let custom = DispatchSemaphore(value: 0)
     func writeLine(line: String) {
         if line.contains("catalog.rename") && line.contains("RenameProductCommand") {
             observed.signal()
+        }
+        if line.contains("operation=\"catalog.count\"") && line.contains("catalog_core") {
+            custom.signal()
         }
     }
 }
@@ -29,7 +33,7 @@ private actor BackgroundWorker {
 @MainActor
 func checkCommands() async throws {
     let log = CommandLog()
-    precondition(installWhitTracing(detailed: false, sink: log))
+    precondition(installWhitTracing(detailed: false, targets: ["catalog_core"], sink: log))
     await Task.detached {
         await WhitTracing.withSpan("catalog.background") {
             await Task.yield()
@@ -87,6 +91,10 @@ func checkCommands() async throws {
         try await rename(Rename(id: 1, name: "Ruby"))
     }
     precondition(log.observed.wait(timeout: .now() + 5) == .success)
+    let count = await WhitTracing.withSpan("catalog.count") {
+        session.productCount(parent: WhitTracing.current)
+    }
+    precondition(count == 1 && log.custom.wait(timeout: .now() + 5) == .success)
     try await expect(["Ruby"], [1])
     while detail.data != "Ruby" {
         precondition(ContinuousClock.now < deadline)

@@ -11,6 +11,9 @@ suspend fun <T> withWhitSpan(name: String, work: suspend CoroutineScope.() -> T)
     }
 }
 
+/** The innermost span, for custom exports that accept `parent: WhitTrace?`. */
+suspend fun currentWhitTrace(): WhitTrace? = currentCoroutineContext()[WhitTraceElement]?.span
+
 suspend fun whitEvent(name: String) {
     currentCoroutineContext()[WhitTraceElement]?.span?.event(name)
 }

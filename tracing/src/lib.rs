@@ -41,6 +41,13 @@ fn local<W>(writer: W, detailed: bool) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
+    local_with(writer, detailed, Targets::new())
+}
+
+fn local_with<W>(writer: W, detailed: bool, extra: Targets) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -48,7 +55,11 @@ where
                 .with_span_events(FmtSpan::CLOSE)
                 .with_target(true),
         )
-        .with(targets(detailed).with_target("whit_inspect", Level::INFO))
+        .with(
+            targets(detailed)
+                .with_target("whit_inspect", Level::INFO)
+                .with_targets(extra),
+        )
 }
 
 /// Attach this filter to a custom subscriber layer such as OpenTelemetry.

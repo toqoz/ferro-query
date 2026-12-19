@@ -1,6 +1,8 @@
 //! A native task owns a span handle, never a thread-local enter guard.
 use std::io::{self, Write};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use tracing::{Instrument, Level, Span, instrument::Instrumented};
+use tracing_subscriber::filter::Targets;
 
 fn label(name: &str) -> &str {
     if !name.is_empty()
@@ -21,7 +23,7 @@ impl NativeSpan {
     pub fn new(parent: Option<&Self>, operation: &str) -> Self {
         let name = label(operation);
         Self(
-            tracing::info_span!(target: "whit_native", parent: parent.and_then(|p| p.0.id()), "native.task", operation = name),
+            tracing::info_span!(target: "whit_native", parent: parent.and_then(|p| p.0.id()), "native.task", operation = name, otel.name = name),
         )
     }
 
@@ -32,6 +34,29 @@ impl NativeSpan {
     pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
         self.0.in_scope(f)
     }
+
+    /// Run synchronous work under an optional parent passed through FFI.
+    pub fn scope<R>(parent: Option<&Self>, f: impl FnOnce() -> R) -> R {
+        match parent {
+            Some(parent) => parent.in_scope(f),
+            None => f(),
+        }
+    }
+
+    /// Enter the optional parent on each poll. No guard survives an await.
+    pub fn instrument<F: Future>(parent: Option<&Self>, future: F) -> Instrumented<F> {
+        future.instrument(parent.map_or_else(Span::none, |p| p.0.clone()))
+    }
+}
+
+/// Accept an application target unless it could match a Whit target.
+fn app_target(target: &str) -> bool {
+    !target.is_empty()
+        && !target.starts_with("whit")
+        && !"whit".starts_with(target)
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
 }
 
 struct Line {
@@ -60,13 +85,22 @@ impl Drop for Line {
 
 /// Deliver on a dedicated thread. Never call a foreign logger with a DB lock held
 /// on this thread. A full queue drops diagnostics instead of delaying the app.
-pub fn install(detailed: bool, sink: impl Fn(String) + Send + 'static) -> bool {
+///
+/// `targets` adds the application's own targets, such as "app_core". Their
+/// fields are printed as recorded, so keep them free of user data. Returns
+/// false without installing if a target is empty or could match a Whit target.
+pub fn install(detailed: bool, targets: &[&str], sink: impl Fn(String) + Send + 'static) -> bool {
+    if !targets.iter().all(|t| app_target(t)) {
+        return false;
+    }
+    let level = if detailed { Level::DEBUG } else { Level::INFO };
+    let extra = Targets::new().with_targets(targets.iter().map(|t| (*t, level)));
     let (tx, rx) = sync_channel(256);
     let writer = move || Line {
         tx: tx.clone(),
         bytes: Vec::new(),
     };
-    let subscriber = super::local(writer, detailed);
+    let subscriber = super::local_with(writer, detailed, extra);
     if std::thread::Builder::new()
         .name("whit-log".into())
         .spawn(move || {
@@ -91,6 +125,19 @@ macro_rules! export {
         impl WhitTrace {
             pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
                 self.0.in_scope(f)
+            }
+
+            /// Run synchronous work under the parent received from Swift or Kotlin.
+            pub fn scope<R>(parent: Option<&Self>, f: impl FnOnce() -> R) -> R {
+                $crate::native::NativeSpan::scope(parent.map(|p| &p.0), f)
+            }
+
+            /// Run an async export under the received parent.
+            pub fn instrument<F: ::std::future::Future>(
+                parent: Option<&Self>,
+                future: F,
+            ) -> impl ::std::future::Future<Output = F::Output> {
+                $crate::native::NativeSpan::instrument(parent.map(|p| &p.0), future)
             }
         }
 
@@ -117,9 +164,15 @@ macro_rules! export {
             fn write_line(&self, line: String);
         }
 
+        /// `targets` adds the application's own Rust targets, such as "app_core".
         #[::uniffi::export]
-        pub fn install_whit_tracing(detailed: bool, sink: Box<dyn WhitLogSink>) -> bool {
-            $crate::native::install(detailed, move |line| sink.write_line(line))
+        pub fn install_whit_tracing(
+            detailed: bool,
+            targets: Vec<String>,
+            sink: Box<dyn WhitLogSink>,
+        ) -> bool {
+            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+            $crate::native::install(detailed, &targets, move |line| sink.write_line(line))
         }
     };
 }

@@ -2,7 +2,9 @@
 
 Add the [Rust dependencies](README.md), then export the bridge once in the
 component that owns the generated models. Annotate commands that should
-accept a native parent. Existing direct command calls keep their signature.
+accept a native parent, or pass the parent to your own exports as shown
+[below](#pass-the-parent-to-your-own-exports). Existing direct command calls
+keep their signature.
 
 ```rust
 uniffi::setup_scaffolding!();
@@ -16,7 +18,8 @@ fn rename_product(input: Rename) -> Result<(), WriteFailure> {
 ```
 
 Regenerate the bindings and models together with Whit Build. The model
-generator emits the task helpers when it sees a traced command. See the
+generator emits the task helpers whenever the component exports
+`WhitTrace`, with or without traced commands. See the
 [Catalog component](../examples/catalog/src/lib.rs) and
 [command](../examples/catalog/src/writes.rs).
 
@@ -32,6 +35,7 @@ Swift on Apple platforms uses a private OSLog message.
 ```swift
 let installed = installWhitTracing(
     detailed: true,
+    targets: [],
     sink: WhitSystemLog(subsystem: "com.example.catalog")
 )
 ```
@@ -40,12 +44,18 @@ Kotlin on Android supplies the destination. The same interface works on
 the JVM without an Android dependency.
 
 ```kotlin
-val installed = installWhitTracing(true, object : WhitLogSink {
+val installed = installWhitTracing(true, emptyList(), object : WhitLogSink {
     override fun writeLine(line: String) {
         android.util.Log.d("Whit", line)
     }
 })
 ```
+
+To also see spans and events from the application's own Rust code, pass
+their targets, such as `["app_core"]`.
+A target matches its prefix, at INFO or DEBUG when detailed. Fields are
+printed as recorded, so keep user data out of them. Targets beginning with
+`whit` are reserved, and the call returns false without installing.
 
 The process-wide sink runs on a background thread. Keep it independent of
 screen and account lifetimes. Avoid throwing, blocking or logging back
@@ -79,9 +89,45 @@ Named events outside the helper scope are ignored. Use structured child
 tasks. Detached work must establish its own scope. A busy rejection in
 the native wrapper before FFI produces no Rust command span.
 
-For a custom UniFFI call accept an `Arc<WhitTrace>` and use
-`parent.in_scope(|| synchronous_work())`. A scheduled query refresh can
-combine several writes and runs as a separate operation.
+A scheduled query refresh can combine several writes and runs as a
+separate operation.
+
+## Pass the parent to your own exports
+
+Stateful layers such as an editor object often expose plain
+`#[uniffi::export]` methods instead of commands. Accept an optional parent
+and run the body under it. `None` runs the body unchanged.
+
+```rust
+#[uniffi::export]
+impl DraftEditor {
+    pub fn save(&self, parent: Option<Arc<WhitTrace>>) -> Result<(), DraftError> {
+        WhitTrace::scope(parent.as_deref(), || self.save_now())
+    }
+
+    pub async fn sync(&self, parent: Option<Arc<WhitTrace>>) -> Result<(), SyncError> {
+        WhitTrace::instrument(parent.as_deref(), self.sync_now()).await
+    }
+}
+```
+
+`scope` enters the parent only for the synchronous call. `instrument`
+enters it on each poll, so no guard crosses an await. Pass the current
+helper scope from the native side.
+
+```swift
+try await WhitTracing.withSpan("draft.save") {
+    try editor.save(parent: WhitTracing.current)
+}
+```
+
+```kotlin
+withWhitSpan("draft.save") {
+    editor.save(currentWhitTrace())
+}
+```
+
+Read the current scope before dispatching to another queue or thread.
 
 ## Restore
 
