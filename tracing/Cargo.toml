@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["fmt"] }
+ureq = { version = "3.1", default-features = false, optional = true }
 
 [dev-dependencies]
 uniffi = "0.33"
@@ -20,3 +21,4 @@ tempfile = "3"
 
 [features]
 inspect = []
+ureq = ["dep:ureq"]
