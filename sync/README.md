@@ -154,10 +154,108 @@ let db = Database::open(dir.path().join("app.db"), Config::default(), &[whit_syn
 Writes from other processes do not reach this handler. Rescan on launch
 and foreground, and from the platform's own cross-process notification.
 
-## Starting sync automatically
+## Running sync on a thread
 
-`Driver` decides when to push, when to sync and how long to wait. It is
-a deterministic state machine: give it events and the current time, then
+`Engine` is the standard way to run an account's sync. It owns the
+`Runner` and the `Driver`, starts jobs, builds their reports, keeps the
+backoffs and the scan budget, and runs everything on one thread. The
+application writes only the push and pull steps, plus its transport,
+error classification and conflict rules. Nothing else can start the
+engine's runner, so a refresh always pulls.
+
+Create the engine before the database, so commit signals reach it from
+the first write. The first job pushes to recover work left by an earlier
+process.
+
+```rust
+use std::sync::Arc;
+use whit_sqlite::{Config, Database, Error, Session};
+use whit_sync::{
+    Decision, Engine, Failure, Outbox, OutboxScheduled, Push, Revision, SCHEMA, Step,
+};
+
+const NOTES: Outbox<String, String> = Outbox::new("notes");
+# struct Client;
+# impl Push<String, String> for Client {
+#     type Reply = bool;
+#     type Error = Error;
+#     fn owner(&self) -> &str { "account" }
+#     fn prepare(&self, _: &Session<'_>, key: &String) -> Result<Option<String>, Error> { Ok(Some(key.clone())) }
+#     fn apply(&self, _: &Session<'_>, _: &String, _: &String, ok: bool, _: Revision) -> Result<Decision<Error>, Error> {
+#         Ok(if ok { Decision::Done } else { Decision::Retry })
+#     }
+# }
+# fn send(_: &str, _: &str) -> bool { true }
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let dir = tempfile::tempdir()?;
+let engine = Engine::default();
+let db = Arc::new(
+    Database::open(dir.path().join("app.db"), Config::default(), &[SCHEMA])?
+        .on_signal::<OutboxScheduled>(engine.waker()),
+);
+let store = db.clone();
+let worker = engine.spawn(move |step| {
+    match step {
+        Step::Push(batch) => {
+            let mut pending = NOTES.deliveries(&*store, &Client, batch);
+            while let Some(delivery) = pending.next().map_err(|_| Failure::Transient)? {
+                let (key, body) = delivery.request();
+                let reply = send(key, body);
+                delivery.settle(reply).map_err(|_| Failure::Transient)?;
+            }
+        }
+        // Fetch outside the transaction, then import with Pull::commit.
+        // The batch holds the pushes so far.
+        Step::Pull(_pushed) => {}
+    }
+    Ok(())
+})?;
+
+db.write(|tx| NOTES.schedule(tx, "note-1".into(), "account"))?; // pushes by itself
+worker.refresh();    // pull-to-refresh
+worker.pause();      // background restrictions
+worker.resume();     // foreground or reconnect: retry failures now
+worker.authorized(); // after replacing credentials
+worker.stop();       // sign-out: before closing the database
+# Ok(())
+# }
+```
+
+Return a `Failure` from a step to end the job early. The engine records
+which phase failed, so a failed pull does not hold back pushes: a
+`Transient` pull is retried by a later sync while new work still pushes.
+`Outage` holds back all work, `Unauthorized` waits for `authorized`. A
+failed delivery returns `Decision::Retry` from `apply` instead, and only
+that delivery waits. The error of a `Decision::Stop` comes back from
+`settle`: map it to the `Failure` that fits, such as `Unauthorized` for
+refused credentials, because that alone decides when the delivery is
+sent again. A panicking step counts as `Transient` for its
+phase, and the pushes before it still count. `Options` sets the backoff,
+the scan budget (`Option<NonZeroU32>`, 8 by default) and the clock.
+
+`Handle` (from `engine.handle()` or `worker.handle()`) offers `wake`,
+`refresh` and `authorized` to other threads. Each call only records the
+request and never waits for a running job. Call `wake` from a
+cross-process notification when another process writes the database.
+
+`stop`, including by drop, waits for the running step to return and runs
+no further step, so a refresh that was pushing does not go on to pull. Whit does not interrupt the transport, so cancel it from the
+application when stopping must be quick. A delivery that was not settled
+stays frozen and is replayed later. Stop the worker before closing its
+database. Dropping the worker from inside a step, for example by
+releasing the last reference to an account on the sync thread, stops it
+after that step without waiting for itself.
+
+Applications with their own async runtime can drive `Driver` and
+`Runner` directly, as in the next section. Then that code is the
+only owner of the runner: do not also start it elsewhere.
+
+## Driving sync yourself
+
+For a custom runtime, `Driver` decides when to push, when to sync and
+how long to wait. It is a deterministic state machine: give it events
+and the current time, then
 ask `poll` for the next job. It never spawns threads, sleeps, reads the
 clock or touches the network. The host's executor owns all of that, so
 progress can be tested with a simulated clock, as in
