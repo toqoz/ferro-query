@@ -35,9 +35,16 @@ On both platforms a window restores after the system ends the app and starts
 over after the user closes it. Neither library depends on Rust. Try the
 [iOS restoration sample](examples/restore/ios) or the [Android editor](examples/catalog/mobile#try-android-restoration).
 
+## Whit Tracing
+
+Follow a native action into a Rust command, see which database calls ran,
+and distinguish an empty result from a cancelled or discarded read.
+[Try the local example](tracing) or [export spans to OpenTelemetry](examples/otlp).
+Query and SQLite instrumentation is opt-in.
+
 ## Whit Query
 
-Views share cached results and in-flight reads while keeping their own search history. The Rust core has no dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/query) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
+Views share cached results and in-flight reads while keeping their own search history. The Rust core has no default dependencies. The [catalog example](examples/catalog) connects it to Swift and Kotlin through UniFFI. The [host drivers](https://github.com/toqoz/whit/tree/main/query) deliver results via AsyncStream and Flow. [SwiftUI](examples/catalog/swift/CatalogView.swift) and [Compose](examples/catalog/compose/CatalogList.kt) integrations are experimental. The API can change.
 
 ## Whit SQLite
 

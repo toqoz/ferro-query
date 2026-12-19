@@ -1,56 +1,46 @@
-# Observability design notes
+# Observability design
 
-The [usage guide](README.md) describes shipped APIs. The proposals below
-are design goals. None of them enables payload collection today.
+[Usage](README.md) · [Native integration](native.md) ·
+[HTTP and previews](inspection.md) · [OTLP example](../examples/otlp)
 
-## Start with the question a developer is asking
+## Boundaries
 
-| Question | Evidence available now | Next instrumentation |
+| Question | What Whit measures | What the application knows |
 | --- | --- | --- |
-| Why did the screen stay empty? | Reader outcome, page size, SQLite row counts | Distinguish unchanged, published and discarded results, then count coalesced notifications. |
-| Why did this run again? | Each actual reader invocation | Record demand source, invalidation and prefetch reuse. Keep cache hits separate from executions. |
-| Why was a save slow? | Command, transaction and statement durations | Separate queue wait, database wait and commit time. |
-| Did a sync retry succeed? | Local command outcome | Show HTTP attempts, final sync outcome and links to the originating write. |
+| Why did the screen stay empty? | Reader outcome, publication decision, page size, row counts, coalesced observer IDs | Mapping, rendering and whether the screen is still visible |
+| Why did this run again? | Input, refresh, prefetch and ordinary cache attachment | Which user action or remote change caused invalidation |
+| Why was a save slow? | Command admission, database wait, transaction and statement timings | Business logic and external services |
+| Did a retry succeed? | Each wrapped HTTP attempt, status and error category | Final sync outcome and durable retry policy |
 
-Capture publication decisions where the store actually applies a result.
-A stale generation may still supply a useful sample. Marking an observer
-dirty does not prove delivery or a UI redraw. Collect small facts while
-holding the store lock and emit them after releasing it.
+The store decides whether to keep a result while holding its lock. It
+returns a small report so the generated reader can record it after unlocking.
+An invalidated read may still supply a useful sample. Marking an observer
+dirty does not prove delivery or a redraw.
 
-## Cross-language and network work
+## Causality
 
-Propagate context across generated Swift and Kotlin calls, including worker
-handoffs and callbacks. Test concurrent requests, cancellation and task
-reuse for context leaks. Use links for a refresh caused by multiple writes.
-A queued write may outlive the process that initiated it.
+A native scope owns a Rust span handle. Each generated traced command enters
+the parent only for its synchronous call on a worker. A Rust async HTTP
+future enters on each poll. No thread-local guard survives an await.
+An error accompanied by the reader cancellation signal follows the store's
+cancellation policy. Successful late reads can still refresh the cache.
 
-Offer HTTP client instrumentation separately. Begin with method, route
-template when available, response status, duration and error class. Report
-byte counts only when available without draining or buffering a stream.
-Distinguish a caller cancellation from a transport failure. Keep retry
-attempts visible even when the overall operation succeeds.
+A scheduled refresh may combine several writes. A durable retry may cross
+process boundaries. Neither has a unique live parent. Applications can add
+links in their telemetry layer when they retain the initiating contexts.
+Whit does not persist trace IDs in user data.
 
-An application may connect a Rust subscriber to its own OpenTelemetry
-pipeline. Whit's local outcome is a domain field. Mapping it to span status
-requires operation context, particularly for busy and cancelled calls.
+## Data minimization
 
-## Inspecting values locally
+The components require no Debug or Serialize bounds for tracing. They count
+materialized rows and pages directly. They never advance streams for
+diagnostics. SQLite uses operation labels rather than inspecting arbitrary
+SQL for literals. HTTP clients supply fixed labels and transport metadata.
 
-Keep diagnostics usable for arbitrary Rust result types without new Debug
-or Serialize bounds. Prefer a typed application projection of selected
-fields over formatting a whole result. SQL templates need a trusted source
-or sanitization before capture. Bindings and raw SQL stay off by default.
-
-A future inspector should require an explicit local destination and a
-short-lived allowlist of operations or routes. A host alone can include
-both notes and authentication endpoints. Exclude credentials, cookies and
-authorization headers. Skip unrecognized content. Apply byte and retention
-limits before allocating, preserve UTF-8 boundaries and label truncation.
-
-Keep captured values out of ordinary span attributes and exporter queues.
-Correlate local records by trace and span IDs. Test with sentinel secrets
-across stderr, OS logs, OTLP, crash reporting and the local sink. Verify
-that disabling inspection prevents serialization and extra cursor reads.
+Value inspection is a separate, feature-gated path with its own allowlist,
+expiry and byte limit. The application selects and redacts a projection.
+Only an ID reaches the local subscriber. The viewer is synchronous and owns
+any retention policy. The SDK example excludes the preview target.
 
 ## References
 
