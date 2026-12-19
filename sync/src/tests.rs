@@ -738,3 +738,127 @@ fn tick() -> std::time::Instant {
     let hours = HOURS.fetch_add(1, Ordering::Relaxed);
     *START.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(3600 * hours)
 }
+
+fn counted(dir: &tempfile::TempDir) -> (Database, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = count.clone();
+    let db = open(dir).on_signal::<OutboxScheduled>(move || {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    (db, count)
+}
+
+fn signals(count: &std::sync::atomic::AtomicUsize) -> usize {
+    count.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn schedule_with_commits_the_write_and_its_sync_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, count) = counted(&dir);
+    let id = STATUS
+        .schedule_with(&db, "user", |tx| {
+            tx.execute("INSERT INTO receipts(id) VALUES('a')", [])?;
+            Ok(("a".len(), "a".to_string()))
+        })
+        .unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(signals(&count), 1);
+    // A failing write schedules nothing, and a failing schedule undoes the write.
+    assert!(
+        STATUS
+            .schedule_with(&db, "user", |tx| {
+                tx.execute("INSERT INTO receipts(id) VALUES('b')", [])?;
+                Err::<((), String), _>(Error::Invalid("cancel"))
+            })
+            .is_err()
+    );
+    assert!(
+        STATUS
+            .schedule_with(&db, "other", |tx| {
+                tx.execute("INSERT INTO receipts(id) VALUES('c')", [])?;
+                Ok(((), "a".to_string()))
+            })
+            .is_err()
+    );
+    assert_eq!(signals(&count), 0);
+    db.read(|tx| {
+        assert_eq!(STATUS.keys(tx)?, ["a"]);
+        let ids: Vec<String> = tx.query("SELECT id FROM receipts", [], |r| r.get(0))?;
+        assert_eq!(ids, ["a"]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn enqueue_with_requires_a_request_and_rejects_duplicate_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, count) = counted(&dir);
+    MESSAGES
+        .enqueue_with(&db, "user", "op-1".into(), |tx| {
+            tx.execute("INSERT INTO receipts(id) VALUES('invite')", [])?;
+            Ok(((), "send invite".to_string()))
+        })
+        .unwrap();
+    assert!(
+        MESSAGES
+            .enqueue_with(&db, "user", "op-1".into(), |tx| {
+                tx.execute("INSERT INTO receipts(id) VALUES('duplicate')", [])?;
+                Ok(((), "send again".to_string()))
+            })
+            .is_err()
+    );
+    assert_eq!(signals(&count), 1);
+    let sink = Sink::default();
+    let batch = Runner::default()
+        .run(|batch| MESSAGES.drain(&db, &sink, batch))
+        .unwrap();
+    assert_eq!(batch.sent, 1);
+    assert_eq!(*sink.sent.borrow(), ["send invite"]);
+    let ids: Vec<String> = db
+        .read(|tx| tx.query("SELECT id FROM receipts ORDER BY rowid", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(ids, ["invite", "op-1"]);
+}
+
+#[test]
+fn only_new_work_signals_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, count) = counted(&dir);
+    db.write(|tx| {
+        for i in 0..100 {
+            STATUS.schedule(tx, i.to_string(), "user")?;
+        }
+        MESSAGES.enqueue(tx, "m".into(), "user", &"hello".into())
+    })
+    .unwrap();
+    assert_eq!(signals(&count), 1);
+    db.write(|tx| STATUS.cancel_pending(tx, "0".into()))
+        .unwrap();
+    assert_eq!(signals(&count), 0);
+
+    // Preparing, checkpointing and acknowledging also write sync_outbox.
+    let sink = Sink::default();
+    let mut batch = Batch::default();
+    let mut pending = MESSAGES.deliveries(&db, &sink, &mut batch);
+    let delivery = pending.next().unwrap().unwrap();
+    delivery.checkpoint(1, &"halfway", |_| Ok(())).unwrap();
+    delivery.settle(()).unwrap();
+    drop(pending);
+    let batch = Runner::default()
+        .run(|batch| STATUS.drain(&db, &sink, batch))
+        .unwrap();
+    assert_eq!(batch.sent, 99);
+    assert_eq!(signals(&count), 0);
+
+    // New work registered while applying a reply does signal.
+    db.write(|tx| MESSAGES.enqueue(tx, "n".into(), "user", &"again".into()))
+        .unwrap();
+    signals(&count);
+    sink.reschedule.set(true);
+    Runner::default()
+        .run(|batch| MESSAGES.drain(&db, &sink, batch))
+        .unwrap();
+    assert_eq!(signals(&count), 1);
+}

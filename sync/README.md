@@ -49,9 +49,10 @@ let db = Database::open(dir.path().join("jobs.db"), Config::default(), &[
     SCHEMA, "CREATE TABLE jobs(id TEXT PRIMARY KEY, sent INTEGER DEFAULT 0)",
 ])?;
 let runner = Runner::default();
-db.write(|tx| {
+// The job and its delivery commit together, or not at all.
+SUBMIT.enqueue_with(&db, "account", "job-1".into(), |tx| {
     tx.execute("INSERT INTO jobs(id) VALUES(?1)", ["job-1"])?;
-    SUBMIT.enqueue(tx, "job-1".into(), "account", &"print".into())
+    Ok(((), "print".to_string()))
 })?;
 let mut run = runner.start(std::time::Instant::now());
 run.limit_scans(8);
@@ -77,6 +78,13 @@ idempotent operation or a stable server-side deduplication key.
 
 ## State updates and recovery
 
+- `schedule_with` and `enqueue_with` run a local write and register its
+  delivery in one transaction. The closure returns its result together
+  with the key to schedule or the request to enqueue. Use `schedule`,
+  `enqueue` and `cancel_pending` directly inside `Database::write` when
+  one operation needs several of them or a condition between them.
+  Funnel every write to a synced table through these paths, since no
+  trigger schedules a missed write.
 - Use `schedule` for mutable state. Repeated edits coalesce until
   `Push::prepare` freezes a request. A later edit survives acknowledgement
   of that request. Check `Revision::Superseded` before applying remote data.
@@ -118,6 +126,30 @@ is distinguishable with `completed`.
 
 Custom `Store` implementations must roll back all writes on closure failure.
 Keep transport outside `prepare`, `apply` and all transaction callbacks.
+
+## Starting a push after commit
+
+Every successful `schedule` and `enqueue` raises the `OutboxScheduled`
+signal of [whit-sqlite](../sqlite), including calls from `Push::apply`.
+Preparing, checkpointing and acknowledging deliveries also write to
+`sync_outbox` but do not signal, and neither does `cancel_pending`. The
+handler runs once per committed transaction, after the writer is released.
+A rollback signals nothing.
+
+```rust
+# use whit_sqlite::{Config, Database};
+# fn main() -> whit_sqlite::Result<()> {
+# let dir = tempfile::tempdir().unwrap();
+let db = Database::open(dir.path().join("app.db"), Config::default(), &[whit_sync::SCHEMA])?
+    .on_signal::<whit_sync::OutboxScheduled>(|| {
+        // Wake the sync worker, for example by sending it an event.
+    });
+# Ok(())
+# }
+```
+
+Writes from other processes do not reach this handler. Rescan on launch
+and foreground, and from the platform's own cross-process notification.
 
 ## Starting sync automatically
 
