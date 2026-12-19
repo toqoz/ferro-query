@@ -80,7 +80,8 @@ fn sends_one_trace_to_a_loopback_collector() {
         .flat_map(|r| &r.scope_spans)
         .flat_map(|s| &s.spans)
         .collect();
-    let parent = spans.iter().find(|s| s.name == "native.task").unwrap();
+    // otel.name carries the native operation, not the fixed span name.
+    let parent = spans.iter().find(|s| s.name == "demo.refresh").unwrap();
     let child = spans.iter().find(|s| s.name == "http.client").unwrap();
     assert_eq!(child.trace_id, parent.trace_id);
     assert_eq!(child.parent_span_id, parent.span_id);

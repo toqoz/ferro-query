@@ -4,9 +4,11 @@ import uniffi.whit_catalog.*
 
 fun checkCommands() = runBlocking {
     val traced = CompletableDeferred<Unit>()
-    check(installWhitTracing(false, object : WhitLogSink {
+    val custom = CompletableDeferred<Unit>()
+    check(installWhitTracing(false, listOf("catalog_core"), object : WhitLogSink {
         override fun writeLine(line: String) {
             if ("catalog.rename" in line && "RenameProductCommand" in line) traced.complete(Unit)
+            if ("operation=\"catalog.count\"" in line && "catalog_core" in line) custom.complete(Unit)
         }
     }))
     withTimeout(10_000) {
@@ -49,6 +51,9 @@ fun checkCommands() = runBlocking {
                     }
                     check(renamed == RenameProductOutcome.Success)
                     traced.await()
+                    val count = withWhitSpan("catalog.count") { session.productCount(currentWhitTrace()) }
+                    check(count == 1u)
+                    custom.await()
                     expect(listOf("Ruby"), listOf(1u))
                     item.first { it.data == "Ruby" }
                     check(remove("Ruby") == RemoveProductOutcome.Success)

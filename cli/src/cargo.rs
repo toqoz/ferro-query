@@ -17,6 +17,31 @@ pub(crate) struct Project {
     id: PackageId,
 }
 
+/// Map each library crate name to its package directory.
+fn library_roots(members: &[&cargo_metadata::Package]) -> HashMap<String, Utf8PathBuf> {
+    let mut roots = HashMap::new();
+    for member in members {
+        for lib in &member.targets {
+            if lib.is_lib() || lib.is_rlib() || lib.is_cdylib() || lib.is_staticlib() {
+                roots.insert(
+                    lib.name.replace('-', "_"),
+                    member.manifest_path.parent().unwrap().to_owned(),
+                );
+            }
+        }
+    }
+    roots
+}
+
+/// Library roots of the workspace in the current directory, if any.
+pub(crate) fn workspace_roots() -> HashMap<String, Utf8PathBuf> {
+    MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .map(|w| library_roots(&w.workspace_packages()))
+        .unwrap_or_default()
+}
+
 impl Project {
     pub fn read(args: &Build) -> Result<Self> {
         let manifest = args
@@ -55,17 +80,7 @@ impl Project {
             .transpose()
             .context("invalid [package.metadata.whit]")?
             .unwrap_or_default();
-        let mut roots = HashMap::new();
-        for member in members {
-            for lib in &member.targets {
-                if lib.is_lib() || lib.is_rlib() || lib.is_cdylib() || lib.is_staticlib() {
-                    roots.insert(
-                        lib.name.replace('-', "_"),
-                        member.manifest_path.parent().unwrap().to_owned(),
-                    );
-                }
-            }
-        }
+        let roots = library_roots(&members);
         Ok(Self {
             name: package.name.to_string(),
             id: package.id.clone(),

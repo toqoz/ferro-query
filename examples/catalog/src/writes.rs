@@ -162,6 +162,13 @@ impl CatalogSession {
     pub fn source_reads(&self) -> u64 {
         self.products.reads.load(Ordering::Relaxed)
     }
+    /// A custom export that joins the caller's native span, if any.
+    pub fn product_count(&self, parent: Option<Arc<crate::WhitTrace>>) -> u32 {
+        crate::WhitTrace::scope(parent.as_deref(), || {
+            tracing::info_span!(target: "catalog_core", "catalog.count_rows")
+                .in_scope(|| self.products.data.lock().unwrap().rows.len() as u32)
+        })
+    }
 }
 
 impl CatalogSession {

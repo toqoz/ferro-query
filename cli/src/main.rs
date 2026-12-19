@@ -174,7 +174,10 @@ fn main() -> Result<()> {
         }) => {
             ensure!(library.is_file(), "library not found: {library}");
             let output = Output::new(&out_dir)?;
-            whit_query_bindgen::generate(&library, output.dir(), component.as_deref())?;
+            // Apply uniffi.toml from the workspace in the current directory.
+            let roots = cargo::workspace_roots();
+            let config = |name: &str| roots.get(name).map(|root| root.join("uniffi.toml"));
+            whit_query_bindgen::generate(&library, output.dir(), component.as_deref(), &config)?;
             output.publish()
         }
     }

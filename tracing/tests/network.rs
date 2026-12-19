@@ -12,10 +12,10 @@ use whit_tracing::{
 #[test]
 fn native_parent_survives_dispatch_and_never_leaks_into_the_next_task() {
     let (tx, rx) = mpsc::channel();
-    assert!(native::install(true, move |line| {
+    assert!(native::install(true, &[], move |line| {
         let _ = tx.send(line);
     }));
-    assert!(!native::install(false, |_| {}));
+    assert!(!native::install(false, &[], |_| {}));
     let parent = NativeSpan::new(None, "screen.save");
     std::thread::spawn(move || {
         parent.in_scope(|| {

@@ -1029,6 +1029,7 @@ dependencies = [
  "anyhow",
  "camino",
  "heck",
+ "toml",
  "uniffi_bindgen",
  "uniffi_meta",
 ]

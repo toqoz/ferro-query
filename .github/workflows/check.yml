@@ -63,7 +63,7 @@ jobs:
       - run: bash check.sh
   kotlin:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,6 +87,16 @@ jobs:
           pom=query/kotlin/build/publications/jvm/pom-default.xml
           grep -F '<name>MIT</name>' "$pom"
           grep -F '<name>Apache-2.0</name>' "$pom"
+      # Compiles the Kotlin generated for each uniffi.toml case in the fixture.
+      - name: Compile generated Kotlin
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kotlinc.zip" https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip
+          unzip -q "$RUNNER_TEMP/kotlinc.zip" -d "$RUNNER_TEMP"
+          curl -fsSLo "$RUNNER_TEMP/jna.jar" https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          curl -fsSLo "$RUNNER_TEMP/coroutines.jar" https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar
+          export PATH="$RUNNER_TEMP/kotlinc/bin:$PATH" JNA_JAR="$RUNNER_TEMP/jna.jar" COROUTINES_JAR="$RUNNER_TEMP/coroutines.jar"
+          python3 tools/test_build.py | tee "$RUNNER_TEMP/build.log"
+          grep -q "Kotlin compiled" "$RUNNER_TEMP/build.log"
   swift:
     runs-on: macos-15
     timeout-minutes: 20
@@ -95,4 +105,6 @@ jobs:
         with:
           persist-credentials: false
       - run: swift test
+      # Type-checks the Swift generated for a tracing-only component.
+      - run: python3 tools/test_build.py
       - run: CHECK_RUNS=3 bash examples/catalog/check.sh swift

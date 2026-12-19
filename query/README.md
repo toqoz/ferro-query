@@ -155,3 +155,37 @@ search restoration on both platforms.
 ## Build the JVM artifact
 
 Use Gradle 8.14.3 and JDK 17 or 21. Run `gradle -p query/kotlin build` from the repository root to create the binary and sources jars under query/kotlin/build/libs. For a local consumer, `gradle -p query/kotlin publishToMavenLocal` installs dev.whit.query:whit-query:0.1.0-SNAPSHOT. The host supplies Compose runtime and foundation. The build compiles against JetBrains Compose Desktop 1.8.2 and does not bundle a UI toolkit. For Android builds that need to compile against a particular Compose BOM, include the `kotlin/src/main/kotlin` and `kotlin/src/main/compose` source directories in the Android module instead.
+
+## UniFFI settings
+
+Whit reads `uniffi.toml` for each crate in the library, as UniFFI 0.33 does,
+and spells every name the way UniFFI's Swift and Kotlin generators do. Only
+the `[bindings.swift]` and `[bindings.kotlin]` sections are read, and only
+for the languages being generated. Without a `uniffi.toml`, or with settings
+that do not touch what the generated files use, Whit prints nothing.
+
+| Setting | Effect on the generated files |
+| --- | --- |
+| Kotlin `package_name` | Used for the generated files. |
+| Kotlin `external_packages` | Types from other crates are imported from their package. |
+| Swift `omit_argument_labels` | Calls and conformances omit labels to match. |
+| `rename` of your own types | Followed. Keys, values, inputs and errors use the new name. |
+| `custom_types` | Followed. Its `imports` are added to the generated files. |
+| `rename`, `exclude` of anything else | Allowed unless they change a member the generated files use (see below). |
+| Other UniFFI 0.33 keys, such as Swift `module_name` or Kotlin `cdylib_name` | None. Compile the Swift files into the module of the Swift bindings. |
+
+Whit checks only the members its templates use: the `…Store`, `…Command`
+and `WhitTrace` methods and their Swift argument labels, the snapshot
+fields, and the payload, phase and outcome variants. Each message names the
+file, the setting, the member and the generated file that uses it.
+
+| When | Query build (`--query`, `whit query generate`) | Tracing helpers only |
+| --- | --- | --- |
+| No `uniffi.toml`, or only known settings that leave those members alone | Nothing | Nothing |
+| `rename` or `exclude` changes one of those members | Error. Remove that entry | Warning. That language's helpers are skipped |
+| An unknown key in the component's section for a generated language | Error. Remove it, or update Whit for a newer UniFFI | Warning. That language's helpers are skipped |
+| A value of the wrong type, such as `omit_argument_labels = "yes"`, which UniFFI also rejects | Error | Warning. That language's helpers are skipped |
+| A section for another language, such as `[bindings.python]` | Nothing | Nothing |
+
+Unknown keys are refused because UniFFI ignores keys it does not know, so a
+setting from a newer UniFFI could change the API without Whit noticing.
