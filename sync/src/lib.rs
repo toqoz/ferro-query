@@ -43,6 +43,13 @@ impl Store for whit_sqlite::Database {
     }
 }
 
+/// Signalled by every successful [`Outbox::schedule`] and [`Outbox::enqueue`],
+/// including calls from `Push::apply`. Preparing, checkpointing and settling
+/// deliveries do not signal. Register a handler with
+/// [`Database::on_signal`](whit_sqlite::Database::on_signal) to start a push
+/// after the write commits.
+pub struct OutboxScheduled;
+
 fn encode<R: Serialize>(value: &R) -> SqlResult<String> {
     serde_json::to_string(value).map_err(|_| Error::Invalid("cannot encode operation"))
 }
@@ -94,7 +101,23 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
         if changed == 0 {
             return Err(Error::Invalid("immutable operation or owner mismatch"));
         }
+        tx.signal::<OutboxScheduled>();
         Ok(())
+    }
+
+    /// Run a local write and schedule the key it returns in the same
+    /// transaction. The closure returns its result and the key to sync.
+    pub fn schedule_with<S: Store, T>(
+        &self,
+        store: &S,
+        owner: &str,
+        write: impl FnOnce(&Session<'_>) -> Result<(T, K), S::Error>,
+    ) -> Result<T, S::Error> {
+        store.write(|tx| {
+            let (value, key) = write(tx)?;
+            self.schedule(tx, key, owner)?;
+            Ok(value)
+        })
     }
 
     /// Capture a command now. Duplicate operation IDs fail instead of overwriting work.
@@ -107,7 +130,25 @@ impl<K: ToSql + FromSql, R: Serialize + DeserializeOwned> Outbox<K, R> {
             VALUES(?1,?2,?3,1,?4,1,?5)",
             params![self.name, key, owner, payload, self.version],
         )?;
+        tx.signal::<OutboxScheduled>();
         Ok(())
+    }
+
+    /// Run a local write and enqueue the request it returns under
+    /// `operation` in the same transaction. The closure must produce a
+    /// request, so a command cannot commit without its delivery.
+    pub fn enqueue_with<S: Store, T>(
+        &self,
+        store: &S,
+        owner: &str,
+        operation: K,
+        write: impl FnOnce(&Session<'_>) -> Result<(T, R), S::Error>,
+    ) -> Result<T, S::Error> {
+        store.write(|tx| {
+            let (value, request) = write(tx)?;
+            self.enqueue(tx, operation, owner, &request)?;
+            Ok(value)
+        })
     }
 
     /// Cancellation is safe only while no remote effect is possible.
