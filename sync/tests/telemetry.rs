@@ -54,7 +54,7 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
     )
     .unwrap();
     let sink = Transport;
-    let runner = Runner::default();
+    let runner = runner();
     let output = Capture::default();
     let writer = output.clone();
     let subscriber = whit_tracing::detailed_subscriber(move || writer.clone());
@@ -87,7 +87,7 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
                         delivery.settle(false).unwrap();
                     }
                 }
-                Step::Pull => {
+                Step::Pull(_) => {
                     let pull = Pull::new("private-stream");
                     run.span()
                         .in_scope(|| pull.commit(&db, 0, 1, |_| Ok(())))
@@ -95,7 +95,7 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
                 }
             }
         }
-        assert_eq!(run.batch.failed, 1);
+        assert_eq!(run.batch.retried, 1);
         {
             let mut run = runner.start();
             let mut work = queue.deliveries(&db, &sink, run.next_push().unwrap());
@@ -149,4 +149,18 @@ fn traces_cross_transport_without_exposing_payloads_or_leaking_context() {
         );
     }
     assert!(!log.contains("private"), "{log}");
+}
+
+/// Every reading of this clock is an hour after the previous one, so a
+/// retry is always due by the next run.
+fn tick() -> std::time::Instant {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HOURS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let hours = HOURS.fetch_add(1, Ordering::Relaxed);
+    *START.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(3600 * hours)
+}
+
+fn runner() -> Runner {
+    Runner::with_clock(Default::default(), std::sync::Arc::new(tick))
 }
